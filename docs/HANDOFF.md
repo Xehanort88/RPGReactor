@@ -4,15 +4,15 @@ Read [STATUS.md](STATUS.md) for open work. Earlier: [archive/handoff](archive/ha
 
 Changes belong in the editor changelog; behavior goes in the commit message and the guides. Size limits and the rollover are in [README.md](README.md#keeping-status-and-handoff-short); `docs-budget.test.cjs` enforces them.
 
-## Where things stand (2026-12-06)
+## Where things stand (2026-12-13)
 
-- **Development:** **0.99.8.3** released 2026-12-07 UTC; the next work opens 0.99.8.4. Runtime **20261206.15**, synced into all 18 (MZ Map Set, git-ignored, is the 18th). NW.js **0.120.0** everywhere.
-- **CI:** green on main ([47726148556](https://github.com/Psychronic-Games/RPGReactor/actions/runs/47726148556), the commit 0.99.8.3 was cut from). Pull requests 114 to 119 (Xehanort88) merged; 116 to 119 read before merging (2026-12-06).
-- **Windows machines:** the Iris Xe laptop (i5-1145G7), the Demo only; the MSI, RTX 3060 Laptop and Intel UHD (i5-10500H), all 16.
-- **Published:** [0.99.8.3](https://github.com/Psychronic-Games/RPGReactor/releases/tag/v0.99.8.3), Latest (2026-12-07 UTC); the whole suite before the cut: 10,899 passed, 12 skipped. The 0.99.8.2 [itch devlog](https://psychronic.itch.io/rpg-reactor/devlog/1827314/rpg-reactor-09982-released) is posted; the 0.99.8.3 one is drafted (`docs/posts/itch-devlog-0.99.8.3.md`), waiting for the owner's yes.
-- **Live demo:** demo.rpgreactor.org (the owner's VPS), runtime 20261115.12; one kept test account, `E2EChat1`. Admin `/reactor-online/admin`. Deploy: `deploy-vps.cjs`.
-- **Forge:** humans have the new head since 2026-11-29; Props **62**, clothing Preview 61. Next: [CHARACTER-ASSEMBLY.md](CHARACTER-ASSEMBLY.md) step 1. Sound Effect Generator rebuilt 2026-12-03, its sounds not yet judged by ear.
-- **Pre-release audit:** commands, Database, battles, maps, saving and building done (eight decisions open). Next: Forge tools (`docs/AUDIT-PLAN.md`).
-- **3D models:** one folder each (2026-12-05); rigging and clothing: [OPEN-ITEMS](OPEN-ITEMS.md) 30.
-- **Faces:** the owner's separate session with another model; leave face code alone, check `git status` before scripted edits.
-- **Resume:** [OPEN-ITEMS.md](OPEN-ITEMS.md) and [STATUS.md](STATUS.md#open-work). V-Sync on by default; F2 shows what the machine could draw.
+- **Development:** **0.99.8.4** open (2026-12-06; 0.99.8.3 released 2026-12-07 UTC). Runtime **20261213.13**, synced on the desktop (re-run `sync-runtime.cjs` on the MSI for its extra bundled projects). This cycle: the Steam build review's three fixes, custom openings and the Stargate Gun, Above and Below, pull requests 120 and 121, the 2026-11-06 audit's last editor bugs, the Forge tools audit, weak-hardware performance and Low shadows/reflections, three itch.io reports, very large pictures, and Cyclone Tile Priority. Main is ahead of GitHub, not pushed.
+- **Steam:** release Thursday 21 January 2027, 10:00 PT. The first build review failed (2026-12-08); 0.99.8.4 carries the fixes and should be uploaded by mid-December ([OPEN-ITEMS](OPEN-ITEMS.md) A).
+- **CI:** green on main ([47726148556](https://github.com/Psychronic-Games/RPGReactor/actions/runs/47726148556), the commit 0.99.8.3 was cut from).
+- **Windows machines:** the Iris Xe laptop (i5-1145G7), the Demo only; the MSI, RTX 3060 Laptop and Intel UHD (i5-10500H), all bundled projects.
+- **Published:** [0.99.8.3](https://github.com/Psychronic-Games/RPGReactor/releases/tag/v0.99.8.3), Latest; the 0.99.8.3 itch devlog is drafted (`docs/posts/itch-devlog-0.99.8.3.md`), waiting for the owner's yes.
+- **Live demo:** demo.rpgreactor.org, runtime 20261115.12; one kept test account, `E2EChat1`. Deploy: `deploy-vps.cjs`.
+- **Forge:** humans have the new head since 2026-11-29; Props **62**, clothing Preview 61. Next: [CHARACTER-ASSEMBLY.md](CHARACTER-ASSEMBLY.md) step 1.
+- **Pre-release audit:** commands, Database, battles, maps, saving, building and Forge tools done (saving's 8 decisions held by the owner; Forge's 11 decisions built, `docs/AUDIT-2026-12-09-FORGE.md`). Next: Online play (`docs/AUDIT-PLAN.md`).
+- **Faces:** the owner's separate session with another model; leave face code alone.
+- **Resume:** [OPEN-ITEMS.md](OPEN-ITEMS.md) C12 (the Music Generator, 2026-12-12), C10 and C11 (the owner's checks of 2026-12-11 and the Voiceover Studio), C1 (the owner's checks of runtime 20261209.10), E1 (measuring the performance batch) and E6 (big pictures under Direct3D 11 on the Iris Xe); then the Iris Xe performance work ([PERFORMANCE.md](PERFORMANCE.md)).

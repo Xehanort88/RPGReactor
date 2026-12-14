@@ -313,7 +313,7 @@ Procedural sfxr-style SFX and instrument generator built on Web Audio. Bakes str
 
 Switch the editor's look from **File → Options**:
 
-- **Palettes**: Default (gold), Bubblegum (pink), Ocean (blue), Cascadia (forest green), Underworld (red), Orange Creamsicle (orange/cream), Royalty (purple with gold trim)
+- **Palettes**: Default (gold), Bubblegum (pink), Ocean (blue), Cascadia (forest green), Underworld (red), Orange Creamsicle (orange/cream), Royalty (purple with gold trim), Wasteland (green phosphor terminal with amber alerts, in terminal lettering)
 - **Modes**: Dark and Light for every palette
 - **Palette picker**: Compact swatch dropdown with high-contrast themed rows and selected/hover highlights
 - **Map preview**: A persisted File → Options checkbox and compact synchronized `A1` checkbox beside the map zoom/coordinates can pause or resume water and waterfall animation without affecting the game runtime
@@ -530,7 +530,7 @@ Use **Build → Deploy Game...** for game packages and **Build → Deploy Editor
 
 ### Startup splash artwork
 
-Each launch randomly selects a splash image. Add PNG artwork to `editor/images/` using names such as `splash-screen-04.png`, `splash-screen-05.png`, and so on (the current artwork is 1920 × 1200). Desktop launches discover these files automatically; rebuild the Web package to include new images there. Numbering gaps are allowed, and the same image may appear on consecutive launches.
+Every picture in `editor/images/splash/` is a splash picture: any name, PNG, JPG or WebP, as many as you like (the current artwork is 1920 × 1200 or larger). Each launch shows the next of a shuffled deck kept between launches, so every picture is seen once before any comes again, never twice in a row; a picture added joins the deck under way. Desktop launches read the folder; rebuild the Web package to include new pictures there. A picture to keep but not show goes in `docs/media/splash-kept/`, which is never packaged.
 
 ### Build Architecture
 Both game builds and editor distribution builds use `worker_threads` to run in background threads without blocking the UI. Workers communicate via `postMessage` with `{ type: 'log', message, color }` for build log output and `{ type: 'progress', percent, status }` for progress bar updates. ESM `import()` hangs silently in NW.js worker threads, so all build workers use CommonJS exclusively.

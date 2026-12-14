@@ -46,6 +46,10 @@ const FORGE_ICONS = {
     // Speaker with two sound waves.
     soundEffectGenerator: (size) => `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" style="display: block;" aria-hidden="true"><path d="M11 5 L7 9 H3 V15 H7 L11 19 Z" fill="currentColor"/><path d="M15 9c1.6 1.6 1.6 4.4 0 6"/><path d="M18 6c3.2 3.2 3.2 8.8 0 12"/></svg>`,
 
+    // A microphone on its stand: lines of dialogue, recorded or spoken.
+    musicGenerator: (size) => `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" style="display: block;" aria-hidden="true"><path d="M9 18V5l11-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="17" cy="16" r="3"/><path d="M9 9l11-2"/></svg>`,
+    voiceoverStudio: (size) => `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" style="display: block;" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0"/><path d="M12 17.5V21"/><path d="M8.5 21h7"/></svg>`,
+
     // Particle burst — core dot with radiating sparks of varied length.
     effekseerGenerator: (size) => `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" style="display: block;" aria-hidden="true"><circle cx="12" cy="12" r="2.4" fill="currentColor" stroke="none"/><line x1="12" y1="7.5" x2="12" y2="3.5"/><line x1="12" y1="16.5" x2="12" y2="20.5"/><line x1="7.5" y1="12" x2="3.5" y2="12"/><line x1="16.5" y1="12" x2="20.5" y2="12"/><line x1="8.8" y1="8.8" x2="6.6" y2="6.6"/><line x1="15.2" y1="15.2" x2="17.4" y2="17.4"/><line x1="15.2" y1="8.8" x2="16.8" y2="7.2"/><line x1="8.8" y1="15.2" x2="7.2" y2="16.8"/></svg>`,
 
@@ -106,6 +110,22 @@ const FORGE_TOOLS = [
         getter: 'soundEffectGenerator'
     },
     {
+        id: 'voiceover-studio',
+        nameKey: 'menu.voiceoverStudio',
+        descriptionKey: 'forge.voiceoverStudio.description',
+        icon: FORGE_ICONS.voiceoverStudio,
+        ctor: () => new VoiceoverStudio(),
+        getter: 'voiceoverStudio'
+    },
+    {
+        id: 'music-generator',
+        nameKey: 'menu.musicGenerator',
+        descriptionKey: 'forge.musicGenerator.description',
+        icon: FORGE_ICONS.musicGenerator,
+        ctor: () => new MusicGenerator(),
+        getter: 'musicGenerator'
+    },
+    {
         id: 'steam-workshop',
         nameKey: 'menu.steamWorkshop',
         descriptionKey: 'forge.steamWorkshop.description',
@@ -130,10 +150,12 @@ class ForgeManager {
         this.workspaceModal = null;
         this.activeToolId = null;
         this._mountedTool = null;
+        this._closeRequest = null;
         window.addEventListener('rr-forge-docked', () => {
             // A destroyed native window loses its DOM listeners. Rebuild the shell before reopening.
             const shown = this.workspaceModal && this.workspaceModal.style.display !== 'none';
             this._detachTool();
+            this.workspaceModal?._rrModalKeys?.dispose?.();
             this.workspaceModal?.remove();
             this.workspaceModal = null;
             if (shown) this._open();
@@ -191,6 +213,7 @@ class ForgeManager {
         }
         this.workspaceModal.style.display = 'flex';
         if (typeof RRForgeWindow !== 'undefined') RRForgeWindow.open(this.workspaceModal, { shownBefore });
+        this.workspaceModal?._rrModalKeys?.enter?.();
     }
 
     _detachTool() {
@@ -200,6 +223,7 @@ class ForgeManager {
 
     close() {
         this._detachTool();
+        this.workspaceModal?._rrModalKeys?.leave?.();
         if (this.workspaceModal) this.workspaceModal.style.display = 'none';
         if (typeof RRForgeWindow !== 'undefined') RRForgeWindow.hidePopout();
     }
@@ -208,11 +232,21 @@ class ForgeManager {
      * Escape, the × and the window's own close: the Forge closes, first asking
      * whether to drop the work a tool holds unsaved. Resolves whether it closed.
      */
-    async requestClose() {
-        if (!this.workspaceModal || this.workspaceModal.style.display === 'none') return false;
-        if (this._holdsWork() && !await this._confirmDiscard()) return false;
-        this.close();
-        return true;
+    requestClose() {
+        if (this._closeRequest) return this._closeRequest;
+        if (!this.workspaceModal || this.workspaceModal.style.display === 'none') return Promise.resolve(false);
+        // Cleared once it has settled. Cleared from inside it, it was not: with nothing held the close runs through
+        // without waiting, its `finally` came before the promise was stored, and the promise stood for good. Every
+        // close after the first answered "closed" and did nothing (owner, 2026-12-11: "close it exactly one time").
+        const request = (async () => {
+            if (this._holdsWork() && !await this._confirmDiscard()) return false;
+            this.close();
+            return true;
+        })();
+        this._closeRequest = request;
+        const clear = () => { if (this._closeRequest === request) this._closeRequest = null; };
+        request.then(clear, clear);
+        return request;
     }
 
     /** The open tool has work a close or a switch to another tool would throw away. */
@@ -227,8 +261,9 @@ class ForgeManager {
         const tool = FORGE_TOOLS.find(entry => entry.id === this.activeToolId);
         const tt = text => (window.I18n ? window.I18n.tText(text) : text);
         if (typeof RRDialog === 'undefined') return false;
+        const name = tool ? this._t(tool.nameKey) : this._t('menu.forge');
         return RRDialog.confirm(
-            `${tt('Discard the unsaved changes in')} ${this._t(tool.nameKey)}?`,
+            `${tt('Discard the unsaved changes in')} ${name}?`,
             { title: tt('Unsaved Changes'), ok: tt('Discard Changes'), danger: true });
     }
 
@@ -244,6 +279,7 @@ class ForgeManager {
             if ('projectPath' in instance) instance.projectPath = null;
             // The design last opened was another project's: saving under its name here must ask, and never move (delete) a file.
             if ('_openedDesign' in instance) instance._openedDesign = null;
+            if ('designGroup' in instance) instance.designGroup = '';
             if (instance.imageCache && typeof instance.imageCache.clear === 'function') instance.imageCache.clear();
         }
         this._mountedTool = null;
@@ -271,7 +307,9 @@ class ForgeManager {
                 <div class="rr-forge-workspace-body"></div>
             </div>`;
         this.workspaceModal.querySelector('.rr-forge-close').addEventListener('click', () => this.requestClose());
-        document.body.appendChild(this.workspaceModal);
+        const appendToMain = (document.body.__rrPopout_appendChild && document.body.__rrPopout_appendChild.original)
+            || (typeof Node !== 'undefined' && document.body instanceof Node ? Node.prototype.appendChild : document.body.appendChild);
+        appendToMain.call(document.body, this.workspaceModal);
         if (typeof RRForgeWindow !== 'undefined') RRForgeWindow.install(this.workspaceModal);
         window.RRKeyboardNavigation?.modal(this.workspaceModal, { onEscape: () => this.requestClose() });
     }
@@ -291,9 +329,11 @@ class ForgeManager {
 
         const activeTool = FORGE_TOOLS.find(t => t.id === this.activeToolId);
         const titleSuffix = activeTool ? ` | ${this._t(activeTool.nameKey)}` : '';
+        const titleText = this._t('menu.forge') + titleSuffix;
 
-        this.workspaceModal.querySelector('.rr-modal-title').textContent = this._t('menu.forge') + titleSuffix;
+        this.workspaceModal.querySelector('.rr-modal-title').textContent = titleText;
         this.workspaceModal.querySelector('.rr-forge-close').setAttribute('aria-label', this._tx('Close'));
+        this._syncPopoutTitle(titleText);
         this.workspaceModal.querySelector('.rr-forge-workspace-body').innerHTML = `
                     <div class="rr-forge-sidebar">
                         <div class="rr-forge-tools-header lit-section-header">${this._t('forge.tools')}</div>
@@ -318,15 +358,34 @@ class ForgeManager {
         }
     }
 
+    _syncPopoutTitle(titleText) {
+        const doc = this.workspaceModal?.ownerDocument;
+        if (doc && typeof document !== 'undefined' && doc !== document) doc.title = titleText;
+        if (typeof RRDetachedWindow !== 'undefined' && typeof RRDetachedWindow.refreshDock === 'function') {
+            RRDetachedWindow.refreshDock();
+        }
+    }
+
     /** The workspace's own words in the language now set, leaving the active tool's page as it is. */
     _relabelWorkspace() {
         const activeTool = FORGE_TOOLS.find(t => t.id === this.activeToolId);
+        const titleText = this._t('menu.forge') + (activeTool ? ` | ${this._t(activeTool.nameKey)}` : '');
         const title = this.workspaceModal.querySelector('.rr-modal-title');
-        if (title) title.textContent = this._t('menu.forge') + (activeTool ? ` | ${this._t(activeTool.nameKey)}` : '');
+        if (title) title.textContent = titleText;
+        const toolsHeader = this.workspaceModal.querySelector('.rr-forge-tools-header');
+        if (toolsHeader) toolsHeader.textContent = this._t('forge.tools');
+        const closeBtn = this.workspaceModal.querySelector('.rr-forge-close');
+        if (closeBtn && typeof closeBtn.setAttribute === 'function') closeBtn.setAttribute('aria-label', this._tx('Close'));
         this.workspaceModal.querySelectorAll('.rr-forge-sidebar-item').forEach(el => {
             const tool = FORGE_TOOLS.find(t => t.id === el.dataset.toolId), name = el.querySelector('.rr-forge-sidebar-name');
-            if (tool && name) name.textContent = this._t(tool.nameKey);
+            if (tool) {
+                const desc = this._t(tool.descriptionKey);
+                if (typeof el.setAttribute === 'function') el.setAttribute('title', desc);
+                else el.title = desc;
+                if (name) name.textContent = this._t(tool.nameKey);
+            }
         });
+        this._syncPopoutTitle(titleText);
     }
 
     _activateTool(toolId) {

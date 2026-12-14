@@ -209,7 +209,7 @@ class Database3DEditor {
             // A model's own file: in its folder, or its old source/ or textures/ (RRModelFolders).
             const at = parts.findIndex(part => part === 'source' || part === 'textures');
             const name = (at > 0 ? parts.slice(0, at) : parts.slice(0, -1)).join('/');
-            if (name) { this._releaseTemplate(name, true); delete this._templates[name]; }
+            if (name) for (const key of [name, Database3DEditor.gameKey(name)]) { this._releaseTemplate(key, true); delete this._templates[key]; }
         }
         this._statsCache = null;
         if (typeof RREventPreviewModels !== 'undefined' && RREventPreviewModels.clear) RREventPreviewModels.clear();
@@ -1467,12 +1467,22 @@ class Database3DEditor {
     static EMPTY_THUMBNAIL_BYTES = 320;
 
     /** Templates cached per model: the preview and the thumbnails share them. */
+    /**
+     * A model as loaded for a picker or preview. This page shows a Character or Prop Builder model in its studio
+     * form (its authored PBR, lit by the studio's own lamps); `{ studio: false }` asks for it as the game draws it
+     * (map-lit materials), kept apart under its own key (`Database3DEditor.gameKey`). The battle previews ask for
+     * that: they light a model the game's way, and a studio material there had no lamp and drew black (owner,
+     * 2026-12-13: Elija blacked out in the Action Sequences test, after his Idle was set on this page).
+     */
+    static gameKey(name) { return name + '\u0001game'; }
+
     async _loadTemplate(entry, options = {}) {
         this._ensureProjectCaches();
         const project = this._project();
         if (!this._templates) this._templates = {};
-        const templates = this._templates;
-        if (templates[entry.name]) { this._touchTemplate(entry.name); return templates[entry.name]; }
+        const templates = this._templates, studio = options.studio !== false;
+        const key = studio ? entry.name : Database3DEditor.gameKey(entry.name);
+        if (templates[key]) { this._touchTemplate(key); return templates[key]; }
         const ready = (typeof window !== 'undefined' && window.THREE && window.Reactor3D?.extensionsLoaded?.())
             || (this.projectController.mapEditor3D && this.projectController.mapEditor3D.ensureLibraries
                 && await this.projectController.mapEditor3D.ensureLibraries());
@@ -1500,12 +1510,12 @@ class Database3DEditor {
             // The format of the file found, not of the entry: a model converted to GLB is read as one, whatever the
             // list it was clicked in still said (owner, 2026-12-05: a converted model did not show until a restart).
             const format = path.extname(filePath).toLowerCase() || entry.ext || '.glb';
-            templates[entry.name] = Reactor3D.readModelAsync
+            templates[key] = Reactor3D.readModelAsync
                 ? await Reactor3D.readModelAsync(buffer, format, baseUrl, entry.texture || '',
-                    { beforeBuild: options.beforeBuild, studio: true })
-                : Reactor3D.readModel(buffer, format, baseUrl, entry.texture || '', { studio: true });
-            if (templates === this._templates) { this._touchTemplate(entry.name); this._trimTemplates(); }
-            return templates[entry.name];
+                    { beforeBuild: options.beforeBuild, studio })
+                : Reactor3D.readModel(buffer, format, baseUrl, entry.texture || '', { studio });
+            if (templates === this._templates) { this._touchTemplate(key); this._trimTemplates(); }
+            return templates[key];
         } catch (error) {
             return null;
         }
@@ -2100,8 +2110,7 @@ class Database3DEditor {
 
             // Every cache that holds the old geometry has to let go, or the
             // editor keeps drawing the model it loaded at startup.
-            this._releaseTemplate(entry.name, true);
-            delete this._templates[entry.name];
+            for (const key of [entry.name, Database3DEditor.gameKey(entry.name)]) { this._releaseTemplate(key, true); delete this._templates[key]; }
             this._statsCache = null;
             if (typeof RREventPreviewModels !== 'undefined' && RREventPreviewModels.clear) RREventPreviewModels.clear();
             // Through whichever controller can reach the map: the database's
@@ -5095,8 +5104,15 @@ class Database3DEditor {
         if (!this._transformWork) return;
         // The three keys the game reads: the work also carries the surface and look its reader hands back.
         const { offset, rotate, scale } = this._transformWork;
+        const before = this.rawTransform;
         this.rawTransform = JSON.parse(JSON.stringify({ offset, rotate, scale }));
-        this.saveRules();
+        try {
+            this.saveRules();
+        } catch (error) {
+            // Not written: the old value stays the saved one, so the change still shows as unsaved.
+            this.rawTransform = before;
+            throw error;
+        }
         if (!quiet) this.renderEditCard();
         this._refreshUnsaved();
     }
@@ -9370,36 +9386,55 @@ class Database3DEditor {
      */
     static withRiderSeats(block, list, hardpoints) {
         const plain = value => !!value && typeof value === 'object' && !Array.isArray(value);
+        const round3 = value => Math.round(value * 1000) / 1000;
         const out = plain(block) ? JSON.parse(JSON.stringify(block)) : {};
         const before = Array.isArray(out.seats) ? out.seats : [];
+        const beforeSeats = before.map(seat => {
+            if (!plain(seat)) return seat;
+            const copy = JSON.parse(JSON.stringify(seat));
+            for (const key of Database3DEditor.RIDER_POINTS) {
+                if (plain(copy[key]) && Array.isArray(copy[key].at) && copy[key].at.length === 3 && copy[key].at.every(Number.isFinite)) copy[key].at = copy[key].at.map(round3);
+            }
+            return copy;
+        });
         out.seats = (list || []).map(entry => {
             const from = entry && Number.isInteger(entry.from) ? before[entry.from] : null;
             const seat = plain(from) ? JSON.parse(JSON.stringify(from)) : {};
             for (const key of Database3DEditor.RIDER_POINTS) {
                 const at = entry && entry.markers && entry.markers[key];
                 if (!Array.isArray(at) || at.length !== 3 || !at.every(Number.isFinite)) continue;
-                seat[key] = Object.assign({}, plain(seat[key]) ? seat[key] : {}, { at: at.map(value => Math.round(value * 1000) / 1000) });
+                seat[key] = Object.assign({}, plain(seat[key]) ? seat[key] : {}, { at: at.map(round3) });
             }
             return seat;
         });
+        const hadGuessedSeats = Array.isArray(out.guessed) && out.guessed.includes('seats');
         if (Array.isArray(out.guessed)) {
             out.guessed = out.guessed.filter(name => name !== 'seats');
             if (!out.guessed.length) delete out.guessed;
         }
+        if (hadGuessedSeats || JSON.stringify(out.seats) !== JSON.stringify(beforeSeats)) out.seatsEdited = true;
         // Hardpoints, when given: `hardpoints` alone is written (the day's `guns` it replaces goes), each entry keeping
         // the other keys of the one it came from; none leaves no key.
         if (Array.isArray(hardpoints)) {
+            const beforeHardpoints = (Array.isArray(out.hardpoints) ? out.hardpoints : []).map(entry => {
+                if (!plain(entry)) return entry;
+                const copy = JSON.parse(JSON.stringify(entry));
+                if (Array.isArray(copy.at) && copy.at.length === 3 && copy.at.every(Number.isFinite)) copy.at = copy.at.map(round3);
+                return copy;
+            });
+            const hadGuns = Array.isArray(out.guns) && out.guns.length > 0;
             const source = { hardpoints: Array.isArray(out.hardpoints) ? out.hardpoints : [], guns: Array.isArray(out.guns) ? out.guns : [] };
             const written = hardpoints.filter(point => point && Array.isArray(point.at) && point.at.length === 3 && point.at.every(Number.isFinite)).map(point => {
                 const from = point.from && source[point.from.key] ? source[point.from.key][point.from.index] : null;
                 const entry = plain(from) ? JSON.parse(JSON.stringify(from)) : {};
                 delete entry.slot;
                 const result = Number.isInteger(point.slot) && point.slot >= 0 ? { slot: point.slot } : {};
-                return Object.assign(result, entry, { at: point.at.map(value => Math.round(value * 1000) / 1000) });
+                return Object.assign(result, entry, { at: point.at.map(round3) });
             });
             delete out.guns;
             if (written.length) out.hardpoints = written;
             else delete out.hardpoints;
+            if (hadGuns || JSON.stringify(written) !== JSON.stringify(beforeHardpoints)) out.hardpointsEdited = true;
         }
         return out;
     }

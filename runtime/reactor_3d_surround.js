@@ -81,7 +81,8 @@
             }
         }
         const neighbors = R.normalizeNeighbors(raw.neighbors), levels = R.normalizeLevels(raw.levels), layered = Object.keys(levels).length > 0;
-        if (style === "none" && !Object.keys(edges).length && !Object.keys(neighbors).length && !layered) return null;
+        const openings = R.Openings ? R.Openings.normalize(raw.openings) : [];
+        if (style === "none" && !Object.keys(edges).length && !Object.keys(neighbors).length && !layered && !openings.length) return null;
         const D = R.SURROUND_DEFAULTS, range = R.SURROUND_DISTANCE;
         const out = {
             style, edges, neighbors,
@@ -96,6 +97,7 @@
         };
         // (Only a map that has one says so: every other map's settings are what they were.)
         if (layered) out.levels = levels;
+        if (openings.length) out.openings = openings;
         return out;
     };
 
@@ -164,6 +166,11 @@
         if (!other) { const record = R.Neighbors.request(level.map); other = record && record.state === "ready" ? record.map : null; }
         if (!other) return null;
         const top = rise + R.levelBase(other, side, level);
+        // (Under a room's ceiling nothing is crossed up past it but an opening: halfway was inside the Reactor room, at
+        // 13 of its 25 tiles, and a body that came out of a custom opening in its ceiling was sent to the Lake, owner's
+        // Demo, 2026-12-07.)
+        const room = outside && R.roomFor ? R.roomFor(mapData) : null;
+        if (room && room.ceiling) return Math.max(top / 2, R.levelTop(mapData));
         return outside ? top / 2 : Math.max(top / 2, top - R.LEVEL_CROSS);
     };
     /**
@@ -342,6 +349,267 @@
         return levels;
     };
     R.NO_LEVELS = Object.freeze({});
+
+    // ----------------------------------------------------------------------------------------------------------
+    // Custom openings (Beyond the Border › Custom Openings, and the Stargate Gun's two ends)
+    //
+    // An opening on one side of a tile: in its floor, in its ceiling, or in the wall on its north, east, south or west
+    // side, at a height (the ground of the tile unless said; a ceiling's at the map's room height), `w` tiles wide and
+    // `h` tall (a floor or ceiling opening: `w` across and `h` down). It leads to an opening on the same map or another:
+    // `to` is that end, `{ map, x, y, z?, side }`. A body that goes into one comes out of the other, going on as it went
+    // where it can: walked into a wall it walks out of the other end, fallen into a floor it falls out of a ceiling (or
+    // is thrown up out of a floor) at the speed it had. Stored on the map in `surround.openings`; the editor writes the
+    // other end into the other map when it saves. The Stargate Gun's two ends are the game's own
+    // (`$gameSystem._rrGunOpenings`), on any map: each leads to the other once both are made.
+    // ----------------------------------------------------------------------------------------------------------
+    const O = R.Openings = {
+        SIDES: ["floor", "ceiling", "north", "east", "south", "west"],
+        /** A wall side: the step into it (across, down) and the direction a character faces walking into it. */
+        WALLS: { north: [0, -1, 8], east: [1, 0, 6], south: [0, 1, 2], west: [-1, 0, 4] },
+        BACK: { north: "south", south: "north", east: "west", west: "east", floor: "ceiling", ceiling: "floor" },
+        /** A facing's yaw in degrees (the camera's: north 0, east 90), and the way its right hand points along the walls (+1: east or south). */
+        YAW: { 8: 0, 6: 90, 2: 180, 4: 270 }, RIGHT: { 8: 1, 6: 1, 2: -1, 4: -1 },
+        /** The most a map keeps, and how large one may be. */
+        MOST: 32, WIDEST: 16,
+        /** A wall opening a body walks through: as tall as a body and some. */
+        WALL_TALL: 3.5,
+        /** How far under a floor opening there is nothing to stand on, and how far into it a body goes before it is through. */
+        DEPTH: 60, THROUGH: 0.6,
+        /** Frames an end that was just come out of is not gone into again. */
+        REST: 12,
+        /** The least speed (tiles a frame) a body is thrown up out of a floor opening with: about a jump's. */
+        POP: 0.16,
+        /** The gun's ends: blue and orange. An opening made in the editor glows the colour it is given (this one unless said). */
+        COLORS: { a: "#3aa0ff", b: "#ff8a1f", map: "#46e0d0" },
+        enabled: true, version: 0, stats: { crossed: 0 }
+    };
+    const sideOf = value => (O.SIDES.indexOf(value) >= 0 ? value : "north");
+    const endOf = (raw, own) => {
+        const out = { x: Math.round(clamp(num(raw.x, 0), 0, 9999)), y: Math.round(clamp(num(raw.y, 0), 0, 9999)), side: sideOf(raw.side) };
+        if (raw.z !== undefined && raw.z !== null && raw.z !== "" && Number.isFinite(Number(raw.z))) out.z = Math.round(clamp(Number(raw.z), -200, 400) * 100) / 100;
+        if (!own) out.map = Math.round(num(raw.map, 0));
+        return out;
+    };
+    /** A map's custom openings as stored, checked: each `{ id, x, y, z?, side, w, h, color?, name?, to: { map, x, y, z?, side } | null }`. */
+    O.normalize = function(raw) {
+        const out = [];
+        if (!Array.isArray(raw)) return out;
+        const ids = new Set();
+        for (const entry of raw) {
+            if (!entry || typeof entry !== "object" || out.length >= O.MOST) continue;
+            const end = endOf(entry, true);
+            let id = typeof entry.id === "string" && entry.id.trim() ? entry.id.trim().slice(0, 40) : "o" + (out.length + 1);
+            while (ids.has(id)) id += "+";
+            ids.add(id);
+            const flat = end.side === "floor" || end.side === "ceiling";
+            const shaped = { id, x: end.x, y: end.y };
+            if (end.z !== undefined) shaped.z = end.z;
+            shaped.side = end.side;
+            shaped.w = Math.round(clamp(num(entry.w, 1), 1, O.WIDEST));
+            shaped.h = flat ? Math.round(clamp(num(entry.h, 1), 1, O.WIDEST)) : Math.round(clamp(num(entry.h, O.WALL_TALL), 1, 40) * 100) / 100;
+            if (typeof entry.color === "string" && /^#[0-9a-f]{6}$/i.test(entry.color)) shaped.color = entry.color.toLowerCase();
+            if (typeof entry.name === "string" && entry.name.trim()) shaped.name = entry.name.trim().slice(0, 60);
+            // A Database animation played on whoever comes out of it (an effect made in the Effekseer forge, as any).
+            const animation = Math.round(num(entry.animation, 0));
+            if (animation > 0) shaped.animation = animation;
+            // A Database animation played over the opening, looped (the Stargate Gun's: the Forge's stargate portal).
+            const portal = Math.round(num(entry.portalAnimation, 0));
+            if (portal > 0) shaped.portalAnimation = portal;
+            // One way only: the other end is not made a way back (on its map, or on this one).
+            if (entry.oneWay === true) shaped.oneWay = true;
+            const to = entry.to && typeof entry.to === "object" ? endOf(entry.to, false) : null;
+            shaped.to = to && to.map > 0 ? to : null;
+            out.push(shaped);
+        }
+        return out;
+    };
+    const openingsKept = new WeakMap();
+    /** A map's own openings, read once for the settings they were read from. */
+    O.of = function(mapData) {
+        const surround = mapData && mapData.reactor3d && mapData.reactor3d.surround, raw = surround && surround.openings;
+        if (!Array.isArray(raw) || !raw.length) return O.NONE;
+        // (Asked at every ground height: kept for the list it was read from. The editor puts a new list for each change.)
+        const was = openingsKept.get(raw);
+        if (was && was.length === raw.length) return was.list;
+        const list = O.normalize(raw);
+        openingsKept.set(raw, { length: raw.length, list });
+        return list;
+    };
+    O.NONE = Object.freeze([]);
+
+    /** The number of a map: the map played's (the data the game holds of it has none), else what its data says. */
+    O.idOf = mapData => (mapData && root.$dataMap === mapData && root.$gameMap && root.$gameMap.mapId ? root.$gameMap.mapId() : (mapData && Number(mapData.id)) || 0);
+
+    /** The gun's ends, as the game holds them: `{ a, b }`, each `{ map, x, y, z, side, w, h }` or null. */
+    O.gunEnds = function() {
+        const system = root.$gameSystem, ends = system && system._rrGunOpenings;
+        return ends && typeof ends === "object" ? ends : { a: null, b: null };
+    };
+    /** Every opening of a map as the game plays it: its own, and the gun's ends made on it (each leading to the other). */
+    let gunKept = null;
+    /**
+     * A map's openings with the way back of each that leads elsewhere on the same map (not one way): stored once, an
+     * opening on the map leads to a place on it and back. (One to another map gets its way back written into that
+     * map when the editor saves.)
+     */
+    const backsKept = new WeakMap();
+    O.withBacks = function(list, id) {
+        if (!list.length || !id) return list;
+        const was = backsKept.get(list);
+        if (was && was.id === id) return was.list;
+        const out = list.slice();
+        for (const end of list) {
+            if (!end.to || end.to.map !== id || end.oneWay) continue;
+            if (out.some(o => o.side === end.to.side && o.x === end.to.x && o.y === end.to.y)) continue;
+            const back = { id: end.id + "~back", x: end.to.x, y: end.to.y, side: end.to.side, w: end.w, h: end.h, back: true, to: { map: id, x: end.x, y: end.y, side: end.side } };
+            if (Number.isFinite(end.to.z)) back.z = end.to.z;
+            if (Number.isFinite(end.z)) back.to.z = end.z;
+            for (const key of ["color", "animation", "name"]) if (end[key]) back[key] = end[key];
+            out.push(back);
+        }
+        backsKept.set(list, { id, list: out });
+        return out;
+    };
+    O.here = function(mapData) {
+        const id = O.idOf(mapData), own = O.withBacks(O.of(mapData), id);
+        if (!root.$gameSystem || !root.$gameSystem._rrGunOpenings) return own;
+        const ends = O.gunEnds();
+        if (!id) return own;
+        // (The gun puts a new record each time it fires, and a save loaded is another: either is read again.)
+        if (gunKept && gunKept.id === id && gunKept.ends === ends && gunKept.own === own) return gunKept.list;
+        const list = own.slice();
+        for (const key of ["a", "b"]) {
+            const end = ends[key], other = ends[key === "a" ? "b" : "a"];
+            if (!end || end.map !== id) continue;
+            const made = { id: "gun-" + key, gun: key, x: end.x, y: end.y, side: end.side, w: end.w || 1, h: end.h || O.WALL_TALL, color: end.color || O.COLORS[key],
+                to: other ? { map: other.map, x: other.x, y: other.y, z: other.z, side: other.side } : null };
+            if (Number.isFinite(end.z)) made.z = end.z;
+            if (end.portalAnimation > 0) made.portalAnimation = end.portalAnimation;
+            list.push(made);
+        }
+        gunKept = { id, ends, own, list };
+        return list;
+    };
+
+    /** Where an end's bottom (a wall's), its floor or its ceiling is: as said, else the ground of its tile (a ceiling: the map's room height). */
+    O.zOf = function(mapData, end) {
+        if (Number.isFinite(end.z)) return end.z;
+        if (end.side === "ceiling") return R.levelTop(mapData);
+        if (!mapData || !R.ownGroundAt) return 0;
+        const was = O.enabled;
+        O.enabled = false;
+        try { return R.ownGroundAt(mapData, end.x + 0.5, end.y + 0.5); } finally { O.enabled = was; }
+    };
+    /** Whether an end covers a tile: a wall's along its wall (the tile in front of it), a floor's or a ceiling's across and down. */
+    O.covers = function(end, tx, ty) {
+        if (end.side === "floor" || end.side === "ceiling") return tx >= end.x && tx < end.x + end.w && ty >= end.y && ty < end.y + end.h;
+        return end.side === "north" || end.side === "south" ? ty === end.y && tx >= end.x && tx < end.x + end.w : tx === end.x && ty >= end.y && ty < end.y + end.w;
+    };
+
+    /**
+     * Under a floor opening there is nothing to stand on (`groundHeightAt` asks): a body steps onto it and falls in.
+     * Null where there is none. One that leads nowhere yet (a gun's end with no other) is floor.
+     */
+    O.groundAt = function(mapData, wx, wz, near) {
+        const list = O.here(mapData);
+        if (!list.length || !O.hasFloor(list)) return null;
+        const tx = Math.floor(wx), ty = Math.floor(wz);
+        for (let i = 0; i < list.length; i++) {
+            const end = list[i];
+            if (end.side !== "floor" || !end.to || !O.covers(end, tx, ty)) continue;
+            const z = O.zOf(mapData, end);
+            // (Asked from well under it: what is down there is that place's own.)
+            if (Number.isFinite(near) && near < z - O.DEPTH / 2) continue;
+            return z - O.DEPTH;
+        }
+        return null;
+    };
+
+    const floorsKept = new WeakMap();
+    /** Whether a list has a floor end that leads somewhere (most have none: nothing more is asked). */
+    O.hasFloor = function(list) {
+        let has = floorsKept.get(list);
+        if (has === undefined) { has = list.some(end => end.side === "floor" && !!end.to); floorsKept.set(list, has); }
+        return has;
+    };
+
+    /** The end of `mapData` a body on tile (`tx`, `ty`) at height `alt` goes into stepping `side` (a wall's side), or null. */
+    O.wallAt = function(mapData, tx, ty, side, alt) {
+        const list = O.here(mapData);
+        for (let i = 0; i < list.length; i++) {
+            const end = list[i];
+            if (end.side !== side || !end.to || !O.covers(end, tx, ty)) continue;
+            const z = O.zOf(mapData, end);
+            // Its feet within the opening and no more than a step under it.
+            if (alt >= z - 0.75 && alt <= z + end.h - 1) return end;
+        }
+        return null;
+    };
+    /** The floor end a body at height `alt` has gone into (deep enough), or the ceiling end its head has reached; null else. */
+    O.verticalAt = function(mapData, tx, ty, alt, vz, body) {
+        const list = O.here(mapData);
+        for (let i = 0; i < list.length; i++) {
+            const end = list[i];
+            if (!end.to || (end.side !== "floor" && end.side !== "ceiling") || !O.covers(end, tx, ty)) continue;
+            const z = O.zOf(mapData, end);
+            if (end.side === "floor" && vz <= 0 && alt < z - O.THROUGH && alt > z - O.DEPTH / 2) return end;
+            if (end.side === "ceiling" && vz > 0 && alt + body >= z - 0.05 && alt < z) return end;
+        }
+        return null;
+    };
+
+    /**
+     * Where a body comes out after going into `from`: `{ map, x, y, alt, vz, d, walk, side }`, in the other map's own
+     * tiles and heights. `body`: `{ x, y, over, vz, d }` (its tile, how far its feet were over the bottom of a wall's
+     * opening, its fall and its facing). `there` is the other map's data when it is known (for its ground where the
+     * height is not said).
+     */
+    O.exit = function(from, body, there) {
+        const to = from.to;
+        if (!to) return null;
+        const fromWall = !!O.WALLS[from.side], toWall = !!O.WALLS[to.side];
+        // Across the opening: the same place along it, held to the other end. Between two walls it is counted from the
+        // walker's left on both sides (going in, and coming out facing away): counted from the west or north end of
+        // each, a north wall into another north wall came out mirrored, the left end out of the right.
+        const along = fromWall ? (from.side === "north" || from.side === "south" ? body.x - from.x : body.y - from.y) : body.x - from.x;
+        const down = fromWall ? 0 : body.y - from.y;
+        const width = Math.max(1, from.w || 1), deep = toWall ? 1 : Math.max(1, from.h || 1);
+        let a = Math.max(0, Math.min(width - 1, Math.round(along))), b = Math.max(0, Math.min(deep - 1, Math.round(down)));
+        const outFacing = toWall ? O.WALLS[O.BACK[to.side]][2] : 0;
+        if (fromWall && toWall && O.RIGHT[O.WALLS[from.side][2]] !== O.RIGHT[outFacing]) a = width - 1 - a;
+        let x = to.x, y = to.y;
+        if (toWall) { if (to.side === "north" || to.side === "south") x += a; else y += a; }
+        else { x += a; y += b; }
+        const z = Number.isFinite(to.z) ? to.z : (there ? O.zOf(there, { x, y, side: to.side }) : 0);
+        const speed = Math.abs(Number(body.vz) || 0);
+        // `known`: the height there was said or worked out; else worked out on arrival from `base` (Game_Player.arriveByOpening).
+        const out = { map: to.map, x, y, d: body.d || 2, alt: z, vz: 0, walk: false, side: to.side, base: z, known: Number.isFinite(to.z) || !!there, from: from.id };
+        if (from.animation) out.animation = from.animation;
+        // How the way out is turned from the way in, for a view that turns with the player (third and first person:
+        // Game_Player.arriveByOpening): wall to wall, by the turn between the two walls (in by a north wall and out of
+        // a west one is a quarter turn right: forward is east now); out of a wall from a floor or a ceiling, the view
+        // faces out of it (`faceOut`). Into a floor or a ceiling the view stays.
+        if (fromWall && toWall) out.turn = ((O.YAW[outFacing] - O.YAW[O.WALLS[from.side][2]]) % 360 + 360) % 360;
+        else if (toWall) out.faceOut = true;
+        // Fallen into a floor (or up into a ceiling) and out of a wall: the fall's speed throws it out of the wall
+        // (Game_Player.arriveByOpening: a leap). Gravity is the world's own; the way the body goes turns with the ends.
+        if (!fromWall && toWall && speed > 0) out.fling = speed;
+        if (toWall) {
+            // Out of a wall: facing away from it, stepping out, as far over its bottom as it went in over the other's.
+            out.d = outFacing;
+            out.alt = z + Math.max(0, Number(body.over) || 0);
+            out.walk = true;
+        } else if (to.side === "floor") {
+            // Up out of a floor, as fast as it went in (a walk in: as high as a jump).
+            out.alt = z + 0.05;
+            out.vz = Math.max(speed, O.POP);
+        } else {
+            // Down out of a ceiling, its head under it, as fast as it went in.
+            out.alt = z - (root.ReactorPhysics ? root.ReactorPhysics.BODY_HEIGHT : 3) - 0.05;
+            out.vz = -speed;
+        }
+        return out;
+    };
 
     /**
      * Where someone at height `alt` (tiles over the map's ground level) on tile (x, y) has gone: past the middle
@@ -2014,6 +2282,7 @@
         const cross = N.crossing, old = N.live;
         if (!cross || cross.to !== mapId || !old || !old.scene || !old.scene._scene) return null;
         if (cross.level) return R.Levels.adopt(mapId, cross, old);
+        if (cross.opening) return R.Openings.adopt(mapId, cross, old);
         const bodies = old.scene._neighborBodies || {}, body = bodies[cross.side];
         if (!body || body.mapId !== mapId) return null;
         // (What else stands beside the map left stays beside it: nothing behind the party changes as it crosses.)
@@ -2067,14 +2336,17 @@
     // break (N.begin, L.adopt), as over a border: its world becomes the map's own and the world left stands on
     // over it (or under).
 
-    const L = R.Levels = { enabled: true, bodies: null, main: null, cut: null, CUTS: 4, stats: { built: 0 } };
+    const L = R.Levels = { enabled: true, ROOM_CLIP: true, bodies: null, main: null, cut: null, CUTS: 4, stats: { built: 0 } };
     L.cutUniforms = function() {
         // `rrLvlOver`: above its first height only what lies within its second of an opening is drawn (the editor's
         // view of the map over the one being edited: the part around the opening, not a lid over the whole map).
         return L.cut || (L.cut = { rrLvlBox: { value: new Float32Array(4 * L.CUTS) }, rrLvlBand: { value: new Float32Array(4 * L.CUTS) }, rrLvlCount: { value: 0 },
             rrLvlOver: { value: new Float32Array([L.NO_CROP, 0]) },
             // The map under this one: its tiles (x0, z0, x1, z1) and its top, in this map's measure. Under that it is not in this map's water.
-            rrLvlFoot: { value: new Float32Array(4) }, rrLvlTop: { value: -1e9 } });
+            rrLvlFoot: { value: new Float32Array(4) }, rrLvlTop: { value: -1e9 },
+            // A room with a map over it, played: past its tiles (x0, z0, x1, z1), between the heights of `rrLvlRock`,
+            // nothing is drawn (L.rock).
+            rrLvlRoom: { value: new Float32Array(4) }, rrLvlRock: { value: new Float32Array(2) } });
     };
     /** Where a level's first tile lies from this map's: across, up and down the map. */
     L.offsetOf = (side, level, rise) => ({ x: level.x || 0, y: side === "below" ? -rise : rise, z: level.y || 0 });
@@ -2192,6 +2464,17 @@
     };
 
     /**
+     * Whether the map on `side` is on its way to standing built (read, or being built a part a frame): a body that
+     * crosses waits for it (Game_Player.leaveByLevel) rather than going with a fade. False where it never will be:
+     * levels off, the map failed, or no world is played.
+     */
+    L.coming = function(side) {
+        if (!L.enabled || !N.enabled || !N.live || N.live.scene !== L.main || !root.$dataMap) return false;
+        const level = R.levelsOf(root.$dataMap)[side], record = level ? N.records.get(level.map) : null;
+        return !!level && !(record && record.state === "failed");
+    };
+
+    /**
      * The scene of the map passed into through an opening, for its spriteset: the world that stood under (or
      * over) the map left, as it stands, with the map left standing over it (or under) in its turn. Null when
      * there is none (the map is then built as any map is).
@@ -2258,10 +2541,20 @@
         if (root.$dataMap && scene.addSurround) { try { scene.addSurround(root.$dataMap); } catch (error) { /* the map stands without it */ } }
         // The map left stands on, kept by its old spriteset no longer.
         old.scene._neighborKept = true;
-        const back = cross.side === "below" ? "above" : "below", at = { x: -o.x, z: -o.z };
+        // It stands where it was (over the map entered, or under), unless the map entered has it on the side the party
+        // goes on to and not behind: a fall without end, the Reactor room under the Lake and the Lake under the room.
+        // There it is the map ahead, stood where the map entered's own entry puts it: built anew under each map, it
+        // was not ready after the Lake's short fall, the crossing went with a fade and the party fell on through
+        // the ground during it (owner, 2026-12-07).
+        const kept = N.records.get(cross.from);
+        const record = (kept && kept.state === "ready" ? kept : null) || N.played(cross.from, N.leftMap);
+        const ahead = R.levelsOf(root.$dataMap)[cross.side];
+        const rise = ahead && ahead.map === cross.from && record && record.map ? R.levelRise(root.$dataMap, cross.side, ahead, record.map) : null;
+        const loop = Number.isFinite(rise), back = loop ? cross.side : (cross.side === "below" ? "above" : "below");
+        const place = loop ? L.offsetOf(back, ahead, rise) : { x: -o.x, y: -o.y, z: -o.z }, at = { x: place.x, z: place.z };
         const group = new THREE.Group();
         group.name = "level:" + back;
-        group.position.set(-o.x, -o.y, -o.z);
+        group.position.set(place.x, place.y, place.z);
         old.scene._scene.matrixWorldAutoUpdate = true;
         group.add(old.scene._scene);
         scene._scene.add(group);
@@ -2271,11 +2564,11 @@
         group.updateMatrixWorld(true);
         if (old.scene._groundFrame) old.scene._groundFrame.shift.set(at.x, 0, at.z);
         if (old.scene._sky) old.scene._sky.visible = false;
-        const kept = N.records.get(cross.from);
-        const record = (kept && kept.state === "ready" ? kept : null) || N.played(cross.from, N.leftMap);
         L.shade(old.scene, back, record && record.map);
         // (`key`: worked out against the entered map's own entry on its first frame, L.update.)
-        L.bodies = { [back]: { mapId: cross.from, side: back, scene: old.scene, group, offset: at, at, rise: -o.y, record, props: null, ahead: null, settle: 0, stage: 0, masks: 0, key: null, played: true } };
+        L.bodies = { [back]: { mapId: cross.from, side: back, scene: old.scene, group, offset: at, at, rise: place.y, record, props: null, ahead: null, settle: 0, stage: 0, masks: 0, key: null, played: true } };
+        scene._rrLvlClipSig = null;
+        old.scene._rrLvlClipSig = null;
         L.main = scene;
         N.leftMap = null;
         L.stats.adopted = (L.stats.adopted || 0) + 1;
@@ -2312,6 +2605,70 @@
         // (Half a tile over each side: its walls stand on its very edge.)
         cut.rrLvlFoot.value.set([body.offset.x - 0.5, body.offset.z - 0.5, body.offset.x + lower.width + 0.5, body.offset.z + lower.height + 0.5]);
         cut.rrLvlTop.value = body.rise + R.levelTop(lower) + 0.1;
+    };
+
+    /**
+     * A room played under a map: past its walls, from its floor to its ceiling, is the ground the map over stands on,
+     * and nothing of that map is drawn there. The Lake over the Reactor room is 120 tiles a side and its ground falls
+     * away from the hilltop the opening is cut in: 1,252 of its tiles lay at the room's own heights outside its walls,
+     * and showed where a wall near the camera was cut away (owner, 2026-12-07). Only a room with a ceiling: an open
+     * map under another is seen from the side as it stands.
+     */
+    L.rock = function(cut, mapData) {
+        const room = R.roomFor ? R.roomFor(mapData) : null;
+        if (!room || !room.ceiling) return;
+        cut.rrLvlRoom.value.set([-0.5, -0.5, mapData.width + 0.5, mapData.height + 0.5]);
+        // Past a closed room's walls, hide both the map over it below the ceiling and any map under it.
+        cut.rrLvlRock.value[0] = L.ROOM_CLIP ? -1e9 : -0.5;
+        cut.rrLvlRock.value[1] = R.levelTop(mapData) + 0.06;
+    };
+
+    /**
+     * Closed-room level-body clip `(floor, top, mode)` for `injectLevelCut`:
+     * mode `0` off, `1` above body (clipped below ceiling & windowed through ceiling openings),
+     * `-1` below body (clipped above floor & windowed through floor openings), `2` shared by both.
+     */
+    L.clipRange = function(side, mapData, level) {
+        if (!L.ROOM_CLIP || !side || !mapData) return [0, 0, 0];
+        const room = R.roomFor ? R.roomFor(mapData) : null;
+        if (!room || !room.ceiling) return [0, 0, 0];
+        const floor = Math.min(0, level && level.openings && level.openings.length && R.levelBase ? R.levelBase(mapData, side, level) : 0);
+        const top = R.levelTop(mapData);
+        if (side === "above") return [floor, top, 1];
+        if (side === "below") return [floor, top, -1];
+        return [0, 0, 0];
+    };
+
+    /** Write `(floor, top, mode)` into every material of `scene._scene` (skipping nested `level:*` groups on the played scene).
+     *  When `seen` is provided, a material shared by both `above` and `below` gets mode `2` so neither body clobbers the other. */
+    L.applyClip = function(scene, floor, top, mode, skipLevels, seen) {
+        if (!scene || !scene._scene) return;
+        const setMat = mat => {
+            if (!mat) return;
+            const u = mat.__rrLvlClip || (mat.__rrLvlClip = { value: new Float32Array(3) });
+            if (seen && seen.has(mat)) {
+                const prev = u.value[2];
+                if (prev !== mode && prev !== 0 && mode !== 0) {
+                    u.value[0] = Math.min(u.value[0], floor);
+                    u.value[1] = Math.max(u.value[1], top);
+                    u.value[2] = 2;
+                }
+            } else {
+                u.value[0] = floor; u.value[1] = top; u.value[2] = mode;
+                if (seen) seen.add(mat);
+            }
+        };
+        const walk = obj => {
+            if (!obj) return;
+            if (skipLevels && obj.name && obj.name.indexOf("level:") === 0) return;
+            if (obj.material) {
+                if (Array.isArray(obj.material)) for (let i = 0; i < obj.material.length; i++) setMat(obj.material[i]);
+                else setMat(obj.material);
+            }
+            const kids = obj.children;
+            if (kids) for (let i = 0; i < kids.length; i++) walk(kids[i]);
+        };
+        walk(scene._scene);
     };
 
     /** The boxes and heights the opening of a level cuts this frame, added to what is cut. */
@@ -2442,8 +2799,17 @@
         cut.rrLvlCount.value = 0;
         cut.rrLvlOver.value[0] = L.NO_CROP;
         cut.rrLvlTop.value = -1e9;
+        cut.rrLvlRock.value[0] = 0; cut.rrLvlRock.value[1] = 0;
         if (!L.enabled || !scene || !scene._scene || !mapData) { if (!L.enabled) L.drop(); return; }
         const levels = R.levelsOf(mapData);
+        const hasLevels = levels !== R.NO_LEVELS && (levels.above || levels.below);
+        // Reset main's clip once after adopting a former level body (zero work on maps without levels).
+        if (scene._rrLvlClipSig !== "main") {
+            L.applyClip(scene, 0, 0, 0, true, null);
+            scene._rrLvlClipSig = "main";
+        }
+        const clipSeen = hasLevels ? (L._clipSeen || (L._clipSeen = new Set())) : null;
+        if (clipSeen) clipSeen.clear();
         let blend = 1;
         for (const side of R.LEVEL_SIDES) {
             const level = levels[side], sky = !!(level && level.sky), open = !!(level && level.openings && level.openings.length) || sky;
@@ -2466,7 +2832,7 @@
             // Open sky: the whole map there, seen from anywhere, with no cut, no lining and no sky of its own.
             // (Open sky: the map played draws the one sky; the other's is not stood round anything.)
             // Near the crossing its sky shows behind this one's, which fades to half at the middle (L.skyBlend).
-            if (sky) { body.group.visible = true; L.unline(side); blend = Math.min(blend, L.skyBlend(body, mapData, side, level, record.map, live.camera ? live.camera.position : null)); continue; }
+            if (sky) { body.group.visible = true; L.unline(side); L.applyClip(body.scene, 0, 0, 0, false, clipSeen); blend = Math.min(blend, L.skyBlend(body, mapData, side, level, record.map, live.camera ? live.camera.position : null)); continue; }
             const overhead = L.overhead(mapData, side, live.camera ? live.camera.position : null);
             body.group.visible = !overhead;
             L.cutFor(cut, mapData, side, level, record.map);
@@ -2475,6 +2841,9 @@
             const lining = L.linings[side];
             if (lining && lining.mesh && side === "above") lining.mesh.visible = !overhead;
             if (side === "below") L.under(cut, body, record.map);
+            L.rock(cut, mapData);
+            const clip = L.clipRange(side, mapData, level);
+            L.applyClip(body.scene, clip[0], clip[1], clip[2], false, clipSeen);
             // Its sky is laid with its world a few frames after it is stood, so it is seen to each frame: the map
             // under shows none, the map over shows its own up through the openings only (L.sky). (Shown whole, the
             // upper map's sky covered the picture of a room under it, 2026-11-13.)
@@ -2515,6 +2884,542 @@
         const see = opacity < 0.999;
         if (material.transparent !== see) { material.transparent = see; material.needsUpdate = true; }
         material.opacity = see ? opacity : 1;
+    };
+
+
+    // The custom openings drawn: a surface each where it is, glowing and turning, sparks going round its rim and out of
+    // it; one that leads nowhere yet is dimmer. A new one grows open; one gone through flares (`O.flare`).
+    O.group = null; O.scene = null; O.drawn = null; O.time = null; O.born = new Map(); O.flares = new Map();
+    /** Frames an end takes to open, and a flare to fade; sparks round each end. */
+    O.OPEN_FRAMES = 24; O.FLARE_FRAMES = 30; O.SPARKS = 36;
+    O.material = function(color, linked) {
+        const THREE = root.THREE;
+        return new THREE.ShaderMaterial({
+            uniforms: { rrTime: O.time || (O.time = { value: 0 }), rrColor: { value: new THREE.Color(color) }, rrLinked: { value: linked ? 1 : 0 }, rrFlare: { value: 0 },
+                // The other side, drawn from there (`O.prepareViews`): its picture, whether there is one this frame, and
+                // the pixels of the draw it is looked up by (the picture is the whole view, as the screen is).
+                rrView: { value: null }, rrViewOn: { value: 0 }, rrViewport: { value: new THREE.Vector4(0, 0, 1, 1) }, rrViewMix: O.viewMix || (O.viewMix = { value: O.VIEW_MIX }) },
+            vertexShader: "varying vec2 vUv;\nvoid main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }",
+            fragmentShader: [
+                "uniform float rrTime; uniform vec3 rrColor; uniform float rrLinked; uniform float rrFlare; varying vec2 vUv;",
+                "uniform sampler2D rrView; uniform float rrViewOn; uniform vec4 rrViewport; uniform float rrViewMix;",
+                "void main() {",
+                "  vec2 p = vUv * 2.0 - 1.0; float r = length(p); float a = atan(p.y, p.x);",
+                "  float edge = 1.0 - smoothstep(0.88, 1.0, r);",
+                "  float swirl = 0.5 + 0.5 * sin(a * 3.0 + r * 9.0 - rrTime * 3.0);",
+                "  float rim = smoothstep(0.7, 0.93, r) * edge;",
+                "  float core = (1.0 - smoothstep(0.0, 0.75, r)) * rrLinked;",
+                "  vec3 col = mix(rrColor * 0.25, rrColor * 1.8, clamp(swirl * 0.55 + rim, 0.0, 1.0)) + vec3(rim * 0.35 + rrFlare * 0.8);",
+                "  col = mix(col, rrColor * 0.15 + vec3(0.02, 0.03, 0.06), core * 0.45);",
+                "  float alpha = edge * mix(0.3, 0.95, max(rim, swirl * rrLinked)) * mix(0.45, 1.0, rrLinked) + rrFlare * edge * 0.3;",
+                // The far side seen through it, under a veil of the swirl: most of it inside the rim, none at the rim.
+                "  if (rrViewOn > 0.5) {",
+                "    vec2 suv = (gl_FragCoord.xy - rrViewport.xy) / rrViewport.zw;",
+                "    float inner = edge * (1.0 - rim) * (1.0 - rrFlare * 0.5);",
+                "    vec3 far = texture2D(rrView, suv).rgb;",
+                "    col = mix(col, far + rrColor * swirl * 0.12 * (1.0 - step(0.999, rrViewMix)), inner * rrViewMix);",
+                "    alpha = max(alpha, inner * 0.97);",
+                "  }",
+                "  if (alpha < 0.02) discard;",
+                "  gl_FragColor = vec4(col, min(alpha, 1.0));",
+                "}"
+            ].join("\n"),
+            transparent: true, depthWrite: false, side: THREE.DoubleSide
+        });
+    };
+    /** Sparks going round an end's rim and drifting out of it (in the surface's own measure: across, up, out). */
+    O.sparks = function(color, w, h) {
+        const THREE = root.THREE, n = O.SPARKS, seeds = new Float32Array(n * 3);
+        for (let i = 0; i < n; i++) { seeds[i * 3] = Math.random(); seeds[i * 3 + 1] = Math.random(); seeds[i * 3 + 2] = Math.random(); }
+        const geometry = new THREE.BufferGeometry();
+        geometry.setAttribute("position", new THREE.BufferAttribute(seeds, 3));
+        const material = new THREE.ShaderMaterial({
+            uniforms: { rrTime: O.time, rrColor: { value: new THREE.Color(color) }, rrHalf: { value: new THREE.Vector2(w / 2, h / 2) }, rrFlare: { value: 0 } },
+            vertexShader: [
+                "uniform float rrTime; uniform vec2 rrHalf; uniform float rrFlare; varying float vFade;",
+                "void main() {",
+                "  vec3 s = position; float life = fract(s.y + rrTime * (0.35 + 0.3 * s.z));",
+                "  float a = s.x * 6.2832 + rrTime * (0.6 + s.z);",
+                "  float ring = 0.92 + 0.12 * sin(rrTime * 2.0 + s.y * 20.0) + rrFlare * 0.3;",
+                "  vec3 at = vec3(cos(a) * rrHalf.x * ring, sin(a) * rrHalf.y * ring, life * (0.5 + rrFlare));",
+                "  vFade = (1.0 - life) * smoothstep(0.0, 0.15, life);",
+                "  vec4 mv = modelViewMatrix * vec4(at, 1.0);",
+                "  gl_PointSize = clamp((6.0 + 6.0 * s.z) * (1.0 + rrFlare) * 30.0 / max(1.0, -mv.z), 1.5, 24.0);",
+                "  gl_Position = projectionMatrix * mv;",
+                "}"
+            ].join("\n"),
+            fragmentShader: [
+                "uniform vec3 rrColor; varying float vFade;",
+                "void main() { vec2 q = gl_PointCoord * 2.0 - 1.0; float d = dot(q, q); if (d > 1.0) discard;",
+                "  gl_FragColor = vec4(mix(rrColor, vec3(1.0), 0.45) * (1.0 - d * 0.6), vFade * (1.0 - d)); }"
+            ].join("\n"),
+            transparent: true, depthWrite: false, blending: THREE.AdditiveBlending
+        });
+        const points = new THREE.Points(geometry, material);
+        points.frustumCulled = false;
+        points.renderOrder = 6;
+        return points;
+    };
+    /** An end gone through flares (its surface and its sparks), on this map. */
+    O.flare = function(id) { O.flares.set(id, root.Graphics ? root.Graphics.frameCount : 0); };
+    /** Where an end's surface stands: its middle, its size and how it is turned (a wall's faces into its tile). */
+    O.placement = function(mapData, end) {
+        const z = O.zOf(mapData, end), lift = 0.03;
+        if (end.side === "floor" || end.side === "ceiling") return { x: end.x + end.w / 2, y: end.side === "floor" ? z + lift : z - lift, z: end.y + end.h / 2, w: end.w, h: end.h, rx: end.side === "floor" ? -Math.PI / 2 : Math.PI / 2, ry: 0 };
+        const t = end.h || O.WALL_TALL, mid = z + t / 2;
+        if (end.side === "north") return { x: end.x + end.w / 2, y: mid, z: end.y + lift, w: end.w, h: t, rx: 0, ry: 0 };
+        if (end.side === "south") return { x: end.x + end.w / 2, y: mid, z: end.y + 1 - lift, w: end.w, h: t, rx: 0, ry: Math.PI };
+        if (end.side === "west") return { x: end.x + lift, y: mid, z: end.y + end.w / 2, w: end.w, h: t, rx: 0, ry: Math.PI / 2 };
+        return { x: end.x + 1 - lift, y: mid, z: end.y + end.w / 2, w: end.w, h: t, rx: 0, ry: -Math.PI / 2 };
+    };
+    O.clear = function() {
+        if (R.extraViewFrustums) R.extraViewFrustums.length = 0;
+        if (O.stopEffects) O.stopEffects();
+        for (const mesh of O.group ? O.group.children : []) { const u = mesh.material && mesh.material.uniforms; if (u && u.rrViewOn) { u.rrViewOn.value = 0; u.rrView.value = null; } }
+        if (O.group) {
+            if (O.group.parent) O.group.parent.remove(O.group);
+            O.group.traverse(child => { if (child.geometry) { try { child.geometry.dispose(); child.material.dispose(); } catch (error) { /* a renderer already gone */ } } });
+        }
+        O.group = null; O.scene = null; O.drawn = null;
+    };
+    /** The surfaces of a list of ends on a map, in a group (the game's each frame, the editor's at each edit). */
+    O.build = function(mapData, list) {
+        const THREE = root.THREE, group = new THREE.Group();
+        group.name = "custom-openings";
+        for (const end of list) {
+            const at = O.placement(mapData, end), color = end.color || O.COLORS.map;
+            const mesh = new THREE.Mesh(new THREE.PlaneGeometry(at.w, at.h), O.material(color, !!end.to));
+            mesh.position.set(at.x, at.y, at.z);
+            mesh.rotation.set(at.rx, at.ry, 0, "YXZ");
+            mesh.renderOrder = 5;
+            mesh.name = "opening:" + end.id;
+            mesh.userData.rrOpening = end.id;
+            mesh.userData.rrKey = [end.x, end.y, end.z, end.side, end.w, end.h].join(",");
+            mesh.userData.rrEnd = end;
+            // The pixels of the draw it is in, read as it is drawn (a pass's own target, or the canvas).
+            mesh.onBeforeRender = renderer => { const u = mesh.material.uniforms; if (u && u.rrViewOn.value) renderer.getCurrentViewport(u.rrViewport.value); };
+            if (end.to) mesh.add(O.sparks(color, at.w, at.h));
+            group.add(mesh);
+        }
+        return group;
+    };
+    /** The editor's 3D view: the map's custom openings (and the ways back on it) where they are, drawn again at each edit. */
+    O.drawEditor = function(editor) {
+        const scene = editor && editor.mapScene && editor.mapScene._scene, map = editor && editor.currentMap && editor.currentMap();
+        const old = editor && editor._rrOpenings;
+        if (old) { if (old.parent) old.parent.remove(old); old.traverse(child => { if (child.geometry) { try { child.geometry.dispose(); child.material.dispose(); } catch (error) { /* gone */ } } }); editor._rrOpenings = null; }
+        if (!root.THREE || !scene || !map) return null;
+        const list = O.withBacks(O.of(map), Number(map.id) || 0);
+        if (!list.length) return null;
+        if (O.time) O.time.value = 1.5; else O.time = { value: 1.5 };
+        editor._rrOpenings = O.build(map, list);
+        scene.add(editor._rrOpenings);
+        return editor._rrOpenings;
+    };
+
+    /** Each frame of a 3D map played: its ends drawn where they are, turning. Drawn again only when what is there changes. */
+    O.update = function(live) {
+        // The worlds the openings lead to, built ahead (`updateBodies`, below).
+        if (O.updateBodies) { try { O.updateBodies(live); } catch (error) { if (typeof console !== "undefined") console.warn("Reactor3D: custom openings:", error); } }
+        const THREE = root.THREE, scene = live && live.scene && live.scene._scene, mapData = root.$dataMap;
+        if (!THREE || !scene || !mapData || !O.enabled) { if (O.group) O.clear(); return; }
+        const list = O.here(mapData), frame = root.Graphics ? root.Graphics.frameCount : 0;
+        const stamp = list.length ? list.map(e => [e.id, e.x, e.y, e.z, e.side, e.w, e.h, e.color, e.to ? e.to.map : 0].join(",")).join("|") : "";
+        if (O.scene !== scene || O.drawn !== stamp || (O.group && !O.group.parent)) {
+            // (An end that was there before is not opened again: a map entered shows its ends open.)
+            const fresh = O.scene === scene, before = new Map();
+            if (O.group) for (const child of O.group.children) before.set(child.userData.rrOpening, child.userData.rrKey);
+            O.clear();
+            O.scene = scene; O.drawn = stamp;
+            if (!list.length) return;
+            O.group = O.build(mapData, list);
+            for (const mesh of O.group.children) if (fresh && before.get(mesh.userData.rrOpening) !== mesh.userData.rrKey) O.born.set(mesh.userData.rrOpening, frame);
+            // With the ground and the models (MapScene.belowGroup): under the scene itself it was drawn in every pass,
+            // over the characters in the passes drawn on a cleared depth (owner, 2026-12-11: "always playing on top
+            // of my team"). In the one depth with them, someone in front of an end stands in front of it.
+            const holder = live.scene.belowGroup ? live.scene.belowGroup() : scene;
+            holder.add(O.group);
+        }
+        if (O.time) O.time.value = frame / 60;
+        // Opening (it grows from its middle) and flaring.
+        for (const mesh of O.group ? O.group.children : []) {
+            const id = mesh.userData.rrOpening, born = O.born.get(id), flared = O.flares.get(id);
+            const open = born === undefined ? 1 : Math.min(1, (frame - born) / O.OPEN_FRAMES);
+            if (open >= 1 && born !== undefined) O.born.delete(id);
+            const grow = 1 - Math.pow(1 - open, 3);
+            mesh.scale.set(Math.max(0.02, grow), Math.max(0.02, grow), 1);
+            const flare = flared === undefined ? 0 : Math.max(0, 1 - (frame - flared) / O.FLARE_FRAMES);
+            if (flared !== undefined && flare <= 0) O.flares.delete(id);
+            mesh.material.uniforms.rrFlare.value = Math.max(flare, 1 - grow);
+            for (const child of mesh.children) if (child.material && child.material.uniforms && child.material.uniforms.rrFlare) child.material.uniforms.rrFlare.value = flare;
+        }
+        O.updateEffects(scene);
+    };
+
+
+    // Each end that leads somewhere wears its portal animation (`portalAnimation`: the gun's, or the opening's own), looped
+    // over its surface: an Effekseer one is drawn in the scene where the end is (Reactor3D.spawnAnchoredAnimation, on a
+    // holder of the end's own standing at its middle, turned as its surface is). It plays see-through (PORTAL_ALPHA) and
+    // tinted toward the end's colour, so the far side shows through it. Owner, 2026-12-11: a portal effect from the
+    // Forge "super-imposed on top of the existing", chosen in the gun's settings.
+    O.PORTAL_ALPHA = 0.3;
+    /**
+     * Whether ends play their portal animations at all.
+     */
+    O.PORTAL_EFFECTS = true;
+    /** How far the effect's tint is toward white from the end's colour (a full tint multiplied the blue horizon into mud). */
+    O.PORTAL_TINT_WHITE = 0.7;
+    /** The portal effect's size against the end (its disc a little inside the rim). */
+    O.PORTAL_FILL = 0.9;
+    /**
+     * How many Effekseer units across a portal animation is taken to be, to fit it to its end: the Forge's Portal recipe
+     * at its own size (6) draws its surface 6.9 across (2.3 × size × 0.5). The animation's Scale in the Database sizes
+     * any other from there. (Taken as 2.3, the surface alone, it played three times too big: 20 tiles across a 7.)
+     */
+    O.PORTAL_UNITS = 6.9;
+    O.effects = new Map();
+    O.stopEffect = function(key) {
+        const held = O.effects.get(key);
+        O.effects.delete(key);
+        if (!held) return;
+        const spriteset = root.SceneManager && root.SceneManager._scene ? root.SceneManager._scene._spriteset : null;
+        for (const entry of held.holder.anchored || []) {
+            try { if (entry.fx3d && R.EffekseerScene) R.EffekseerScene.stop(entry.fx3d); } catch (error) { /* gone */ }
+            try { if (spriteset && spriteset.removeAnimation && entry.sprite && entry.sprite.parent) spriteset.removeAnimation(entry.sprite); } catch (error) { /* gone */ }
+            if (entry.standIn && entry.standIn.parent) entry.standIn.parent.removeChild(entry.standIn);
+        }
+        held.holder.anchored = [];
+        if (held.holder.object && held.holder.object.parent) held.holder.object.parent.remove(held.holder.object);
+    };
+    O.stopEffects = function() { for (const key of Array.from(O.effects.keys())) O.stopEffect(key); };
+    O.updateEffects = function(scene) {
+        const THREE = root.THREE, player = root.$gamePlayer, animations = root.$dataAnimations;
+        const live = new Set();
+        if (O.PORTAL_EFFECTS && THREE && scene && O.group && player && animations && R.spawnAnchoredAnimation && R.updateAnchoredAnimations) {
+            for (const mesh of O.group.children) {
+                const end = mesh.userData.rrEnd, id = end && end.to ? end.portalAnimation : 0;
+                if (!(id > 0) || !animations[id]) continue;
+                const key = mesh.userData.rrOpening + "|" + mesh.userData.rrKey + "|" + id;
+                live.add(key);
+                let held = O.effects.get(key);
+                if (!held) {
+                    const object = new THREE.Object3D();
+                    object.name = "opening-effect:" + end.id;
+                    // Only where the end is: its turn goes in `rotate` below. A holder turned as well was counted twice (the
+                    // anchored effect adds its holder's yaw to `rotate`), so an east or west end's 90° became 180° and its
+                    // disc stood square across the wall (owner, 2026-12-11: "perpendicular to the portal"). The end's turn
+                    // is YXZ, Effekseer's rotation the same order.
+                    object.position.copy(mesh.position);
+                    scene.add(object);
+                    object.updateMatrixWorld(true);
+                    const animation = animations[id], size = Math.min(end.w, end.h || end.w) * O.PORTAL_FILL;
+                    // The holder is as big as the end (its span: what the effect is sized and its screen box measured by,
+                    // EffekseerScene.sync). One Effekseer unit is span / 26 tiles at the record's scale, so the disc
+                    // (PORTAL_UNITS across) is `size` across at this factor.
+                    object.userData.glbSize = { x: size, y: size, z: size };
+                    const factor = 26 / O.PORTAL_UNITS * 100 / Math.max(1, animation.scale || 100);
+                    const rotate = [mesh.rotation.x * 180 / Math.PI, mesh.rotation.y * 180 / Math.PI, 0];
+                    held = { holder: { object, anchored: [] }, effect: { name: "opening:" + end.id, animation: id, loop: true, scale: factor, rotate, anchor: { offset: [0, 0, 0] } },
+                        color: new THREE.Color(end.color || O.COLORS.map).lerp(new THREE.Color(1, 1, 1), O.PORTAL_TINT_WHITE) };
+                    O.effects.set(key, held);
+                    try { R.spawnAnchoredAnimation(held.effect, player, held.holder); } catch (error) { if (typeof console !== "undefined") console.warn("Reactor3D: an opening's portal animation could not be played.", error); }
+                }
+                try { R.updateAnchoredAnimations(held.holder); } catch (error) { /* the next frame */ }
+                // Each play (a loop starts new ones) see-through and tinted.
+                if (!held.plane) {
+                    const out = new THREE.Vector3(0, 0, 1).applyQuaternion(mesh.quaternion);
+                    held.plane = { position: mesh.position.clone().addScaledVector(out, 0.06), quaternion: mesh.quaternion.clone() };
+                }
+                // Each play (a loop starts new ones) see-through and tinted, its quad lying on the end (EffekseerScene.render).
+                for (const entry of held.holder.anchored) if (entry.fx3d) { entry.fx3d.rrColor = [held.color.r * 255, held.color.g * 255, held.color.b * 255, O.PORTAL_ALPHA * 255]; entry.fx3d.rrPlane = held.plane; }
+            }
+        }
+        for (const key of Array.from(O.effects.keys())) if (!live.has(key)) O.stopEffect(key);
+    };
+    /** The quads the portal effects are drawn on, out of sight for a draw from elsewhere (a view through an end). */
+    O.effectQuads = function(visible) {
+        for (const held of O.effects.values()) for (const entry of held.holder.anchored) { const quad = entry.fx3d && entry.fx3d.quad; if (quad && quad.mesh) quad.mesh.visible = visible; }
+    };
+
+    // The far side of each end that leads somewhere, seen through it: the main camera carried through the two ends (the
+    // way in to the way out), drawn into a picture a frame before the frame's own draw (Viewport.renderPass), and shown
+    // through the swirl (O.material). The end come out of is the picture's near plane, so the wall round it is not
+    // drawn. An end leading to another map shows that map's world, built unseen where it stands (O.bodies): this map is
+    // hidden for that draw and that world shown. Owner, 2026-12-11: "I'd like to be able to see the other map from the
+    // other side (at least with animation over it so it might be semi-transparent)".
+    O.VIEWS = true;
+    /** The most ends seen through a frame (the nearest in sight), how far off one still is, and the picture's size against the screen's. */
+    O.VIEW_MOST = 2; O.VIEW_REACH = 40; O.VIEW_SCALE = 0.5; O.VIEW_SCALE_WEAK = 0.35;
+    /** How much of the far side shows inside the rim (the rest is the swirl over it). */
+    O.VIEW_MIX = 0.74;
+    O._viewTargets = new Map(); O._viewRefresh = -1; O._viewTick = 0;
+    O.dropViews = function() { for (const target of O._viewTargets.values()) target.dispose(); O._viewTargets.clear(); };
+    /** Where an end's surface stands, as a matrix (no scale): `pose` is O.placement's. */
+    O.poseMatrix = function(pose, out) {
+        const THREE = root.THREE, q = O._viewQ || (O._viewQ = new THREE.Quaternion()), e = O._viewE || (O._viewE = new THREE.Euler());
+        e.set(pose.rx, pose.ry, 0, "YXZ"); q.setFromEuler(e);
+        return out.compose(O._viewP || (O._viewP = new THREE.Vector3()).set(pose.x, pose.y, pose.z), q, O._viewS || (O._viewS = new THREE.Vector3(1, 1, 1)));
+    };
+    /** The far end of `end` as a pose, on the map it is on (`there`: that map's data), its size the near end's. */
+    O.farPose = function(end, there) {
+        const to = end.to;
+        return O.placement(there, { x: to.x, y: to.y, z: to.z, side: to.side, w: end.w, h: end.h });
+    };
+    O.prepareViews = function(renderer, mapScene, scene, camera) {
+        const THREE = root.THREE, group = O.group, mapData = root.$dataMap;
+        if (!O.VIEWS || !THREE || !renderer || !scene || !camera || !group || !group.parent || !mapData || !camera.isPerspectiveCamera) return;
+        const refresh = root.Graphics ? (root.Graphics.refreshCount !== undefined ? root.Graphics.refreshCount : root.Graphics.frameCount) : 0;
+        if (O._viewRefresh === refresh) return;
+        O._viewRefresh = refresh;
+        const weak = !!(root.Graphics && root.Graphics.gpuTier === "weak");
+        // (A weak card draws them every other refresh: the picture stays up between.)
+        if (weak && (O._viewTick++ & 1)) return;
+        const here = O.idOf(mapData), eye = new THREE.Vector3().setFromMatrixPosition(camera.matrixWorld);
+        const frustum = O._frustum || (O._frustum = new THREE.Frustum()), m = O._viewM || (O._viewM = new THREE.Matrix4());
+        frustum.setFromProjectionMatrix(m.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse));
+        const wanted = [];
+        for (const mesh of group.children) {
+            const end = mesh.userData.rrEnd, u = mesh.material && mesh.material.uniforms;
+            if (!u) continue;
+            u.rrViewOn.value = 0;
+            if (!end || !end.to || !mesh.visible) continue;
+            // In sight, near enough, and seen from its front.
+            const normal = new THREE.Vector3(0, 0, 1).applyQuaternion(mesh.quaternion);
+            if (normal.dot(new THREE.Vector3().subVectors(eye, mesh.position)) <= 0.05) continue;
+            const away = eye.distanceTo(mesh.position);
+            if (away > O.VIEW_REACH) continue;
+            if (!mesh.geometry.boundingSphere) mesh.geometry.computeBoundingSphere();
+            const sphere = (O._viewSphere || (O._viewSphere = new THREE.Sphere())).copy(mesh.geometry.boundingSphere).applyMatrix4(mesh.matrixWorld);
+            if (!frustum.intersectsSphere(sphere)) continue;
+            let there = null, body = null;
+            if (end.to.map === here) there = mapData;
+            else { body = O.bodies.get(end.to.map); if (!body || body.stage || !body.record || !body.record.map) continue; there = body.record.map; }
+            wanted.push({ mesh, end, there, body, away });
+        }
+        // The views' frustums, for the lights the next frame chooses (Reactor3D.extraViewFrustums): kept until a frame draws none.
+        const frustums = R.extraViewFrustums || (R.extraViewFrustums = []);
+        if (!wanted.length) { frustums.length = 0; return; }
+        wanted.sort((a, b) => a.away - b.away);
+        let used = 0;
+        const size = renderer.getDrawingBufferSize(O._viewSize || (O._viewSize = new THREE.Vector2()));
+        const scale = weak ? O.VIEW_SCALE_WEAK : O.VIEW_SCALE, w = Math.max(64, Math.round(size.x * scale)), h = Math.max(64, Math.round(size.y * scale));
+        const view = O._viewCamera || (O._viewCamera = new THREE.PerspectiveCamera());
+        const A = O._viewA || (O._viewA = new THREE.Matrix4()), B = O._viewB || (O._viewB = new THREE.Matrix4());
+        const turn = O._viewTurn || (O._viewTurn = new THREE.Matrix4().makeRotationY(Math.PI));
+        const previous = renderer.getRenderTarget();
+        renderer.resetState();
+        const kids = scene.children, shown = [];
+        try {
+            group.visible = false;
+            O.effectQuads(false);
+            for (let i = 0; i < wanted.length && i < O.VIEW_MOST; i++) {
+                const { mesh, end, there, body } = wanted[i];
+                const far = O.farPose(end, there);
+                // The eye carried through: out of the near end's frame, turned about, into the far end's.
+                O.poseMatrix(far, B);
+                A.compose(mesh.position, mesh.quaternion, O._viewS || new THREE.Vector3(1, 1, 1));
+                const carried = m.copy(B).multiply(turn).multiply(A.invert()).multiply(camera.matrixWorld);
+                carried.decompose(view.position, view.quaternion, view.scale);
+                view.fov = camera.fov; view.aspect = camera.aspect; view.near = camera.near; view.far = camera.far;
+                view.updateMatrixWorld(true);
+                const plain = (camera.userData && camera.userData.rrPlainProjection) || camera.projectionMatrix;
+                view.projectionMatrix.copy(plain);
+                // The far end's surface as the near plane: what stands behind it (its wall) is not drawn.
+                const n = new THREE.Vector3(0, 0, 1).applyMatrix4(new THREE.Matrix4().extractRotation(B)), p = new THREE.Vector3().setFromMatrixPosition(B);
+                const plane = (O._viewPlane || (O._viewPlane = new THREE.Plane())).setFromNormalAndCoplanarPoint(n, p).applyMatrix4(view.matrixWorldInverse);
+                const clip = (O._viewClip || (O._viewClip = new THREE.Vector4())).set(plane.normal.x, plane.normal.y, plane.normal.z, plane.constant);
+                const e = view.projectionMatrix.elements;
+                const q = (O._viewQ4 || (O._viewQ4 = new THREE.Vector4())).set((Math.sign(clip.x) + e[8]) / e[0], (Math.sign(clip.y) + e[9]) / e[5], -1, (1 + e[10]) / e[14]);
+                clip.multiplyScalar(2 / clip.dot(q));
+                if (!O._viewNoClip) { e[2] = clip.x; e[6] = clip.y; e[10] = clip.z + 1 - 0.003; e[14] = clip.w; }
+                view.projectionMatrixInverse.copy(view.projectionMatrix).invert();
+                let target = O._viewTargets.get(i);
+                if (!target) { target = new THREE.WebGLRenderTarget(w, h, { minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, generateMipmaps: false }); if (R.sharePassOutput) R.sharePassOutput(target); O._viewTargets.set(i, target); }
+                else if (target.width !== w || target.height !== h) target.setSize(w, h);
+                // Another map: only its world is drawn (this map's hidden for the draw), its sky round the eye.
+                if (body) {
+                    for (const child of kids) if (child !== body.group && child.visible) { child.visible = false; shown.push(child); }
+                    body.group.visible = true;
+                    const sky = body.scene && body.scene._sky;
+                    if (sky) { sky.visible = true; sky.position.copy(view.position); sky.updateMatrix(); sky.updateMatrixWorld(true); }
+                }
+                try {
+                    renderer.setRenderTarget(target);
+                    renderer.clear();
+                    if (R.withSkyAt) R.withSkyAt(scene, view.position, () => renderer.render(scene, view)); else renderer.render(scene, view);
+                } finally {
+                    if (body) {
+                        body.group.visible = false;
+                        if (body.scene && body.scene._sky) body.scene._sky.visible = false;
+                        for (const child of shown) child.visible = true;
+                        shown.length = 0;
+                    }
+                }
+                const u = mesh.material.uniforms;
+                u.rrView.value = target.texture; u.rrViewOn.value = 1;
+                const kept = frustums[used] || (frustums[used] = new THREE.Frustum());
+                kept.setFromProjectionMatrix(m.multiplyMatrices(view.projectionMatrix, view.matrixWorldInverse));
+                used++;
+            }
+        } finally {
+            group.visible = true;
+            O.effectQuads(true);
+            renderer.setRenderTarget(previous);
+            frustums.length = used;
+        }
+    };
+
+    // ----------------------------------------------------------------------------------------------------------
+    // Through a custom opening to another map without a break: the map it leads to stands built beforehand,
+    // unseen (as the map past a border or under an opening does), and is taken as the map's own world the moment the
+    // party goes through (`O.begin`, then `N.adopt` → `O.adopt` as the map entered is made). The world left stands on,
+    // unseen, as the way back. No fade: the owner, 2026-12-07, "there shouldn't be any fade".
+    // ----------------------------------------------------------------------------------------------------------
+    O.bodies = new Map(); O.main = null;
+    /** The most other maps' worlds kept built for the openings of the map played (each is a whole map). */
+    O.MOST_BODIES = 2;
+    /** The other maps this map's openings lead to (the gun's ends among them), nearest first. */
+    O.targets = function(mapData) {
+        const id = O.idOf(mapData), player = root.$gamePlayer, out = [];
+        const ends = O.here(mapData).filter(end => end.to && end.to.map !== id && end.to.map > 0);
+        const far = end => (player ? Math.hypot(player.x - end.x, player.y - end.y) : 0);
+        for (const end of ends.slice().sort((a, b) => far(a) - far(b))) if (out.indexOf(end.to.map) < 0) out.push(end.to.map);
+        return out.slice(0, O.MOST_BODIES);
+    };
+    O.removeBody = function(mapId) {
+        const body = O.bodies.get(mapId);
+        O.bodies.delete(mapId);
+        if (!body) return;
+        try {
+            if (body.group.parent) body.group.parent.remove(body.group);
+            body.group.remove(body.scene._scene);
+            if (body.scene._neighborBodies) for (const far of Object.keys(body.scene._neighborBodies)) { try { N.removeBody(body.scene, far); } catch (error) { /* gone */ } }
+            body.scene.destroy();
+        } catch (error) { /* a renderer already gone */ }
+    };
+    O.dropBodies = function() { for (const mapId of Array.from(O.bodies.keys())) O.removeBody(mapId); O.main = null; };
+    /** A map's world built unseen in the scene played, at its own place (nothing of it is drawn until it is entered). */
+    O.addBody = function(main, record) {
+        const map = record.map, tileset = root.$dataTilesets && root.$dataTilesets[map.tilesetId];
+        let scene = null;
+        try {
+            scene = N.inBody(map, ZERO, null, () => {
+                const made = new R.MapScene(map, tilesetBitmaps(map), { body: true, staged: true, deferTiles: true, tilesetId: map.tilesetId, flags: tileset && tileset.flags || undefined,
+                    surroundNone: { north: true, east: true, south: true, west: true }, surroundOrigin: { x: 0, z: 0 } });
+                made._neighborGlobals = globalsOf();
+                return made;
+            });
+        } catch (error) {
+            if (typeof console !== "undefined") console.warn("Reactor3D: the map a custom opening leads to (" + record.mapId + ") could not be built.", error);
+            return null;
+        }
+        if (!scene) return null;
+        const group = new THREE.Group();
+        group.name = "opening-world:" + record.mapId;
+        group.visible = false;
+        scene._scene.matrixWorldAutoUpdate = true;
+        group.add(scene._scene);
+        main._scene.add(group);
+        if (scene._sky) scene._sky.visible = false;
+        const body = { mapId: record.mapId, scene, group, offset: ZERO, at: ZERO, rise: 0, record, props: null, ahead: null, settle: N.SETTLE, stage: 1, masks: 0 };
+        O.bodies.set(record.mapId, body);
+        return body;
+    };
+    /** Each frame: the worlds the map's openings lead to read, built a part a frame, and those it no longer needs let go. */
+    O.updateBodies = function(live) {
+        const scene = live && live.scene, mapData = root.$dataMap;
+        if (O.main !== scene) {
+            // (A map entered some other way: the worlds kept for the one left are let go.)
+            if (O.main) for (const mapId of Array.from(O.bodies.keys())) if (!O.bodies.get(mapId).adopted) O.removeBody(mapId);
+            O.main = scene || null;
+        }
+        if (!scene || !scene._scene || !mapData || !N.enabled || !O.enabled || N.crossing) return;
+        const wanted = O.targets(mapData);
+        for (const mapId of Array.from(O.bodies.keys())) if (wanted.indexOf(mapId) < 0) O.removeBody(mapId);
+        for (const mapId of wanted) {
+            if (!root.$dataMapInfos || !root.$dataMapInfos[mapId]) continue;
+            let body = O.bodies.get(mapId);
+            if (!body) {
+                const record = N.request(mapId);
+                if (!record || record.state !== "ready" || !record.map) continue;
+                body = O.addBody(scene, record);
+                if (!body) continue;
+            }
+            delete body.adopted;
+            if (body.stage) { try { N.stage(body); } catch (error) { body.stage = 0; } }
+        }
+    };
+    /** Whether the map `mapId` can be gone into through an opening without a break now: its world stands built and its files are read. */
+    O.ready = function(mapId) {
+        const body = O.bodies.get(mapId), record = body ? N.records.get(mapId) : null;
+        return !!(O.enabled && N.enabled && body && !body.stage && N.live && N.live.scene === O.main && record && record.state === "ready" && (record.copy || record.text));
+    };
+    /** Whether it is on its way to standing built (a crossing waits for it rather than going with a fade). */
+    O.coming = function(mapId) {
+        if (!O.enabled || !N.enabled || !N.live || N.live.scene !== O.main) return false;
+        const record = N.records.get(mapId);
+        return !(record && record.state === "failed") && O.targets(root.$dataMap).indexOf(mapId) >= 0;
+    };
+    /** The party goes through an opening into `mapId` without a break: true when it will (`O.ready`). */
+    O.begin = function(mapId, fromMapId) {
+        N.crossing = null;
+        N.leftMap = null;
+        if (!O.ready(mapId)) return false;
+        N.crossing = { from: fromMapId, to: mapId, side: "opening", opening: true, offset: { x: 0, y: 0, z: 0 } };
+        N.leftMap = root.$dataMap || null;
+        N.noteRide();
+        return true;
+    };
+    /**
+     * The map entered through an opening (`N.adopt`): its world, built unseen, is the map's own now; the world left
+     * stands on unseen as the way back, and the party's models go across.
+     */
+    O.adopt = function(mapId, cross, old) {
+        const body = O.bodies.get(mapId);
+        if (!body || body.stage || O.main !== old.scene) return null;
+        O.bodies.delete(mapId);
+        const scene = body.scene;
+        if (body.group.parent) body.group.parent.remove(body.group);
+        body.group.remove(scene._scene);
+        if (scene._groundFrame) scene._groundFrame.shift.set(0, 0, 0);
+        N.reseat(scene, ZERO);
+        scene._scene.updateMatrixWorld(true);
+        const [rideNow, convoy] = N.rideNow(cross);
+        N.carryParty(old.scene, scene, cross.ride || null, rideNow, convoy, { x: 0, y: 0, z: 0 });
+        N.keepAhead(scene);
+        L.shade(scene, null, root.$dataMap);
+        old.scene._neighborGlobals = globalsOf();
+        old.scene._rrBody = true;
+        scene._rrBody = false;
+        scene._neighborKept = false;
+        if (scene._neighborGlobals) setGlobals(scene._neighborGlobals);
+        if (scene._sky) {
+            scene._sky.visible = true;
+            scene._sky.position.set(0, 0, 0); scene._sky.updateMatrix();
+            const window = scene._sky.material && scene._sky.material.userData ? scene._sky.material.userData.rrSkyWindow : null;
+            if (window) window.value = 0;
+        }
+        // It was built with no land past its borders: laid now.
+        scene._surroundNone = null;
+        if (root.$dataMap && scene.addSurround) { try { scene.addSurround(root.$dataMap); } catch (error) { /* the map stands without it */ } }
+        // The worlds kept for the map left go with the map entered (the other one, if any, may be wanted still).
+        for (const other of O.bodies.values()) { if (other.group.parent) other.group.parent.remove(other.group); scene._scene.add(other.group); other.adopted = true; }
+        // The world left stands on unseen, the way back: kept by its old spriteset no longer.
+        old.scene._neighborKept = true;
+        const group = new THREE.Group();
+        group.name = "opening-world:" + cross.from;
+        group.visible = false;
+        old.scene._scene.matrixWorldAutoUpdate = true;
+        group.add(old.scene._scene);
+        scene._scene.add(group);
+        if (old.scene._sky) old.scene._sky.visible = false;
+        const kept = N.records.get(cross.from);
+        const record = (kept && kept.state === "ready" ? kept : null) || N.played(cross.from, N.leftMap);
+        O.bodies.set(cross.from, { mapId: cross.from, scene: old.scene, group, offset: ZERO, at: ZERO, rise: 0, record, props: null, ahead: null, settle: 0, stage: 0, masks: 0, played: true, adopted: true });
+        O.main = scene;
+        N.leftMap = null;
+        O.stats.adopted = (O.stats.adopted || 0) + 1;
+        return scene;
     };
 
     R.Surround = { file: "reactor_3d_surround.js" };

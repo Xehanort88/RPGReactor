@@ -1352,12 +1352,18 @@
                 entry.texture = null;
                 if (!texture) continue;
                 let node;
+                // A picture too big for one texture is drawn in squares by a node that stands in for the sprite (utils/BigPicture.js).
+                const big = root.RRBigPicture?.isBig(texture, tm.app?.renderer?.gl) ? root.RRBigPicture : null;
                 if (entry.record.fit === 'repeat') {
-                    texture.source.style.addressMode = 'repeat';
-                    node = new PIXI.TilingSprite({ texture, width: size.width, height: size.height });
+                    if (big) {
+                        node = big.create(texture, { repeat: true, width: size.width, height: size.height });
+                    } else {
+                        texture.source.style.addressMode = 'repeat';
+                        node = new PIXI.TilingSprite({ texture, width: size.width, height: size.height });
+                    }
                     node.onRender = () => this._placeRepeat(tm, node, node.rrRecord, texture, size, is3D);
                 } else {
-                    node = new PIXI.Sprite(texture);
+                    node = big ? big.create(texture) : new PIXI.Sprite(texture);
                     if (entry.record.fit === 'fill') node.onRender = () => this._placeFill(tm, node, size);
                     // A placed picture (a placed 2D structure) lies with its top left on its tile, at its own size.
                     else if (entry.record.fit === 'place') node.onRender = () => this._placeAt(node, node.rrRecord);
@@ -1647,7 +1653,13 @@
         }
 
         _syncClock() {
-            const wanted = !!this.panel && !document.hidden && this._drifts();
+            const playtest = !!root.reactor?.playtestManager?.ownsGpu?.();
+            const wanted = !!this.panel && !document.hidden && !playtest && this._drifts();
+            if (!this._playtestClockBound && typeof root.addEventListener === 'function') {
+                this._playtestClockBound = true;
+                this._onPlaytestClock = () => this._syncClock();
+                root.addEventListener('rr-playtest-state', this._onPlaytestClock);
+            }
             if (wanted && this._frame === null) {
                 this._clockBase = performance.now() - this.clock * 1000;
                 this._frame = requestAnimationFrame(this._tick);
@@ -1666,7 +1678,7 @@
         /** One frame of the preview. Whether a layer still scrolls is asked by _syncClock when something changes, not here. */
         _onFrame(now) {
             this._frame = null;
-            if (!this.panel || document.hidden) return;
+            if (!this.panel || document.hidden || root.reactor?.playtestManager?.ownsGpu?.()) return;
             this.clock = (now - this._clockBase) / 1000;
             if (this._screen.length) this._placeScreen();
             else this.tilemap()?.requestRender?.();

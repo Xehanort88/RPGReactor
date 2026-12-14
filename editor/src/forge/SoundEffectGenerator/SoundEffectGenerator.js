@@ -53,7 +53,14 @@ function sfxNewSeed() { return Math.floor(Math.random() * 4294967296) >>> 0; }
 function generateKarplusStrong(ctx, p, noiseDuration, rand = Math.random) {
     const sampleRate = ctx.sampleRate;
     const freq = Math.max(20, Math.min(4000, p.baseFreq));
-    const bufSize = Math.ceil(sampleRate * Math.min(noiseDuration + 0.5, 10));
+    // Upward pitch slides / peaks play the buffer faster than 1x: scale allocation so the string doesn't cut out early.
+    const peakRate = Math.max(
+        1,
+        Math.pow(2, Math.max(0, p.pitchPeak || 0) / 12),
+        Math.pow(2, Math.max(0, p.freqSlide || 0))
+    ) + ((p.vibratoDepth || 0) > 0.1 ? (p.vibratoDepth / Math.max(1, freq)) * 0.5 : 0);
+    const needed = peakRate > 1 ? Math.min(noiseDuration * peakRate + 0.5, 30) : Math.min(noiseDuration + 0.5, 10);
+    const bufSize = Math.ceil(sampleRate * needed);
     const delayLen = Math.max(2, Math.round(sampleRate / freq));
     const dampening = Math.max(0.9, Math.min(0.9999, p.ksDampening !== undefined ? p.ksDampening : 0.995));
     const hardness = Math.max(0, Math.min(1, p.distortion || 0));
@@ -143,7 +150,7 @@ const ARCHETYPES = [
             attack: 0.005, decay: 0.1, sustain: 0.2, release: 0.5, sustainLevel: 0.5,
             baseFreq: 100, freqSlide: 0,
             pitchPeak: 0, pitchDecayTime: 0.1,
-            vibratoDepth: 0, vibratoRate: 0,
+            vibratoDepth: 0, vibratoRate: 5,
             tremoloDepth: 0, tremoloRate: 5,
             squareDuty: 0.5,
             subOscLevel: 0, subOscDetune: -12, ksDampening: 0.995,
@@ -179,7 +186,7 @@ const ARCHETYPES = [
             attack: 0.001, decay: 0.02, sustain: 0.02, release: 0.08, sustainLevel: 0.6,
             baseFreq: 300, freqSlide: -0.3,
             pitchPeak: 8, pitchDecayTime: 0.04,
-            vibratoDepth: 0, vibratoRate: 0,
+            vibratoDepth: 0, vibratoRate: 5,
             tremoloDepth: 0, tremoloRate: 5,
             squareDuty: 0.5,
             subOscLevel: 0.3, subOscDetune: -12, ksDampening: 0.995,
@@ -215,7 +222,7 @@ const ARCHETYPES = [
             attack: 0.002, decay: 0.02, sustain: 0.03, release: 0.05, sustainLevel: 0.7,
             baseFreq: 660, freqSlide: 0,
             pitchPeak: 0, pitchDecayTime: 0.05,
-            vibratoDepth: 0, vibratoRate: 0,
+            vibratoDepth: 0, vibratoRate: 5,
             tremoloDepth: 0, tremoloRate: 5,
             squareDuty: 0.5,
             subOscLevel: 0, subOscDetune: -12, ksDampening: 0.995,
@@ -687,6 +694,35 @@ const ARCHETYPES = [
     { id: 'shield', name: 'Shield Up', category: 'Combat',
         params: { waveform: 'sine', baseFreq: 220, freqSlide: 1, fmDepth: 1.5, fmRatio: 2, attack: 0.05, decay: 0.1, sustain: 0.2, release: 0.4, sustainLevel: 0.7, tremoloDepth: 0.3, tremoloRate: 14, lowpassFreq: 2000, lowpassEnd: 7000, lowpassQ: 6, highpassFreq: 100, reverb: 0.4, reverbDecay: 1.8, volume: 0.4 } },
 
+    // Breaking & Debris (owner, 2026-12-13: a digital shatter for the battle transition, and nothing could break):
+    // a strike, then its Fragments (Scatter) for the pieces.
+    { id: 'glass-shatter', name: 'Glass Shatter', category: 'Breaking & Debris', lockedParams: ['waveform', 'attack'],
+        params: { waveform: 'noise', attack: 0.001, decay: 0.025, sustain: 0, release: 0.12, sustainLevel: 0.3, lowpassFreq: 14000, lowpassEnd: 6000, highpassFreq: 1800, distortion: 0.25, reverb: 0.25, reverbDecay: 1.2, volume: 0.8 },
+        layers: [
+            { waveform: 'sine', baseFreq: 3400, fmDepth: 1.6, fmRatio: 2.76, attack: 0.001, decay: 0.05, sustain: 0, release: 0.14, sustainLevel: 0.15, lowpassFreq: 12000, lowpassEnd: 8000, highpassFreq: 1200, reverb: 0.3, reverbDecay: 1.2, scatterCount: 30, scatterTime: 0.9, scatterPitch: 10, scatterFade: 0.75, volume: 0.45 },
+            { waveform: 'noise', attack: 0.001, decay: 0.008, sustain: 0, release: 0.02, sustainLevel: 0.2, lowpassFreq: 12000, lowpassEnd: 9000, highpassFreq: 4000, reverb: 0.15, scatterCount: 24, scatterTime: 0.5, scatterPitch: 8, scatterFade: 0.6, volume: 0.5 },
+            { waveform: 'sine', baseFreq: 180, pitchPeak: 10, pitchDecayTime: 0.03, attack: 0.001, decay: 0.05, sustain: 0, release: 0.08, sustainLevel: 0.3, noiseMix: 0.3, lowpassFreq: 1500, lowpassEnd: 400, highpassFreq: 60, reverb: 0.1, volume: 0.5 }
+        ] },
+    { id: 'digital-shatter', name: 'Digital Shatter', category: 'Breaking & Debris', lockedParams: ['waveform', 'attack'],
+        params: { waveform: 'noise', attack: 0.001, decay: 0.03, sustain: 0.02, release: 0.2, sustainLevel: 0.4, bitCrush: 0.65, distortion: 0.3, lowpassFreq: 12000, lowpassEnd: 3000, highpassFreq: 900, reverb: 0.2, reverbDecay: 1, volume: 0.8 },
+        layers: [
+            { waveform: 'square', baseFreq: 2200, squareDuty: 0.25, bitCrush: 0.45, attack: 0.001, decay: 0.03, sustain: 0, release: 0.06, sustainLevel: 0.2, lowpassFreq: 10000, lowpassEnd: 10000, highpassFreq: 600, echoMix: 0.2, echoTime: 0.07, echoFeedback: 0.3, scatterCount: 32, scatterTime: 0.8, scatterPitch: 14, scatterFade: 0.7, reverb: 0.1, volume: 0.4 },
+            { waveform: 'sawtooth', baseFreq: 1400, freqSlide: -3, bitCrush: 0.5, attack: 0.001, decay: 0.1, sustain: 0.1, release: 0.3, sustainLevel: 0.5, tremoloDepth: 0.6, tremoloRate: 30, tremoloShape: 'square', lowpassFreq: 8000, lowpassEnd: 1500, highpassFreq: 100, reverb: 0.15, volume: 0.45 },
+            { waveform: 'sine', baseFreq: 1600, fmDepth: 3, fmRatio: 3.5, attack: 0.001, decay: 0.08, sustain: 0, release: 0.2, sustainLevel: 0.1, lowpassFreq: 9000, lowpassEnd: 5000, highpassFreq: 300, scatterCount: 10, scatterTime: 0.6, scatterPitch: 12, scatterFade: 0.6, reverb: 0.4, reverbDecay: 1.2, volume: 0.3 }
+        ] },
+    { id: 'crack', name: 'Crack', category: 'Breaking & Debris', lockedParams: ['waveform', 'attack'],
+        params: { waveform: 'noise', noiseColor: 'pink', attack: 0.001, decay: 0.01, sustain: 0, release: 0.04, sustainLevel: 0.2, distortion: 0.4, lowpassFreq: 9000, lowpassEnd: 4000, highpassFreq: 600, scatterCount: 7, scatterTime: 0.15, scatterPitch: 5, scatterFade: 0.4, reverb: 0.15, reverbDecay: 0.8, volume: 0.8 },
+        layers: [{ waveform: 'sine', baseFreq: 220, pitchPeak: 8, pitchDecayTime: 0.02, attack: 0.001, decay: 0.04, sustain: 0, release: 0.08, sustainLevel: 0.3, noiseMix: 0.4, noiseColor: 'brown', lowpassFreq: 2000, lowpassEnd: 600, highpassFreq: 60, reverb: 0.1, volume: 0.5 }] },
+    { id: 'crumble', name: 'Crumble', category: 'Breaking & Debris', lockedParams: ['waveform'],
+        params: { waveform: 'noise', noiseColor: 'brown', attack: 0.002, decay: 0.03, sustain: 0, release: 0.06, sustainLevel: 0.3, distortion: 0.3, lowpassFreq: 2500, lowpassEnd: 1200, highpassFreq: 80, scatterCount: 36, scatterTime: 1.4, scatterPitch: 9, scatterFade: 0.7, reverb: 0.2, reverbDecay: 1.2, volume: 0.7 },
+        layers: [
+            { waveform: 'noise', noiseColor: 'brown', attack: 0.02, decay: 0.3, sustain: 0.3, release: 0.8, sustainLevel: 0.5, lowpassFreq: 600, lowpassEnd: 200, highpassFreq: 30, reverb: 0.2, volume: 0.5 },
+            { waveform: 'sine', baseFreq: 70, pitchPeak: 14, pitchDecayTime: 0.06, attack: 0.001, decay: 0.1, sustain: 0, release: 0.3, sustainLevel: 0.4, distortion: 0.3, lowpassFreq: 700, lowpassEnd: 150, highpassFreq: 25, reverb: 0.15, volume: 0.6 }
+        ] },
+    { id: 'wood-splinter', name: 'Wood Splinter', category: 'Breaking & Debris',
+        params: { waveform: 'karplus', baseFreq: 260, ksDampening: 0.96, distortion: 0.7, attack: 0.001, decay: 0.03, sustain: 0, release: 0.1, sustainLevel: 0.3, lowpassFreq: 6000, lowpassEnd: 2500, highpassFreq: 150, scatterCount: 8, scatterTime: 0.25, scatterPitch: 7, scatterFade: 0.5, reverb: 0.15, reverbDecay: 0.8, volume: 0.7 },
+        layers: [{ waveform: 'noise', noiseColor: 'pink', attack: 0.001, decay: 0.015, sustain: 0, release: 0.05, sustainLevel: 0.2, distortion: 0.3, lowpassFreq: 7000, lowpassEnd: 3000, highpassFreq: 500, scatterCount: 5, scatterTime: 0.2, scatterPitch: 4, scatterFade: 0.5, reverb: 0.1, volume: 0.6 }] },
+
     // Weapons & Sci-Fi
     { id: 'gunshot', name: 'Gunshot', category: 'Weapons & Sci-Fi', lockedParams: ['waveform', 'attack'],
         params: { waveform: 'noise', attack: 0.001, decay: 0.03, sustain: 0.01, release: 0.25, sustainLevel: 0.35, lowpassFreq: 9000, lowpassEnd: 900, highpassFreq: 150, distortion: 0.6, reverb: 0.3, reverbDecay: 1.2, volume: 0.7 },
@@ -946,12 +982,13 @@ const ARCHETYPES = [
 const SFX_BASE = Object.freeze({
     ...ARCHETYPES[0].params,
     delay: 0, bitCrush: 0, fmDepth: 0, fmRatio: 2, tremoloShape: 'sine', noiseColor: 'white',
-    echoMix: 0, echoTime: 0.18, echoFeedback: 0.35, endLevel: 0
+    echoMix: 0, echoTime: 0.18, echoFeedback: 0.35, endLevel: 0,
+    scatterCount: 0, scatterTime: 0.6, scatterPitch: 7, scatterFade: 0.6
 });
 // The most sounds one design layers together.
 const SFX_MAX_LAYERS = 4;
 // The list's sections, in the order shown.
-const SFX_CATEGORIES = ['Starter', 'Interface', 'Pickups & Rewards', 'Combat', 'Weapons & Sci-Fi', 'Magic', 'Movement',
+const SFX_CATEGORIES = ['Starter', 'Interface', 'Pickups & Rewards', 'Combat', 'Breaking & Debris', 'Weapons & Sci-Fi', 'Magic', 'Movement',
     'Doors & Machines', 'Vehicles', 'Nature & Ambience', 'Creatures & Voices', 'Alarms & Signals', 'Instrument'];
 for (const a of ARCHETYPES) {
     a.params = { ...SFX_BASE, ...a.params };
@@ -985,7 +1022,7 @@ const PARAM_SCHEMA = [
     { key: 'squareDuty',   label: 'Square Duty',    type: 'slider', group: 'Source', min: 0.05, max: 0.95,   step: 0.01,   lo: 'narrow', hi: 'wide', description: 'Duty cycle of the square wave (0.5 = symmetric). Ignored for other waveforms.' },
     { key: 'distortion',   label: 'Distortion',     type: 'slider', group: 'Source', min: 0,    max: 1,      step: 0.01,   lo: 'clean', hi: 'harsh', amount: true, description: 'Waveshaper distortion amount. For Karplus: pluck hardness (0 = mellow, 1 = bright/clicky).' },
     { key: 'bitCrush',     label: 'Bit Crush',      type: 'slider', group: 'Source', min: 0,    max: 1,      step: 0.01,   lo: 'clean', hi: 'crunchy', amount: true, description: 'Cuts the sound into coarse steps, like an old game console or a broken speaker.' },
-    { key: 'subOscLevel',  label: 'Sub-Osc Level',  type: 'slider', group: 'Source', min: 0,    max: 1,      step: 0.01,   lo: 'off', hi: 'full', amount: true, description: 'Level of a second oscillator layered with the main source. Not available for Noise or Karplus.' },
+    { key: 'subOscLevel',  label: 'Sub-Osc Level',  type: 'slider', group: 'Source', min: 0,    max: 1,      step: 0.01,   lo: 'off', hi: 'full', amount: true, description: 'Level of a second sine oscillator layered with the main source (adds low-end weight to Noise too). Not available for Karplus.' },
     { key: 'subOscDetune', label: 'Sub-Osc Detune', type: 'slider', group: 'Source', min: -24,  max: 24,     step: 0.5,    unit: 'st', lo: 'lower', hi: 'higher', jitter: 0.3, description: 'Sub-oscillator detune in semitones. -12 = one octave down (adds bass weight). Positive = chorus.' },
     { key: 'fmDepth',      label: 'FM Amount',      type: 'slider', group: 'Source', min: 0,    max: 8,      step: 0.05,   scale: 'pow', lo: 'pure', hi: 'metallic', amount: true, description: 'A second pitch shakes the first very fast. A little gives bells and glass, a lot gives metal, engines and robots. Not available for Noise or Karplus.' },
     { key: 'fmRatio',      label: 'FM Ratio',       type: 'slider', group: 'Source', min: 0.25, max: 8,      step: 0.01,   scale: 'log', unit: '×', lo: 'growl', hi: 'bell', description: 'The shaking pitch as a multiple of the main one. Whole numbers ring in tune; in-between values clang.' },
@@ -1037,7 +1074,14 @@ const PARAM_SCHEMA = [
     { key: 'reverbDecay',  label: 'Reverb Decay',  type: 'slider', group: 'Texture', min: 0.1,  max: 4,   step: 0.05, unit: 's', lo: 'small room', hi: 'huge hall', description: 'How long the reverb tail lasts (seconds).' },
     { key: 'echoMix',      label: 'Echo Amount',   type: 'slider', group: 'Texture', min: 0,    max: 1,   step: 0.01, lo: 'none', hi: 'loud repeats', amount: true, description: 'Repeats of the sound after it, like a shout in a canyon.' },
     { key: 'echoTime',     label: 'Echo Time',     type: 'slider', group: 'Texture', min: 0.02, max: 0.6, step: 0.01, scale: 'log', unit: 's', lo: 'tight', hi: 'far apart', description: 'The gap between one repeat and the next (seconds).' },
-    { key: 'echoFeedback', label: 'Echo Repeats',  type: 'slider', group: 'Texture', min: 0,    max: 0.9, step: 0.01, lo: 'one', hi: 'many', description: 'How much of each repeat feeds the next: higher gives more repeats.' }
+    { key: 'echoFeedback', label: 'Echo Repeats',  type: 'slider', group: 'Texture', min: 0,    max: 0.9, step: 0.01, lo: 'one', hi: 'many', description: 'How much of each repeat feeds the next: higher gives more repeats.' },
+
+    // Scatter (owner, 2026-12-13: nothing in the generator could break, shatter or crack): the layer played again as
+    // many fragments at random times and pitches after its first strike, for glass, debris, crackle and sparks.
+    { key: 'scatterCount', label: 'Fragments',      type: 'slider', group: 'Scatter', min: 0,    max: 48,  step: 1,    lo: 'one', hi: 'a shower', amount: true, description: 'How many more times the layer sounds after its first strike, at random times and pitches: shards of glass, falling debris, crackle, sparks.' },
+    { key: 'scatterTime',  label: 'Scatter Time',   type: 'slider', group: 'Scatter', min: 0.02, max: 3,   step: 0.01, scale: 'log', unit: 's', lo: 'one burst', hi: 'a long trickle', description: 'How long the fragments keep coming (seconds). Most fall early, fewer later, as debris settles.' },
+    { key: 'scatterPitch', label: 'Pitch Spread',   type: 'slider', group: 'Scatter', min: 0,    max: 24,  step: 0.5,  unit: 'st', lo: 'all alike', hi: 'all different', description: 'How far each fragment\'s pitch and brightness may stray from the layer\'s, up or down (semitones).' },
+    { key: 'scatterFade',  label: 'Fragment Fade',  type: 'slider', group: 'Scatter', min: 0,    max: 1,   step: 0.01, lo: 'even', hi: 'dies away', description: 'How much quieter the later fragments are than the first.' }
 ];
 const SFX_SCHEMA = new Map(PARAM_SCHEMA.map(schema => [schema.key, schema]));
 
@@ -1068,17 +1112,22 @@ function sfxDigits(schema) {
     return schema.step >= 1 ? 0 : schema.step >= 0.1 ? 1 : schema.step >= 0.01 ? 2 : schema.step >= 0.001 ? 3 : 4;
 }
 
-/** Whether a parameter does nothing for this sound as it stands (the other waveform's, or an effect that is off). */
-function sfxUnused(key, p, layerCount) {
+/** Whether a parameter does nothing for this sound as it stands (the other waveform's, an effect that is off, or unused in Pattern mode). */
+function sfxUnused(key, p, layerCount, mode = 'sound') {
     const wave = p.waveform, oscillator = wave !== 'noise' && wave !== 'karplus';
+    const hasSub = wave !== 'karplus' && (p.subOscLevel || 0) > 0.001;
+    const pitchedNoise = wave === 'noise' && hasSub;
     switch (key) {
         case 'squareDuty': return wave !== 'square';
         case 'ksDampening': return wave !== 'karplus';
-        case 'subOscLevel': case 'fmDepth': return !oscillator;
-        case 'subOscDetune': return !oscillator || !(p.subOscLevel > 0.01);
+        case 'subOscLevel': return wave === 'karplus' || (wave === 'noise' && !hasSub);
+        case 'subOscDetune': return !hasSub;
+        case 'fmDepth': return !oscillator;
         case 'fmRatio': return !oscillator || !(p.fmDepth > 0.01);
-        case 'baseFreq': case 'freqSlide': case 'pitchPeak': case 'vibratoDepth': return wave === 'noise';
-        case 'pitchDecayTime': return wave === 'noise' || !(Math.abs(p.pitchPeak) > 0.1);
+        case 'freqSlide': return mode === 'pattern' || (wave === 'noise' && !pitchedNoise);
+        case 'baseFreq': case 'pitchPeak': return wave === 'noise' && !pitchedNoise;
+        case 'vibratoDepth': return wave === 'noise';
+        case 'pitchDecayTime': return (wave === 'noise' && !pitchedNoise) || !(Math.abs(p.pitchPeak) > 0.1);
         case 'vibratoRate': return wave === 'noise' || !(p.vibratoDepth > 0.1);
         case 'tremoloRate': case 'tremoloShape': return !(p.tremoloDepth > 0.01);
         case 'noiseMix': return wave === 'noise';
@@ -1086,6 +1135,7 @@ function sfxUnused(key, p, layerCount) {
         case 'reverbDecay': return !(p.reverb > 0.005);
         case 'echoTime': case 'echoFeedback': return !(p.echoMix > 0.005);
         case 'delay': return layerCount < 2;
+        case 'scatterTime': case 'scatterPitch': case 'scatterFade': return !(p.scatterCount >= 1);
         default: return false;
     }
 }
@@ -1154,6 +1204,9 @@ function sfxFillNoise(data, color, rand) {
 /** A sound's own length (s), without what rings on after it. */
 function sfxDuration(p) { return p.attack + p.decay + p.sustain + p.release; }
 
+/** How much later than its first strike a layer's last fragment may start (s): Scatter Time when it has fragments. */
+function sfxScatterSpan(p) { return p.scatterCount >= 1 ? (p.scatterTime || 0) : 0; }
+
 /** How long a sound rings on after its envelope closes (s): the reverb's tail and the echo's repeats. */
 function sfxTail(p) {
     const reverb = p.reverb > 0 ? p.reverbDecay : 0;
@@ -1183,12 +1236,21 @@ function sfxAsLayers(layers, seed) {
     return Array.isArray(layers) ? layers : [{ params: layers, seed }];
 }
 
+const SFX_MAX_MAKEUP_GAIN = 32;
+
 /** Turn a rendered sound down so its loudest sample fits (never up); answers the peak it had. */
 function sfxLimit(buffer, ceiling = 0.98) {
     const channels = [];
     for (let c = 0; c < (buffer.numberOfChannels || 1); c++) channels.push(buffer.getChannelData(c));
     let peak = 0;
-    for (const data of channels) for (let i = 0; i < data.length; i++) { const v = Math.abs(data[i]); if (v > peak) peak = v; }
+    for (const data of channels) {
+        for (let i = 0; i < data.length; i++) {
+            const raw = data[i];
+            if (!Number.isFinite(raw)) { data[i] = 0; continue; }
+            const v = Math.abs(raw);
+            if (v > peak) peak = v;
+        }
+    }
     if (peak > ceiling) { const gain = ceiling / peak; for (const data of channels) for (let i = 0; i < data.length; i++) data[i] *= gain; }
     return peak;
 }
@@ -1204,11 +1266,29 @@ function sfxLevel(buffer, layers) {
     const channels = [];
     for (let c = 0; c < (buffer.numberOfChannels || 1); c++) channels.push(buffer.getChannelData(c));
     let peak = 0;
-    for (const data of channels) for (let i = 0; i < data.length; i++) { const v = Math.abs(data[i]); if (v > peak) peak = v; }
+    for (const data of channels) {
+        for (let i = 0; i < data.length; i++) {
+            const raw = data[i];
+            if (!Number.isFinite(raw)) { data[i] = 0; continue; }
+            const v = Math.abs(raw);
+            if (v > peak) peak = v;
+        }
+    }
     if (peak < 1e-5 || !(target > 0)) return peak;
-    const gain = target / peak;
+    const gain = Math.min(target / peak, SFX_MAX_MAKEUP_GAIN);
     for (const data of channels) for (let i = 0; i < data.length; i++) data[i] *= gain;
-    return target;
+    return Math.min(target, peak * gain);
+}
+
+/**
+ * Extra sustain time (s) rendered past the first layer's sustain when Loop is on, so sfxMakeLoop's
+ * crossfade tail overlaps the start without shortening the loop body below `sustain` (preserving integer LFO cycles).
+ */
+function sfxLoopPad(layers) {
+    const first = sfxStarts(layers)[0];
+    const sustain = first ? (first.layer.params.sustain || 0) : 0;
+    if (sustain < 0.1) return 0;
+    return Math.min(0.3, sustain * 3 / 7);
 }
 
 /**
@@ -1253,6 +1333,19 @@ class SfxSynth {
         this._voice = null;
     }
 
+    /** Stop playback and release the live AudioContext so slots do not leak on detach. */
+    close() {
+        this.stop();
+        const ctx = this.liveCtx;
+        this.liveCtx = null;
+        if (ctx && typeof ctx.close === 'function') {
+            try {
+                const res = ctx.close();
+                if (res && typeof res.catch === 'function') res.catch(() => {});
+            } catch (e) {}
+        }
+    }
+
     /** The random stream for one play or render: seeded when a seed is given, else Math.random. */
     _rand(seed) { return Number.isInteger(seed) ? sfxRandom(seed) : Math.random; }
 
@@ -1288,7 +1381,7 @@ class SfxSynth {
             const step = parseInt(cell.split(',')[1]);
             if (step > lastStep) lastStep = step;
         }
-        const longest = starts.reduce((max, { layer, start }) => Math.max(max, start + sfxDuration(layer.params) + sfxTail(layer.params)), 0);
+        const longest = starts.reduce((max, { layer, start }) => Math.max(max, start + sfxScatterSpan(layer.params) + sfxDuration(layer.params) + sfxTail(layer.params)), 0);
         const total = (lastStep + 1) * stepDur + longest + 0.05;
         const sampleRate = 44100;
         const offline = new OfflineAudioContext(2, Math.ceil(total * sampleRate), sampleRate);
@@ -1298,7 +1391,7 @@ class SfxSynth {
             const ratio = Math.pow(2, ((PATTERN_ROWS - 1) - row) / 12);
             starts.forEach(({ layer, start }, i) => {
                 const noteParams = { ...layer.params, baseFreq: layer.params.baseFreq * ratio, freqSlide: 0 };
-                this._buildGraph(offline, noteParams, step * stepDur + start, offline.destination, streams[i]);
+                this._buildLayer(offline, noteParams, step * stepDur + start, offline.destination, streams[i]);
             });
         }
         return await offline.startRendering();
@@ -1307,11 +1400,41 @@ class SfxSynth {
     /** The sound as audio: every layer that is not muted, each from its own seed, mixed. */
     async renderOffline(layers, seed) {
         const starts = sfxStarts(sfxAsLayers(layers, seed));
-        const total = starts.reduce((max, { layer, start }) => Math.max(max, start + sfxDuration(layer.params) + sfxTail(layer.params)), 0) + 0.05;
+        const total = starts.reduce((max, { layer, start }) => Math.max(max, start + sfxScatterSpan(layer.params) + sfxDuration(layer.params) + sfxTail(layer.params)), 0) + 0.05;
         const sampleRate = 44100;
         const offline = new OfflineAudioContext(2, Math.ceil(total * sampleRate), sampleRate);
-        for (const { layer, start } of starts) this._buildGraph(offline, layer.params, start, offline.destination, this._rand(layer.seed));
+        for (const { layer, start } of starts) this._buildLayer(offline, layer.params, start, offline.destination, this._rand(layer.seed));
         return await offline.startRendering();
+    }
+
+    /**
+     * One layer: its sound at `t0`, then its Fragments, each the same sound at a random time within Scatter Time
+     * (most early: the time is the square of a random share), its pitch and filters moved together by up to Pitch
+     * Spread either way, a random loudness under a fade over the scatter. The fragments draw from the layer's own
+     * seeded stream after the first strike, so a layer with none sounds exactly as before and a seed repeats a shower.
+     */
+    _buildLayer(ctx, p, t0, dest, rand = Math.random) {
+        this._buildGraph(ctx, p, t0, dest, rand);
+        const count = Math.round(p.scatterCount || 0), span = Math.max(0, p.scatterTime || 0);
+        if (count < 1) return;
+        const fade = Math.max(0, Math.min(1, p.scatterFade || 0)), spread = Math.max(0, p.scatterPitch || 0);
+        const clamp = (key, v) => { const schema = SFX_SCHEMA.get(key); return Math.max(schema.min, Math.min(schema.max, v)); };
+        const bus = ctx.createGain();
+        for (let i = 0; i < count; i++) {
+            const share = rand(), at = span * share * share;
+            const ratio = Math.pow(2, (rand() * 2 - 1) * spread / 12);
+            const loud = (1 - fade * (at / Math.max(0.001, span))) * (0.35 + 0.65 * rand());
+            this._buildGraph(ctx, {
+                ...p,
+                baseFreq: clamp('baseFreq', p.baseFreq * ratio),
+                lowpassFreq: clamp('lowpassFreq', p.lowpassFreq * ratio),
+                lowpassEnd: clamp('lowpassEnd', (p.lowpassEnd !== undefined ? p.lowpassEnd : p.lowpassFreq) * ratio),
+                highpassFreq: clamp('highpassFreq', (p.highpassFreq || 0) * ratio),
+                volume: Math.max(0.0001, p.volume * loud),
+                reverb: 0, echoMix: 0
+            }, t0 + at, bus, rand);
+        }
+        this._effects(ctx, p, bus, dest, rand);
     }
 
     _makeImpulse(ctx, duration, decayPower, rand = Math.random) {
@@ -1327,13 +1450,56 @@ class SfxSynth {
         return buffer;
     }
 
+    /**
+     * The layer's echo and reverb after `signalOut`, into `dest`; answers the nodes made. Both act on a mix as on each
+     * of its parts, so a layer's Fragments go through them once, together (_buildLayer).
+     */
+    _effects(ctx, p, signalOut, dest, rand = Math.random) {
+        const nodes = [];
+        const reverbAmount = p.reverb !== undefined ? p.reverb : 0;
+        const reverbDecay = p.reverbDecay !== undefined ? p.reverbDecay : 1.5;
+        // ── Echo (a delay line feeding itself) ────────────────────────────────
+        if ((p.echoMix || 0) > 0.005 && ctx.createDelay) {
+            const line = ctx.createDelay(1);
+            line.delayTime.value = Math.max(0.02, Math.min(0.6, p.echoTime || 0.18));
+            const feedback = ctx.createGain();
+            feedback.gain.value = Math.max(0, Math.min(0.9, p.echoFeedback || 0));
+            const repeats = ctx.createGain();
+            repeats.gain.value = p.echoMix;
+            const sum = ctx.createGain();
+            signalOut.connect(sum);
+            signalOut.connect(line);
+            line.connect(feedback);
+            feedback.connect(line);
+            line.connect(repeats);
+            repeats.connect(sum);
+            nodes.push(line, feedback, repeats, sum);
+            signalOut = sum;
+        }
+
+        // ── Reverb / dry output ───────────────────────────────────────────────
+        if (reverbAmount > 0.005) {
+            const conv = ctx.createConvolver();
+            conv.buffer = this._makeImpulse(ctx, reverbDecay, 2, rand);
+            const wetGain = ctx.createGain();
+            wetGain.gain.value = reverbAmount;
+            const dryGain = ctx.createGain();
+            dryGain.gain.value = 1 - reverbAmount * 0.4;
+            signalOut.connect(dryGain).connect(dest);
+            signalOut.connect(conv).connect(wetGain).connect(dest);
+            nodes.push(conv, wetGain, dryGain);
+        } else {
+            signalOut.connect(dest);
+        }
+
+        return nodes;
+    }
+
     _buildGraph(ctx, p, t0, dest, rand = Math.random) {
         const duration = sfxDuration(p);
         const nodes = [];
         const lpEnd = p.lowpassEnd !== undefined ? p.lowpassEnd : p.lowpassFreq;
         const noiseMix = p.noiseMix !== undefined ? p.noiseMix : 0;
-        const reverbAmount = p.reverb !== undefined ? p.reverb : 0;
-        const reverbDecay = p.reverbDecay !== undefined ? p.reverbDecay : 1.5;
         const noiseDuration = duration + 0.05;
         const pitchPeak = p.pitchPeak || 0;
         const pitchDecayTime = p.pitchDecayTime || 0;
@@ -1341,20 +1507,25 @@ class SfxSynth {
 
         // The pitch's path on a node's parameter, where `unit` is that parameter at the base pitch: the peak's
         // offset at the start, the base after Pitch Decay, the slide's end when the sound ends.
+        const endDur = Math.max(0.001, duration);
+        const pitchDur = Math.min(endDur, Math.max(0.001, pitchDecayTime));
         const bend = (param, unit, floor) => {
             const held = v => Math.max(floor, v);
             if (Math.abs(pitchPeak) > 0.1) {
                 param.setValueAtTime(held(unit * Math.pow(2, pitchPeak / 12)), t0);
-                param.exponentialRampToValueAtTime(held(unit), t0 + Math.max(0.001, pitchDecayTime));
-            } else if (floor >= 1) {
-                param.setValueAtTime(unit, t0);
+                param.exponentialRampToValueAtTime(held(unit), t0 + pitchDur);
+            } else {
+                param.setValueAtTime(held(unit), t0);
             }
-            if (slides) param.exponentialRampToValueAtTime(held(unit * Math.pow(2, p.freqSlide)), t0 + duration);
+            if (slides && (Math.abs(pitchPeak) <= 0.1 || endDur > pitchDur)) {
+                param.exponentialRampToValueAtTime(held(unit * Math.pow(2, p.freqSlide)), t0 + endDur);
+            }
         };
 
         // ── Source ────────────────────────────────────────────────────────────
         const sources = [];
         let mainSource;
+        let vibLfo = null;
 
         if (p.waveform === 'karplus') {
             // Karplus-Strong: pre-generate buffer, use playbackRate for pitch.
@@ -1398,6 +1569,7 @@ class SfxSynth {
                 lfoGain.connect(mainSource.frequency);
                 lfo.start(t0); lfo.stop(t0 + duration);
                 nodes.push(lfo, lfoGain);
+                vibLfo = lfo;
             }
 
             // FM: a second oscillator at a multiple of the pitch shakes the first one's frequency.
@@ -1440,15 +1612,23 @@ class SfxSynth {
             nodes.push(noiseGain);
         }
 
-        // Sub-oscillator (sine at detuned interval, not for noise/karplus sources).
+        // Sub-oscillator (sine at detuned interval, supported on oscillators and noise; not for karplus).
         const subLevel = p.subOscLevel || 0;
-        if (p.waveform !== 'noise' && p.waveform !== 'karplus' && subLevel > 0.01) {
-            const subFreq = Math.max(20, p.baseFreq * Math.pow(2, (p.subOscDetune || -12) / 12));
+        if (p.waveform !== 'karplus' && subLevel > 0.001) {
+            const subDetune = Number.isFinite(p.subOscDetune) ? p.subOscDetune : -12;
+            const subRatio = Math.pow(2, subDetune / 12);
             const subOsc = ctx.createOscillator();
             subOsc.type = 'sine';
-            subOsc.frequency.value = subFreq;
+            bend(subOsc.frequency, p.baseFreq * subRatio, 20);
+            if (vibLfo && (p.vibratoDepth || 0) > 0.1) {
+                const subVibGain = ctx.createGain();
+                subVibGain.gain.value = p.vibratoDepth * subRatio;
+                vibLfo.connect(subVibGain);
+                subVibGain.connect(subOsc.frequency);
+                nodes.push(subVibGain);
+            }
             const subGain = ctx.createGain();
-            subGain.gain.value = subLevel * (1 - 0.5 * noiseMix);
+            subGain.gain.value = p.waveform === 'noise' ? subLevel : subLevel * (1 - 0.5 * noiseMix);
             subOsc.connect(subGain).connect(mixer);
             sources.push(subOsc);
             nodes.push(subGain);
@@ -1480,14 +1660,19 @@ class SfxSynth {
         const env = ctx.createGain();
         const peak = Math.max(0.0001, p.volume);
         const sus = Math.max(0.0001, peak * p.sustainLevel);
+        const endTime = t0 + Math.max(0.001, duration);
+        const atkEnd = Math.min(endTime, t0 + Math.max(0.001, p.attack));
+        const decEnd = Math.min(endTime, Math.max(atkEnd, t0 + p.attack + Math.max(0.001, p.decay)));
+        const susEnd = Math.min(endTime, Math.max(decEnd, t0 + p.attack + p.decay + p.sustain));
         env.gain.setValueAtTime(0.0001, t0);
-        env.gain.linearRampToValueAtTime(peak, t0 + Math.max(0.001, p.attack));
-        env.gain.linearRampToValueAtTime(sus, t0 + p.attack + Math.max(0.001, p.decay));
-        env.gain.setValueAtTime(sus, t0 + p.attack + p.decay + Math.max(0.001, p.sustain));
+        env.gain.linearRampToValueAtTime(peak, atkEnd);
+        env.gain.linearRampToValueAtTime(sus, decEnd);
+        if (susEnd > decEnd) env.gain.setValueAtTime(sus, susEnd);
         const last = Math.max(0.0001, peak * (p.endLevel || 0));
-        env.gain.linearRampToValueAtTime(last, t0 + duration);
+        const relEnd = endTime > susEnd ? endTime : susEnd + 0.001;
+        env.gain.linearRampToValueAtTime(last, relEnd);
         // An end above silence is a cut: closed over three thousandths of a second, so it stops without a click.
-        if (last > 0.0001) env.gain.linearRampToValueAtTime(0.0001, t0 + duration + 0.003);
+        if (last > 0.0001) env.gain.linearRampToValueAtTime(0.0001, relEnd + 0.003);
 
         // Dry chain up to env: mixer → hp → lp → shaper → (crusher) → env
         mixer.connect(hp);
@@ -1524,39 +1709,7 @@ class SfxSynth {
             signalOut = tremoloGain;
         }
 
-        // ── Echo (a delay line feeding itself) ────────────────────────────────
-        if ((p.echoMix || 0) > 0.005 && ctx.createDelay) {
-            const line = ctx.createDelay(1);
-            line.delayTime.value = Math.max(0.02, Math.min(0.6, p.echoTime || 0.18));
-            const feedback = ctx.createGain();
-            feedback.gain.value = Math.max(0, Math.min(0.9, p.echoFeedback || 0));
-            const repeats = ctx.createGain();
-            repeats.gain.value = p.echoMix;
-            const sum = ctx.createGain();
-            signalOut.connect(sum);
-            signalOut.connect(line);
-            line.connect(feedback);
-            feedback.connect(line);
-            line.connect(repeats);
-            repeats.connect(sum);
-            nodes.push(line, feedback, repeats, sum);
-            signalOut = sum;
-        }
-
-        // ── Reverb / dry output ───────────────────────────────────────────────
-        if (reverbAmount > 0.005) {
-            const conv = ctx.createConvolver();
-            conv.buffer = this._makeImpulse(ctx, reverbDecay, 2, rand);
-            const wetGain = ctx.createGain();
-            wetGain.gain.value = reverbAmount;
-            const dryGain = ctx.createGain();
-            dryGain.gain.value = 1 - reverbAmount * 0.4;
-            signalOut.connect(dryGain).connect(dest);
-            signalOut.connect(conv).connect(wetGain).connect(dest);
-            nodes.push(conv, wetGain, dryGain);
-        } else {
-            signalOut.connect(dest);
-        }
+        nodes.push(...this._effects(ctx, p, signalOut, dest, rand));
 
         nodes.push(mixer, hp, lp, shaper, env, ...sources);
 
@@ -1688,14 +1841,67 @@ function sfxCleanSeed(value, fallback = 1) {
     return typeof value === 'number' && Number.isFinite(value) ? Math.floor(Math.abs(value)) % 4294967296 : fallback;
 }
 
-/** The layers after the first, made safe: at most three, each a set of params and a seed. */
+/** Pattern cells validated to the grid and in a fixed order. */
+function sfxCleanPattern(raw) {
+    const pattern = [];
+    if (Array.isArray(raw)) {
+        for (const cell of raw) {
+            const m = typeof cell === 'string' && /^(\d{1,2}),(\d{1,2})$/.exec(cell);
+            if (!m) continue;
+            const row = +m[1], step = +m[2], key = `${row},${step}`;
+            if (row < PATTERN_ROWS && step < PATTERN_STEPS && !pattern.includes(key)) pattern.push(key);
+        }
+    }
+    return sfxPatternOrder(pattern);
+}
+
+/** BPM clamped to the tool's limits with a safe fallback. */
+function sfxCleanBpm(value) {
+    return typeof value === 'number' && Number.isFinite(value)
+        ? Math.round(Math.max(SFX_BPM.min, Math.min(SFX_BPM.max, value)))
+        : SFX_BPM.fallback;
+}
+
+/** Sanitize a sound file base name: strip audio extensions, path traversal, and illegal characters. */
+function sfxSafeFileName(raw) {
+    return String(raw || '').trim()
+        .replace(/\.(wav|ogg|mp3)$/i, '')
+        .replace(/\.\.+/g, '')
+        .replace(/[/\\<>:"|?*\x00-\x1f]+/g, '')
+        .replace(/^[\s.]+|[\s.]+$/g, '');
+}
+
+/** Ensure a desktop save path uses the lowercase extension matching the encoded audio format. */
+function sfxNormalizeSavePath(filePath, extension) {
+    const ext = String(extension || '.wav').toLowerCase();
+    return String(filePath).replace(/\.(wav|ogg|mp3)$/i, '') + ext;
+}
+
+/** Atomic synchronous file write using RRWriteFileAtomicSync when present, else temp+rename fallback. */
+function sfxWriteFileAtomicSync(fs, targetPath, data) {
+    if (typeof window !== 'undefined' && typeof window.RRWriteFileAtomicSync === 'function') {
+        return window.RRWriteFileAtomicSync(fs, targetPath, data);
+    }
+    const tmpPath = `${targetPath}.tmp-rr-${process.pid}-${Date.now()}-${Math.floor(Math.random() * 1e9)}`;
+    try {
+        fs.writeFileSync(tmpPath, data);
+        fs.renameSync(tmpPath, targetPath);
+    } catch (err) {
+        try { fs.unlinkSync(tmpPath); } catch (e) {}
+        throw err;
+    }
+}
+
+/** The layers after the first, made safe: at most three, each a set of params, a seed, and muted state. */
 function sfxCleanLayers(raw, archetype) {
     const out = [];
     if (!Array.isArray(raw)) return out;
     for (const layer of raw) {
         if (out.length >= SFX_MAX_LAYERS - 1) break;
         if (!layer || typeof layer !== 'object' || Array.isArray(layer)) continue;
-        out.push({ params: sfxCleanParams(layer.params, archetype.layers[out.length]), seed: sfxCleanSeed(layer.seed) });
+        const entry = { params: sfxCleanParams(layer.params, archetype.layers[out.length]), seed: sfxCleanSeed(layer.seed) };
+        if (layer.muted === true) entry.muted = true;
+        out.push(entry);
     }
     return out;
 }
@@ -1704,25 +1910,17 @@ function sfxCleanLayers(raw, archetype) {
 function sfxCleanRecipe(raw) {
     const r = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
     const archetype = ARCHETYPES.find(a => a.id === r.archetype) || ARCHETYPES[0];
-    const pattern = [];
-    if (Array.isArray(r.pattern)) {
-        for (const cell of r.pattern) {
-            const m = typeof cell === 'string' && /^(\d{1,2}),(\d{1,2})$/.exec(cell);
-            if (!m) continue;
-            const row = +m[1], step = +m[2], key = `${row},${step}`;
-            if (row < PATTERN_ROWS && step < PATTERN_STEPS && !pattern.includes(key)) pattern.push(key);
-        }
-    }
-    const bpm = typeof r.bpm === 'number' && Number.isFinite(r.bpm) ? Math.round(Math.max(SFX_BPM.min, Math.min(SFX_BPM.max, r.bpm))) : SFX_BPM.fallback;
-    return {
+    const recipe = {
         archetype: archetype.id, params: sfxCleanParams(r.params, archetype.params), seed: sfxCleanSeed(r.seed),
         layers: sfxCleanLayers(r.layers, archetype), loop: r.loop === true,
-        mode: r.mode === 'pattern' ? 'pattern' : 'sound', pattern: sfxPatternOrder(pattern), bpm
+        mode: r.mode === 'pattern' ? 'pattern' : 'sound', pattern: sfxCleanPattern(r.pattern), bpm: sfxCleanBpm(r.bpm)
     };
+    if (r.muted === true) recipe.muted = true;
+    return recipe;
 }
 
-function sfxNewLayer(params, seed) {
-    return { params: { ...params }, seed, muted: false };
+function sfxNewLayer(params, seed, muted = false) {
+    return { params: { ...params }, seed, muted: !!muted };
 }
 
 // ─── Pictures of a sound ─────────────────────────────────────────────────────
@@ -1871,7 +2069,7 @@ const SFX_QUICK = [
     } },
     { id: 'body', label: 'Body', less: 'Thinner', more: 'Fuller', apply(p, d) {
         if (d > 0) sfxScale(p, 'highpassFreq', 0.7); else sfxShift(p, 'highpassFreq', p.highpassFreq * 0.4 + 25);
-        if (p.waveform !== 'noise' && p.waveform !== 'karplus') sfxShift(p, 'subOscLevel', d * 0.1);
+        if (p.waveform !== 'karplus') sfxShift(p, 'subOscLevel', d * 0.1);
     } },
     { id: 'punch', label: 'Punch', less: 'Softer', more: 'Punchier', apply(p, d) {
         if (d > 0) { sfxScale(p, 'attack', 0.5); sfxScale(p, 'decay', 0.85); sfxScale(p, 'sustainLevel', 0.9); }
@@ -1896,6 +2094,13 @@ const SFX_QUICK = [
     } }
 ];
 
+const SFX_AUDIO_FOLDERS = [
+    { id: 'se', label: 'SE' },
+    { id: 'bgs', label: 'BGS' },
+    { id: 'me', label: 'ME' },
+    { id: 'bgm', label: 'BGM' }
+];
+
 class SoundEffectGenerator {
     constructor() {
         this.root = null;
@@ -1918,6 +2123,9 @@ class SoundEffectGenerator {
         this.saveFormat = 'ogg';
         this.saveQuality = 7;
         this._formatChosen = false;
+        // Web mode audio folder target (`audio/se`, `audio/bgs`, `audio/me`, `audio/bgm`): defaults to bgs when Loop is on unless chosen.
+        this.saveFolder = 'se';
+        this._folderChosen = false;
         // Bake a seamless loop of the first layer's sustain (an engine, wind, a hum), and play it looping.
         this.loop = false;
         // Play the sound whenever a change to it is finished.
@@ -1966,9 +2174,13 @@ class SoundEffectGenerator {
         // Another project starts from the defaults: a project without a config (or an older one missing
         // fields) kept the previous project's sound, which the next change saved into it.
         if (this._loadedProjectPath !== this.projectPath) {
+            this._playToken = (this._playToken || 0) + 1;
+            this._varyToken = (this._varyToken || 0) + 1;
+            this._vizToken = (this._vizToken || 0) + 1;
+            this.synth.stop();
             const fresh = new SoundEffectGenerator();
             for (const key of ['activeArchetypeId', 'layers', 'activeLayer', 'mode', 'pattern', 'bpm', 'jitterStrength', 'saveFormat', 'saveQuality',
-                '_formatChosen', 'loop', 'autoPlay', 'name', 'designGroup', '_openedDesign', '_collapsed', '_search', '_undo', '_redo', '_variations']) {
+                '_formatChosen', 'saveFolder', '_folderChosen', 'loop', 'autoPlay', 'name', 'designGroup', '_openedDesign', '_collapsed', '_search', '_undo', '_redo', '_variations']) {
                 this[key] = fresh[key];
             }
             this._sound = null;
@@ -2002,7 +2214,9 @@ class SoundEffectGenerator {
 
     detach() {
         this._playToken = (this._playToken || 0) + 1;
-        this.synth.stop();
+        this._varyToken = (this._varyToken || 0) + 1;
+        this._vizToken = (this._vizToken || 0) + 1;
+        this.synth.close();
         this._stopPlayhead();
         if (this._vizTimer) { clearTimeout(this._vizTimer); this._vizTimer = null; }
         if (this._closeGallery) this._closeGallery();
@@ -2050,18 +2264,32 @@ class SoundEffectGenerator {
         const archetype = this._archetype();
         // A config from an older version lacks the newer params: each is filled in from the archetype, else "off".
         const seed = Number.isInteger(cfg.seed) && cfg.seed >= 0 && cfg.seed < 4294967296 ? cfg.seed : this.seed;
-        const first = sfxNewLayer(sfxCleanParams(cfg.params, cfg.params ? archetype.params : this.params), seed);
-        this.layers = [first, ...sfxCleanLayers(cfg.layers, archetype).map(layer => sfxNewLayer(layer.params, layer.seed))];
+        const first = sfxNewLayer(sfxCleanParams(cfg.params, cfg.params ? archetype.params : this.params), seed, cfg.muted === true);
+        this.layers = [first, ...sfxCleanLayers(cfg.layers, archetype).map(layer => sfxNewLayer(layer.params, layer.seed, layer.muted))];
         this.activeLayer = 0;
         if (cfg.mode === 'pattern' || cfg.mode === 'sound') this.mode = cfg.mode;
-        if (Array.isArray(cfg.pattern)) this.pattern = new Set(cfg.pattern);
-        if (typeof cfg.bpm === 'number') this.bpm = cfg.bpm;
+        if (Array.isArray(cfg.pattern)) this.pattern = new Set(sfxCleanPattern(cfg.pattern));
+        if (cfg.bpm !== undefined) this.bpm = sfxCleanBpm(cfg.bpm);
         if (cfg.jitterStrength && JITTER_STRENGTHS[cfg.jitterStrength]) this.jitterStrength = cfg.jitterStrength;
         if (cfg.formatChosen === true && ['wav', 'ogg', 'mp3'].includes(cfg.saveFormat)) { this.saveFormat = cfg.saveFormat; this._formatChosen = true; }
+        if (window.RPGReactorHost?.mode === 'web' && this.saveFormat === 'mp3') { this.saveFormat = 'ogg'; this._formatChosen = false; }
+        if (cfg.folderChosen === true && SFX_AUDIO_FOLDERS.some(f => f.id === cfg.saveFolder)) { this.saveFolder = cfg.saveFolder; this._folderChosen = true; }
         if (Number.isInteger(cfg.saveQuality) && cfg.saveQuality >= 1 && cfg.saveQuality <= 10) this.saveQuality = cfg.saveQuality;
         this.loop = cfg.loop === true;
         this.autoPlay = cfg.autoPlay !== false;
         if (Array.isArray(cfg.collapsed)) this._collapsed = new Set(cfg.collapsed.filter(name => typeof name === 'string'));
+    }
+
+    /** Formats offered in the current runtime (Web mode cannot require lamejs for MP3). */
+    _availableFormats() {
+        const all = window.RRAudioExport ? window.RRAudioExport.FORMATS : [{ id: 'wav', label: 'WAV (lossless)', extension: '.wav', mimeType: 'audio/wav', lossy: false }];
+        return window.RPGReactorHost?.mode === 'web' ? all.filter(f => f.id !== 'mp3') : all;
+    }
+
+    /** The project audio folder Save to Project writes into: the user's choice if set, else bgs when Loop is on and se otherwise. */
+    _effectiveSaveFolder() {
+        if (this._folderChosen && SFX_AUDIO_FOLDERS.some(f => f.id === this.saveFolder)) return this.saveFolder;
+        return this.loop ? 'bgs' : 'se';
     }
 
     /** What the quality step means for the chosen format, for the label beside the slider. */
@@ -2078,13 +2306,16 @@ class SoundEffectGenerator {
                 activeArchetypeId: this.activeArchetypeId,
                 params: this.layers[0].params,
                 seed: this.layers[0].seed,
-                layers: this.layers.slice(1).map(layer => ({ params: layer.params, seed: layer.seed })),
+                muted: !!this.layers[0].muted,
+                layers: this.layers.slice(1).map(layer => ({ params: layer.params, seed: layer.seed, muted: !!layer.muted })),
                 mode: this.mode,
                 pattern: Array.from(this.pattern),
                 bpm: this.bpm,
                 jitterStrength: this.jitterStrength,
                 saveFormat: this.saveFormat,
                 formatChosen: this._formatChosen,
+                saveFolder: this.saveFolder,
+                folderChosen: this._folderChosen,
                 saveQuality: this.saveQuality,
                 loop: this.loop,
                 autoPlay: this.autoPlay,
@@ -2158,6 +2389,8 @@ class SoundEffectGenerator {
         const a = ARCHETYPES.find(x => x.id === id);
         if (!a) return;
         const seed = this.seed;
+        this._varyToken = (this._varyToken || 0) + 1;
+        this._variations = [];
         this.activeArchetypeId = id;
         this.layers = this._archetypeLayers(a, seed);
         this.activeLayer = 0;
@@ -2176,20 +2409,26 @@ class SoundEffectGenerator {
         this._commit({ render: true });
     }
 
-    /** What Randomize leaves alone: the archetype's own choice, and when each layer starts. */
+    /** What Randomize leaves alone: the archetype's own choice, when each layer starts, and loop sustain when Loop is on. */
     _locked() {
-        return new Set([...(this._archetype().lockedParams || ['waveform']), 'delay']);
+        const keys = [...(this._archetype().lockedParams || ['waveform']), 'delay'];
+        if (this.loop) keys.push('sustain');
+        return new Set(keys);
     }
 
     _randomizeFromArchetype() {
         const a = this._archetype(), bases = [a.params, ...a.layers];
         const locked = this._locked();
         const jitter = JITTER_STRENGTHS[this.jitterStrength] || 0.30;
-        this.layers = this.layers.map((layer, i) => ({
-            // From the archetype's sound each time, at the volume this layer is set to now.
-            params: sfxJitter({ ...sfxCleanParams(bases[i] || layer.params, layer.params), volume: layer.params.volume }, jitter, locked),
-            seed: sfxNewSeed(), muted: layer.muted
-        }));
+        this.layers = this.layers.map((layer, i) => {
+            // From the archetype's sound each time, keeping the volume and start delay this layer is set to now.
+            const base = { ...sfxCleanParams(bases[i] || layer.params, layer.params), volume: layer.params.volume, delay: layer.params.delay };
+            if (this.loop) base.sustain = Math.max(0.2, layer.params.sustain);
+            return {
+                params: sfxJitter(base, jitter, locked),
+                seed: sfxNewSeed(), muted: layer.muted
+            };
+        });
         this._commit({ render: true });
     }
 
@@ -2246,11 +2485,20 @@ class SoundEffectGenerator {
             document.removeEventListener('mouseup', this._docMouseUpHandler);
             this._docMouseUpHandler = null;
         }
-        this._stopPlayhead();
+        this._stop();
         this.revRate = 1;
+        const formats = this._availableFormats();
+        if (!formats.some(f => f.id === this.saveFormat)) {
+            this.saveFormat = formats.some(f => f.id === 'ogg') ? 'ogg' : formats[0].id;
+            this._formatChosen = false;
+        }
 
         const esc = rrEscapeHtml;
         const on = flag => (flag ? ' is-on' : '');
+        const inPattern = this.mode === 'pattern';
+        const saveFolder = this._effectiveSaveFolder();
+        const folderPicker = `<label>${this._t('Folder:')}</label><select class="rr-sfx-folder rr-input" style="padding: 4px 6px; font-size: 12px;" title="${esc(this._t('Project audio folder to save into'))}">${SFX_AUDIO_FOLDERS.map(f => `<option value="${f.id}"${f.id === saveFolder ? ' selected' : ''}>${f.label}</option>`).join('')}</select>`;
+        const footerHint = this._t('saves to {path} in your project').replace('{path}', `audio/${saveFolder}/`);
         const jitterBtns = Object.keys(JITTER_STRENGTHS).map(k =>
             `<button class="rr-sfx-jitter-btn${on(this.jitterStrength === k)}" data-strength="${k}" title="${esc(this._t('How far Randomize moves the sound'))}" style="text-transform: capitalize;">${this._t(k)}</button>`
         ).join('');
@@ -2265,7 +2513,7 @@ class SoundEffectGenerator {
                     <button class="rr-sfx-play rr-btn-chip rr-sfx-primary" title="${esc(this._t('Play (Space)'))}">${SFX_ICONS.play} ${this._t('Play')}</button>
                     <button class="rr-sfx-stop rr-btn-chip">${SFX_ICONS.stop} ${this._t('Stop')}</button>
                     <label class="rr-sfx-check" title="${esc(this._t('Play the sound each time you finish changing it'))}"><input type="checkbox" class="rr-sfx-autoplay"${this.autoPlay ? ' checked' : ''}>${this._t('Play on change')}</label>
-                    <label class="rr-sfx-check" title="${esc(this._t('Bake a seamless loop of the held part of the sound, for an engine, wind or a hum. Lengthen Sustain Time for a longer loop.'))}"><input type="checkbox" class="rr-sfx-loop"${this.loop ? ' checked' : ''}>${SFX_ICONS.loop} ${this._t('Loop')}</label>
+                    <label class="rr-sfx-check${inPattern ? ' is-off' : ''}"${inPattern ? ' style="opacity: 0.42; cursor: default;"' : ''} title="${esc(this._t(inPattern ? 'Loop is only available in Sound mode.' : 'Bake a seamless loop of the held part of the sound, for an engine, wind or a hum. Lengthen Sustain Time for a longer loop.'))}"><input type="checkbox" class="rr-sfx-loop"${this.loop ? ' checked' : ''}${inPattern ? ' disabled' : ''}>${SFX_ICONS.loop} ${this._t('Loop')}</label>
                     ${this.loop && this.mode === 'sound' ? `<label class="rr-sfx-check" title="${esc(this._t('Hear the loop slowed down and sped up, the way a vehicle plays its engine sound as it gains speed. Not saved with the sound.'))}">${this._t('Rev')}<input type="range" class="rr-sfx-rev rr-range" min="0.5" max="2" step="0.01" value="1" style="width: 80px;"><span class="rr-sfx-rev-val">1.00×</span></label>` : ''}
                     <div class="rr-sfx-seg">
                         <button class="rr-sfx-rand" title="${esc(this._t('A new sound of the same kind'))}">${SFX_ICONS.dice} ${this._t('Randomize')}</button>
@@ -2294,12 +2542,14 @@ class SoundEffectGenerator {
                 <div class="rr-sfx-footer">
                     <label>${this._t('Default name:')}</label>
                     <input type="text" class="rr-sfx-name rr-input" placeholder="${esc(this._t('MySFX'))}" value="${rrEscapeHtml(this.name)}" style="width: 200px; padding: 4px 8px; font-size: 12px;">
+                    ${folderPicker}
                     <label>${this._t('Format:')}</label>
-                    <select class="rr-sfx-format rr-input" style="padding: 4px 6px; font-size: 12px;">${(window.RRAudioExport ? window.RRAudioExport.FORMATS : [{ id: 'wav', label: 'WAV (lossless)' }]).map(f => `<option value="${f.id}"${f.id === this.saveFormat ? ' selected' : ''}>${this._t(f.label)}</option>`).join('')}</select>
+                    <select class="rr-sfx-format rr-input" style="padding: 4px 6px; font-size: 12px;">${formats.map(f => `<option value="${f.id}"${f.id === this.saveFormat ? ' selected' : ''}>${this._t(f.label)}</option>`).join('')}</select>
                     <label class="rr-sfx-quality-row" style="display: ${this.saveFormat === 'wav' ? 'none' : 'inline-flex'}; align-items: center; gap: 6px;">${this._t('Quality:')}<input type="range" class="rr-sfx-quality" min="1" max="10" step="1" value="${this.saveQuality}" style="width: 90px;"><span class="rr-sfx-quality-label" style="font-variant-numeric: tabular-nums; min-width: 60px;">${this._qualityLabel()}</span></label>
-                    <div class="rr-sfx-hint">${this._t('defaults to {path} - pick any location in the dialog').replace('{path}', 'audio/se/')}</div>
+                    <div class="rr-sfx-hint rr-sfx-save-hint">${footerHint}</div>
                     <div class="rr-sfx-save-status"></div>
-                    <button class="rr-sfx-save rr-btn-chip rr-sfx-primary" style="margin-left: auto;">${this._t('Bake & Save...')}</button>
+                    <button class="rr-sfx-save-as rr-btn-chip" style="margin-left: auto;" title="${esc(this._t('Save the sound to any folder on this computer'))}">${this._t('Save As…')}</button>
+                    <button class="rr-sfx-save rr-btn-chip rr-sfx-primary" title="${esc(this._t('The project audio folder Save to Project writes into'))}">${this._t('Save to Project')}</button>
                 </div>
             </div>
         `;
@@ -2383,6 +2633,10 @@ class SoundEffectGenerator {
             + `<span class="rr-sfx-hint">${this._t('＋ beside a sound in the list adds it as a layer.')}</span></div>`;
     }
 
+    _patternStatusText() {
+        return `${this._t('Notes placed:')} ${this.pattern.size}. ${this._t('Pattern length:')} ${(PATTERN_STEPS * 60 / this.bpm / 4).toFixed(2)}s ${this._t('at')} ${this.bpm} BPM.`;
+    }
+
     _renderCenter() {
         if (this.mode !== 'sound') {
             return `
@@ -2390,7 +2644,7 @@ class SoundEffectGenerator {
                     ${this._renderLayers()}
                     <div class="rr-sfx-hint">${this._t('Pattern Editor - click or drag cells to place/erase notes. Rows = pitch (top = high), columns = time (16th notes at BPM).')}</div>
                     ${this._renderPatternGrid()}
-                    <div class="rr-sfx-hint">${this._t('Notes placed:')} ${this.pattern.size}. ${this._t('Pattern length:')} ${(PATTERN_STEPS * 60 / this.bpm / 4).toFixed(2)}s ${this._t('at')} ${this.bpm} BPM.</div>
+                    <div class="rr-sfx-hint rr-sfx-pattern-status">${this._patternStatusText()}</div>
                 </div>`;
         }
         const card = (title, meta, body, extra = '') => `<div class="rr-sfx-card"><div class="lit-section-header rr-gen-head"><span>${this._t(title)}</span>${extra || `<span class="rr-gen-head-meta" style="margin-left: auto;">${meta ? this._t(meta) : ''}</span>`}</div>${body}</div>`;
@@ -2452,7 +2706,8 @@ class SoundEffectGenerator {
         for (const [groupName, schemas] of groups) {
             html += head(groupName, this._t(groupName), count > 1 ? `${this._t('Layer')} ${this.activeLayer + 1}` : '') + body(groupName);
             for (const s of schemas) {
-                const val = p[s.key], off = sfxUnused(s.key, p, count) ? ' is-off' : '';
+                const val = p[s.key], off = sfxUnused(s.key, p, count, this.mode) ? ' is-off' : '';
+                const patDisabled = this.mode === 'pattern' && s.key === 'freqSlide' ? ' disabled' : '';
                 if (s.type === 'select') {
                     html += `
                         <div class="rr-gen-param rr-sfx-p${off}" data-key="${s.key}" title="${esc(this._t(s.description))}">
@@ -2466,9 +2721,9 @@ class SoundEffectGenerator {
                         <div class="rr-gen-param rr-sfx-p${off}" data-key="${s.key}" title="${esc(this._t(s.description))}">
                             <div class="rr-gen-param-row">
                                 <span class="rr-gen-param-label">${this._t(s.label)}</span>
-                                <span class="rr-sfx-num"><input type="number" class="rr-gen-param-val rr-slider-num rr-sfx-val" data-key="${s.key}" data-no-stepper min="${s.min}" max="${s.max}" step="any" value="${(+val).toFixed(sfxDigits(s))}" title="${typeHint}">${s.unit ? `<span class="rr-sfx-unit">${s.unit}</span>` : ''}</span>
+                                <span class="rr-sfx-num"><input type="number" class="rr-gen-param-val rr-slider-num rr-sfx-val" data-key="${s.key}" data-no-stepper min="${s.min}" max="${s.max}" step="any" value="${(+val).toFixed(sfxDigits(s))}" title="${typeHint}"${patDisabled}>${s.unit ? `<span class="rr-sfx-unit">${s.unit}</span>` : ''}</span>
                             </div>
-                            <input type="range" class="rr-sfx-param rr-range" data-key="${s.key}" min="0" max="1000" step="1" value="${Math.round(sfxToPos(s, val) * 1000)}">
+                            <input type="range" class="rr-sfx-param rr-range" data-key="${s.key}" min="0" max="1000" step="1" value="${Math.round(sfxToPos(s, val) * 1000)}"${patDisabled}>
                             <div class="rr-sfx-ends"><span>${this._t(s.lo)}</span><span>${this._t(s.hi)}</span></div>
                         </div>`;
                 }
@@ -2486,12 +2741,16 @@ class SoundEffectGenerator {
         for (const row of root.querySelectorAll('.rr-sfx-p')) {
             const schema = SFX_SCHEMA.get(row.dataset.key);
             if (!schema) continue;
-            row.classList.toggle('is-off', sfxUnused(schema.key, p, count));
+            row.classList.toggle('is-off', sfxUnused(schema.key, p, count, this.mode));
             const control = row.querySelector('.rr-sfx-param');
             if (schema.type === 'select') { if (control) control.value = p[schema.key]; continue; }
-            if (control) control.value = String(Math.round(sfxToPos(schema, p[schema.key]) * 1000));
+            const patDisabled = this.mode === 'pattern' && schema.key === 'freqSlide';
+            if (control) { control.value = String(Math.round(sfxToPos(schema, p[schema.key]) * 1000)); control.disabled = patDisabled; }
             const box = row.querySelector('.rr-sfx-val');
-            if (box && box.ownerDocument.activeElement !== box) box.value = (+p[schema.key]).toFixed(sfxDigits(schema));
+            if (box) {
+                box.disabled = patDisabled;
+                if (box.ownerDocument?.activeElement !== box) box.value = (+p[schema.key]).toFixed(sfxDigits(schema));
+            }
         }
         const waveform = SFX_SCHEMA.get('waveform');
         root.querySelectorAll('.rr-sfx-layer-pick').forEach(button => {
@@ -2502,39 +2761,68 @@ class SoundEffectGenerator {
         const undo = root.querySelector('.rr-sfx-undo'), redo = root.querySelector('.rr-sfx-redo');
         if (undo) undo.disabled = !this._undo.length;
         if (redo) redo.disabled = !this._redo.length;
+        const patStatus = root.querySelector('.rr-sfx-pattern-status');
+        if (patStatus) patStatus.textContent = this._patternStatusText();
         this._drawGraphs();
     }
 
     // ── The sound as audio ────────────────────────────────────────────────────
-    /**
-     * What Play plays and Bake & Save writes: the pattern when there is one, else the layers mixed; brought to the
-     * loudness its Volume asks for (sfxLevel); and cut to a seamless loop of the first layer's sustain when Loop is on.
-     */
-    async _renderSound() {
-        const pattern = this.mode === 'pattern' && this.pattern.size > 0;
-        let buffer = pattern
-            ? await this.synth.renderPatternOffline(this.pattern, this.layers, this.bpm)
-            : await this.synth.renderOffline(this.layers);
-        let peak = sfxLevel(buffer, this.layers);
+    /** Render `layers`, level them, and splice a seamless sustain loop when `wantLoop` is true. */
+    async _renderLayersSound(layers, wantLoop) {
+        const loopPad = (wantLoop && typeof AudioBuffer !== 'undefined') ? sfxLoopPad(layers) : 0;
+        const pad = loopPad > 0 ? loopPad + 1e-6 : 0;
+        const renderLayers = pad > 0
+            ? layers.map(layer => ({ ...layer, params: { ...layer.params, sustain: layer.params.sustain + pad } }))
+            : null;
+        let buffer = renderLayers
+            ? await this.synth.renderOffline(renderLayers)
+            : await this.synth.renderOffline(layers);
+        let peak = sfxLevel(buffer, layers);
         let looped = false;
-        if (this.loop && !pattern && typeof AudioBuffer !== 'undefined') {
-            const first = sfxStarts(this.layers)[0];
-            const made = first && sfxMakeLoop(buffer, first.start + first.layer.params.attack + first.layer.params.decay, first.layer.params.sustain,
+        if (wantLoop && typeof AudioBuffer !== 'undefined') {
+            const first = sfxStarts(layers)[0];
+            const made = first && sfxMakeLoop(buffer, first.start + first.layer.params.attack + first.layer.params.decay, first.layer.params.sustain + pad,
                 (numberOfChannels, length, sampleRate) => new AudioBuffer({ numberOfChannels, length, sampleRate }));
             if (made) { buffer = made; looped = true; peak = Math.min(peak, sfxLimit(buffer)); }
         }
         return { buffer, peak, looped };
     }
 
+    /**
+     * What Play plays and Bake & Save writes: the pattern when there is one, else the layers mixed; brought to the
+     * loudness its Volume asks for (sfxLevel); and cut to a seamless loop of the first layer's sustain when Loop is on.
+     */
+    async _renderSound() {
+        const pattern = this.mode === 'pattern' && this.pattern.size > 0;
+        if (pattern) {
+            const buffer = await this.synth.renderPatternOffline(this.pattern, this.layers, this.bpm);
+            const peak = sfxLevel(buffer, this.layers);
+            return { buffer, peak, looped: false };
+        }
+        return this._renderLayersSound(this.layers, this.loop);
+    }
+
     /** The current sound rendered once, until it changes. */
     async _currentSound() {
         const key = `${this._snapshot()}|${this.mode}`;
-        if (!this._sound || this._sound.key !== key) this._sound = { key, made: this._renderSound() };
+        if (!this._sound || this._sound.key !== key) {
+            const entry = { key, made: null };
+            entry.made = this._renderSound().catch(err => {
+                if (this._sound === entry) this._sound = null;
+                throw err;
+            });
+            this._sound = entry;
+        }
         return this._sound.made;
     }
 
     async _play() {
         if (!this.root || typeof this.root.querySelector !== 'function' || !this.root.querySelector('.rr-sfx-play')) return;
+        if (this.mode === 'pattern' && this.pattern.size === 0) {
+            this._stop();
+            this._showSaveStatus(this._t('Place at least one note in the pattern first.'));
+            return;
+        }
         const token = this._playToken = (this._playToken || 0) + 1;
         try {
             const sound = await this._currentSound();
@@ -2589,11 +2877,21 @@ class SoundEffectGenerator {
     /** The pictures of the whole sound (waveform, tone over time, length, peak), a moment after the last change. */
     _refreshVisualizers() {
         if (this._vizTimer) clearTimeout(this._vizTimer);
+        const token = this._vizToken = (this._vizToken || 0) + 1;
         if (!this.root || typeof this.root.querySelector !== 'function' || !this.root.querySelector('.rr-sfx-toolbar')) return;
         this._vizTimer = setTimeout(async () => {
+            this._vizTimer = null;
+            if (token !== this._vizToken) return;
+            if (this.mode === 'pattern' && this.pattern.size === 0) {
+                const dur = this.root.querySelector('.rr-sfx-duration');
+                if (dur) dur.textContent = `${this._t('Duration:')} 0.00s`;
+                const peak = this.root.querySelector('.rr-sfx-peak');
+                if (peak) peak.textContent = '';
+                return;
+            }
             try {
                 const sound = await this._currentSound();
-                if (!this.root.querySelector('.rr-sfx-toolbar')) return;
+                if (token !== this._vizToken || !this.root || !this.root.querySelector('.rr-sfx-toolbar')) return;
                 this._drawWaveform(sound.buffer);
                 this._drawSpectrum(sound.buffer);
                 const dur = this.root.querySelector('.rr-sfx-duration');
@@ -2601,7 +2899,7 @@ class SoundEffectGenerator {
                 const peak = this.root.querySelector('.rr-sfx-peak');
                 if (peak) peak.textContent = sound.peak > 0 ? `${this._t('Peak:')} ${(20 * Math.log10(sound.peak)).toFixed(1)} dB` : '';
             } catch (e) {
-                console.warn('Visualizer render failed:', e);
+                if (token === this._vizToken) console.warn('Visualizer render failed:', e);
             }
         }, 80);
     }
@@ -2727,8 +3025,10 @@ class SoundEffectGenerator {
     /** The pitch through the sound (Hz) at a fraction of its length, as the synth schedules it; no vibrato. */
     _pitchAt(p, fraction) {
         const total = Math.max(0.001, sfxDuration(p)), t = fraction * total;
-        const peaked = Math.abs(p.pitchPeak || 0) > 0.1, from = peaked ? Math.max(0.001, p.pitchDecayTime || 0) : 0;
+        const peaked = Math.abs(p.pitchPeak || 0) > 0.1;
+        const from = peaked ? Math.min(total, Math.max(0.001, p.pitchDecayTime || 0)) : 0;
         if (peaked && t < from) return Math.max(20, p.baseFreq * Math.pow(2, (p.pitchPeak / 12) * (1 - t / from)));
+        if (peaked && total <= from) return Math.max(20, p.baseFreq);
         const slid = total > from ? Math.min(1, (t - from) / (total - from)) : 1;
         return Math.max(20, p.baseFreq * Math.pow(2, (p.freqSlide || 0) * slid));
     }
@@ -2763,8 +3063,9 @@ class SoundEffectGenerator {
         const g = canvas.getContext('2d'), colors = this._colors(), p = this.params, w = canvas.width, h = canvas.height;
         g.fillStyle = colors.back;
         g.fillRect(0, 0, w, h);
-        canvas.classList.toggle('is-idle', p.waveform === 'noise');
-        if (p.waveform === 'noise') {
+        const noPitch = p.waveform === 'noise' && !((p.subOscLevel || 0) > 0.001);
+        canvas.classList.toggle('is-idle', noPitch);
+        if (noPitch) {
             g.fillStyle = colors.muted;
             g.font = '12px sans-serif'; g.textAlign = 'center';
             g.fillText(this._t('Noise - no pitch curve'), w / 2, h / 2 + 4);
@@ -2913,20 +3214,20 @@ class SoundEffectGenerator {
     async _makeVariations() {
         const token = this._varyToken = (this._varyToken || 0) + 1;
         const strength = JITTER_STRENGTHS[this.jitterStrength] || 0.30, locked = this._locked();
-        const box = this.root.querySelector('.rr-sfx-vars');
+        const wantLoop = !!this.loop;
+        const box = this.root && this.root.querySelector('.rr-sfx-vars');
         if (box) box.innerHTML = `<div class="rr-sfx-hint">${this._t('Making variations…')}</div>`;
         const made = [];
         for (let i = 0; i < 8; i++) {
             const layers = this.layers.map(layer => ({ params: sfxJitter(layer.params, strength, locked), seed: sfxNewSeed(), muted: layer.muted }));
             try {
-                const buffer = await this.synth.renderOffline(layers);
-                sfxLevel(buffer, layers);
-                made.push({ layers, buffer });
+                const { buffer, looped } = await this._renderLayersSound(layers, wantLoop);
+                made.push({ layers, buffer, looped });
             } catch (e) { console.warn('SoundEffectGenerator variation:', e); }
             if (token !== this._varyToken) return;
         }
         this._variations = made;
-        this._drawVariations();
+        if (this.root && this.root.querySelector('.rr-sfx-vars')) this._drawVariations();
     }
 
     _drawVariations() {
@@ -2952,7 +3253,8 @@ class SoundEffectGenerator {
         if (!variation) return;
         this._playToken = (this._playToken || 0) + 1;
         this._stopPlayhead();
-        this.synth.playBuffer(variation.buffer);
+        const looped = !!(this.loop && variation.looped !== false);
+        this.synth.playBuffer(variation.buffer, { loop: looped, rate: looped ? this.revRate : 1 });
     }
 
     _useVariation(index) {
@@ -2973,6 +3275,8 @@ class SoundEffectGenerator {
             this.pattern.delete(key);
             cell.style.background = (col % 4 === 0) ? 'var(--color-bg-input-alt)' : 'var(--color-bg-deep)';
         }
+        const patStatus = this.root && this.root.querySelector('.rr-sfx-pattern-status');
+        if (patStatus) patStatus.textContent = this._patternStatusText();
     }
 
     // ── Event wiring ──────────────────────────────────────────────────────────
@@ -2995,7 +3299,8 @@ class SoundEffectGenerator {
             else if (hit('.rr-sfx-reset')) this._seedFromArchetype(this.activeArchetypeId);
             else if (hit('.rr-sfx-undo')) this._undoStep(-1);
             else if (hit('.rr-sfx-redo')) this._undoStep(1);
-            else if (hit('.rr-sfx-save')) this._saveSfx();
+            else if (hit('.rr-sfx-save-as')) this._saveSfx(true);
+            else if (hit('.rr-sfx-save')) this._saveSfx(false);
             else if (hit('.rr-sfx-open')) this._showGallery();
             else if (hit('.rr-sfx-keep')) this.saveDesign();
             else if (hit('.rr-sfx-vary')) this._makeVariations();
@@ -3070,8 +3375,17 @@ class SoundEffectGenerator {
                 this.autoPlay = el.checked;
                 this._saveConfig();
             } else if (el.classList.contains('rr-sfx-loop')) {
+                if (this.mode === 'pattern') return;
                 this.loop = el.checked;
                 this._commit({ render: true });
+            } else if (el.classList.contains('rr-sfx-folder')) {
+                if (SFX_AUDIO_FOLDERS.some(f => f.id === el.value)) {
+                    this.saveFolder = el.value;
+                    this._folderChosen = true;
+                    const hint = design('.rr-sfx-save-hint');
+                    if (hint) hint.textContent = this._t('saves to {path} in your project').replace('{path}', `audio/${this.saveFolder}/`);
+                    this._saveConfig();
+                }
             } else if (el.classList.contains('rr-sfx-format')) {
                 this.saveFormat = el.value;
                 this._formatChosen = true;
@@ -3174,15 +3488,20 @@ class SoundEffectGenerator {
     /** Grey out the parameters that do nothing for the sound as it stands. */
     _refreshOff() {
         const p = this.params, count = this.layers.length;
-        this.root.querySelectorAll('.rr-sfx-p').forEach(row => row.classList.toggle('is-off', sfxUnused(row.dataset.key, p, count)));
+        this.root.querySelectorAll('.rr-sfx-p').forEach(row => row.classList.toggle('is-off', sfxUnused(row.dataset.key, p, count, this.mode)));
     }
 
-    async _saveSfx() {
+    /** Save to Project (`anywhere` false: into the project's audio folder) or Save As (true: anywhere on this computer). */
+    async _saveSfx(anywhere = false) {
         const webHost = window.RPGReactorHost?.mode === 'web' ? window.RPGReactorHost : null;
         const projectPath = this._syncProjectPath();
         if (!projectPath && !webHost && !this._requireProjectPath()) return;
+        if (this.mode === 'pattern' && this.pattern.size === 0) {
+            this._showSaveStatus(this._t('Place at least one note in the pattern first.'));
+            return;
+        }
         const nameInput = this.root.querySelector('.rr-sfx-name');
-        const rawName = (nameInput.value || '').trim().replace(/\.(wav|ogg|mp3)$/i, '');
+        const rawName = sfxSafeFileName(nameInput ? nameInput.value : this.name);
         if (!rawName) { RRDialog.alert(this._t('Enter a name for the sound effect.'), { title: this._dialogTitle(), kind: 'warning' }); return; }
 
         let buffer;
@@ -3195,13 +3514,18 @@ class SoundEffectGenerator {
         }
         // The chosen format: WAV as is, MP3 through lamejs, OGG through the browser's Opus encoder.
         const exporter = window.RRAudioExport, wavFormat = { id: 'wav', extension: '.wav', mimeType: 'audio/wav' };
-        let format = exporter && exporter.FORMATS.find(f => f.id === this.saveFormat) || wavFormat;
+        const formats = this._availableFormats();
+        let format = formats.find(f => f.id === this.saveFormat) || formats.find(f => f.id === 'ogg') || formats[0] || wavFormat;
         let wav, note = '';
         try {
             let lame = null;
-            if (format.id === 'mp3') { try { lame = exporter.loadLame(require); } catch (e) { throw new Error(this._t('The MP3 encoder is not installed in this build.')); } }
+            if (format.id === 'mp3') {
+                try { lame = exporter.loadLame(typeof require === 'function' ? require : null); } catch (e) { throw new Error(this._t('The MP3 encoder is not installed in this build.')); }
+                if (!lame) throw new Error(this._t('The MP3 encoder is not installed in this build.'));
+            }
             try {
-                wav = exporter ? await exporter.encode(buffer, format.id, this.saveQuality, lame) : audioBufferToWav(buffer);
+                // A baked loop (an engine, wind) meets itself without a gap in MP3 and OGG too (AudioExport, `seamless`).
+                wav = exporter ? await exporter.encode(buffer, format.id, this.saveQuality, lame, null, null, { seamless: !!this.loop }) : audioBufferToWav(buffer);
             } catch (e) {
                 // OGG is the default, and not every browser can make it: the sound is saved as WAV there, and says so.
                 if (format.id !== 'ogg' || this._formatChosen) throw e;
@@ -3218,19 +3542,26 @@ class SoundEffectGenerator {
         const extension = format.extension;
 
         const path = require('path');
-        const defaultDir = projectPath ? path.join(projectPath, 'audio', 'se') : null;
+        const folder = this._effectiveSaveFolder(), file = `${rawName}${extension}`;
+        const defaultDir = projectPath ? path.join(projectPath, 'audio', folder) : null;
+        const confirmOverwrite = async exists => !exists || await RRDialog.confirm(
+            this._t('Overwrite existing file {name}?', { name: file }),
+            { title: this._dialogTitle(), ok: this._t('Overwrite'), kind: 'warning' });
         if (webHost) {
+            // Save to Project writes into the project's audio folder; Save As lets the browser ask where.
+            const targetPath = !anywhere && projectPath ? path.join(defaultDir, file) : null;
+            if (targetPath) {
+                let exists = false;
+                try {
+                    const hostFs = webHost.fs || (typeof require === 'function' ? require('fs') : null);
+                    exists = !!(hostFs && typeof hostFs.existsSync === 'function' && hostFs.existsSync(targetPath));
+                } catch (e) {}
+                if (!(await confirmOverwrite(exists))) return;
+            }
             try {
-                const result = await webHost.saveFile({
-                    data: wav,
-                    projectPath: projectPath ? path.join(defaultDir, `${rawName}${extension}`) : null,
-                    suggestedName: `${rawName}${extension}`,
-                    mimeType: format.mimeType,
-                });
+                const result = await webHost.saveFile({ data: wav, projectPath: targetPath, suggestedName: file, mimeType: format.mimeType });
                 if (result) window.RRAchievements?.earn('FORGE_SOUND');
-                if (result) this._showSaveStatus((result.project
-                    ? `${this._t('Saved:')} audio/se/${rawName}${extension}`
-                    : `${this._t('Saved:')} ${result.path}`) + note);
+                if (result) this._showSaveStatus((result.project ? `${this._t('Saved:')} audio/${folder}/${file}` : `${this._t('Saved:')} ${result.path}`) + note);
             } catch (err) {
                 console.error('SoundEffectGenerator save:', err);
                 RRDialog.alert(`${this._t('Failed to save:')} ${err.message}`, { title: this._dialogTitle(), kind: 'error' });
@@ -3239,28 +3570,37 @@ class SoundEffectGenerator {
         }
 
         const fs = require('fs');
-        try { fs.mkdirSync(defaultDir, { recursive: true }); } catch (e) {}
-
-        const picker = document.createElement('input');
-        picker.type = 'file';
-        picker.style.display = 'none';
-        picker.setAttribute('nwsaveas', `${rawName}${extension}`);
-        picker.setAttribute('nwworkingdir', defaultDir);
-        picker.accept = extension;
-        picker.addEventListener('change', (e) => {
-            const file = e.target.files && e.target.files[0];
-            if (!file || !file.path) return;
+        const write = target => {
             try {
-                fs.writeFileSync(file.path, Buffer.from(wav));
+                fs.mkdirSync(path.dirname(target), { recursive: true });
+                sfxWriteFileAtomicSync(fs, target, Buffer.from(wav));
                 window.RRAchievements?.earn('FORGE_SOUND');
-                this._showSaveStatus(`${this._t('Saved:')} ${file.path}${note}`);
+                const inProject = path.relative(projectPath, target);
+                this._showSaveStatus(`${this._t('Saved:')} ${inProject.startsWith('..') || path.isAbsolute(inProject) ? target : inProject.split(path.sep).join('/')}${note}`);
             } catch (err) {
                 console.error('SoundEffectGenerator save:', err);
                 RRDialog.alert(`${this._t('Failed to save:')} ${err.message}`, { title: this._dialogTitle(), kind: 'error' });
-            } finally {
-                picker.remove();
             }
-        });
+        };
+        // Save to Project: straight into audio/<folder>/ under the name, asking only before overwriting a file.
+        if (!anywhere) {
+            const target = path.join(defaultDir, file);
+            if (!(await confirmOverwrite(fs.existsSync(target)))) return;
+            write(target);
+            return;
+        }
+        // Save As: the system's save dialog, anywhere on this computer, starting where the last one went.
+        const start = this._lastSaveDir || defaultDir;
+        try { fs.mkdirSync(defaultDir, { recursive: true }); } catch (e) {}
+        const picked = target => { const chosen = sfxNormalizeSavePath(target, extension); this._lastSaveDir = path.dirname(chosen); write(chosen); };
+        if (window.RRForgeSaveAs) { window.RRForgeSaveAs.pick(file, start, extension, picked); return; }
+        const picker = document.createElement('input');
+        picker.type = 'file';
+        picker.style.display = 'none';
+        picker.setAttribute('nwsaveas', file);
+        picker.setAttribute('nwworkingdir', start);
+        picker.accept = extension;
+        picker.addEventListener('change', e => { const chosen = e.target.files && e.target.files[0]; picker.remove(); if (chosen && chosen.path) picked(chosen.path); });
         // Dismissing the dialog fires `cancel`, not `change`.
         picker.addEventListener('cancel', () => picker.remove());
         document.body.appendChild(picker);
@@ -3283,18 +3623,23 @@ class SoundEffectGenerator {
 
     /** Everything that makes this sound: archetype, every layer's params and noise seed, whether it loops, and the pattern with its tempo. */
     designRecipe() {
-        return sfxCleanRecipe({
+        const raw = {
             archetype: this.activeArchetypeId, params: this.layers[0].params, seed: this.layers[0].seed,
-            layers: this.layers.slice(1).map(layer => ({ params: layer.params, seed: layer.seed })), loop: this.loop,
+            layers: this.layers.slice(1).map(layer => (layer.muted ? { params: layer.params, seed: layer.seed, muted: true } : { params: layer.params, seed: layer.seed })),
+            loop: this.loop,
             mode: this.mode, pattern: Array.from(this.pattern), bpm: this.bpm
-        });
+        };
+        if (this.layers[0].muted) raw.muted = true;
+        return sfxCleanRecipe(raw);
     }
 
     /** The tool set to a recipe (cleaned first), kept as the project's current sound. */
     _applyRecipe(raw) {
         const recipe = sfxCleanRecipe(raw);
+        this._varyToken = (this._varyToken || 0) + 1;
+        this._variations = [];
         this.activeArchetypeId = recipe.archetype;
-        this.layers = [sfxNewLayer(recipe.params, recipe.seed), ...recipe.layers.map(layer => sfxNewLayer(layer.params, layer.seed))];
+        this.layers = [sfxNewLayer(recipe.params, recipe.seed, recipe.muted === true), ...recipe.layers.map(layer => sfxNewLayer(layer.params, layer.seed, layer.muted === true))];
         this.activeLayer = 0;
         this.loop = recipe.loop;
         this.mode = recipe.mode;
@@ -3394,6 +3739,10 @@ class SoundEffectGenerator {
                 RRForgeDesigns.remove(this._designsDir(), group, name, t).then(done => {
                     if (!done) return;
                     if (this._openedDesign && this._openedDesign.group === group && this._openedDesign.name === name) this._openedDesign = null;
+                    if (group && this.designGroup === group && !RRForgeDesigns.groups(this._designsDir()).includes(group)) {
+                        this.designGroup = '';
+                    }
+                    this._renderDesignGroups();
                     this._showGallery();
                 });
                 return;

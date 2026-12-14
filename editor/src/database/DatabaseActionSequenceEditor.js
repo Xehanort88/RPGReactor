@@ -43,7 +43,7 @@ class DatabaseActionSequenceEditor {
         // Scene is the backdrop: an empty grid, the project's battleback pair, or a Battle Room from Troops. Every choice is listed; one the project cannot offer is greyed and says why.
         this.scene||={kind:'grid'};const path=require('path'),projectPath=this.parent.currentProject.path;
         const floors=RRAssetFiles.listNames(path.join(projectPath,'img/battlebacks1'),['.png']),walls=RRAssetFiles.listNames(path.join(projectPath,'img/battlebacks2'),['.png']);
-        const rooms=Object.entries(U.settings().troops||{}).filter(([,t])=>t?.type==='room'&&t.mapId).map(([id])=>[ 'troop:'+id,U.message('Room: {name}',{name:this.db.data.troops?.[id]?.name||'#'+id})]);
+        const rooms=Object.entries(U.settings().troops||{}).filter(([,t])=>t?.type==='room'&&t.mapId>0).map(([id])=>[ 'troop:'+id,U.message('Room: {name}',{name:this.db.data.troops?.[id]?.name||'#'+id})]);
         const sceneChoices=[['grid','Grid'],['battleback','Battleback'],...(rooms.length?rooms:[['troop:none','Battle Room (none set up under Troops)']])];
         const sceneValue=this.scene.kind==='troop'?'troop:'+this.scene.id:this.scene.kind,keep=()=>({floor:this.scene.floor,wall:this.scene.wall,troop:this.scene.troop});
         const sceneSelect=U.field(cast,'Scene',U.select(sceneChoices,sceneChoices.some(c=>c[0]===sceneValue)?sceneValue:'grid',value=>{this.scene=value.startsWith('troop:')?{kind:'troop',id:Number(value.slice(6)),...keep()}:{kind:value,...keep()};showRows();this.savePrefs();this.loadCast();}));
@@ -650,8 +650,13 @@ class DatabaseActionSequenceEditor {
             // A model's own poses come first and take the names they share with sprite motions.
             if(spec)addGroup('Custom',[[B.POSE_MOTION,'Pose Parts']]);
             addGroup(spec?U.message('Model Poses and Clips: {name}',{name:spec.name}):'Model Poses and Clips',modelRules.map(name=>[name,name,true]));
+            // The shared motion library (the 3D Character Builder's motion capture), which every rigged humanoid can
+            // play without it being added to its model first (BattleRoomView.libraryRule), by group as the builder lists it.
+            const library=ReactorBattleData.libraryMotionGroups?.()||[];
+            for(const group of library)addGroup(U.message('Motion Library: {group}',{group:U.text(group.label)}),group.motions.map(m=>[m.value,m.label,true]));
+            const libraryValues=new Set(library.flatMap(g=>g.motions.map(m=>m.value)));
             addGroup('Sprite Motions',Object.entries(this.motionLabels()).filter(([id])=>!modelSet.has(id.toLowerCase())));
-            if(step.motion&&step.motion!==B.POSE_MOTION&&!known.has(step.motion)&&!modelSet.has(step.motion.toLowerCase()))addGroup('Other',[[step.motion,step.motion,true]]);
+            if(step.motion&&step.motion!==B.POSE_MOTION&&!known.has(step.motion)&&!modelSet.has(step.motion.toLowerCase())&&!libraryValues.has(step.motion))addGroup('Other',[[step.motion,step.motion,true]]);
             select.value=step.motion||'idle';select.onchange=()=>{this.edit(()=>{step.motion=select.value;if(select.value===B.POSE_MOTION)step.parts||=[];else {delete step.parts;delete step.resetPose;}});this.drawInspector();if(select.value===B.POSE_MOTION)this.openFold(step.id+':pose');this.showPoseFrame();this.paint();};U.field(this.inspector,'Motion',select);
             if(spec){const edit=U.button('Edit Model Poses…',()=>this.openModelPoses(spec));edit.classList.add('rr-sequence-edit-poses');advanced.append(edit);
                 advanced.append(U.element('p','rr-battle-help','Poses and clips are rigged per part in Database › 3D Models and play here by name over this step’s frames.'));
@@ -739,7 +744,7 @@ class DatabaseActionSequenceEditor {
             this.sceneHomes=null;const scene=this.scene||{kind:'grid'};
             if(scene.kind==='troop'){
                 const troop=this.ui.settings().troops?.[scene.id];
-                if(troop?.type==='room'&&troop.mapId){
+                if(troop?.type==='room'&&troop.mapId>0){
                     map=await this.ui.readMap(troop.mapId);tileset=this.db.getTileset(map.tilesetId)||tileset;
                     settings=JSON.parse(JSON.stringify(troop));settings.projection=projection;
                     const homes={user:ReactorBattleData.position(troop,'actors',0)};for(let i=0;i<4;i++)homes['target'+i]=ReactorBattleData.position(troop,'enemies',i);

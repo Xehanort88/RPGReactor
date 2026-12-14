@@ -22,6 +22,8 @@ const webFileIndex = require('./web-file-index.cjs');
 const webPack = require('./web-pack.cjs');
 const unusedAssets = require('./unused-assets.cjs');
 const { copyWebForgeAssets } = require('./web-forge-assets.cjs');
+const { fetchForgeModels } = require('./fetch-forge-models.cjs');
+const ForgeModels = require('../src/forge/ForgeModels.js');
 const { phrase, isPhrase, render, pick } = require('./build-phrases.cjs');
 
 // ── Logging ──────────────────────────────────────────────────────────
@@ -86,10 +88,14 @@ const {
     nativeSigning = { mode: 'unsigned' },
     allowBundledRuntime = true,
     includeDemo = true,     // false: the desktop package leaves out the Demo (new projects start blank)
+    includeModels = null,   // the Forge model packs to ship (ids); null: all. One left out is downloaded by its tool on first use
     downloadNwOnLaunch = true, // Minimal only. false: no NW.js and no download; the user puts NW.js beside the editor
 } = workerData;
 // A package without the Demo says so in its file names.
 const demoSuffix = includeDemo ? '' : '-no-demo';
+const shippablePacks = ForgeModels.PACKS.filter(p => p.ship !== false);
+const shippedModels = Array.isArray(includeModels) ? shippablePacks.filter(p => includeModels.includes(p.id)) : shippablePacks;
+const leftOutModels = shippablePacks.filter(p => !shippedModels.includes(p)); // its tool downloads it on first use
 let nwVersion = requestedNwVersion;
 let nwVersionResolved = false;
 
@@ -465,12 +471,23 @@ async function acquireRuntime(platform, targetDir, pBase, pSpan, flat) {
 }
 
 // ── Archive creation ────────────────────────────────────────────────
-function normalizeArchiveTimestamps(root, when = new Date('2000-01-01T00:00:00.000Z')) {
+/**
+ * Every entry of a folder about to be archived: one date (`when`), and readable by everyone. A file only its owner
+ * could read (the 0.99.8.3 Demo's MonitorArm FBX was -rw-------) kept that mode in the zip, and the web server it
+ * was unpacked on answered 403 for it: the web editor showed every placed arm as a missing model.
+ */
+function normalizeArchiveEntries(root, when = new Date('2000-01-01T00:00:00.000Z')) {
     const timestamp = when;
     const visit = target => {
         const stats = fs.lstatSync(target);
         if (stats.isDirectory()) {
             for (const entry of fs.readdirSync(target).sort()) visit(path.join(target, entry));
+        }
+        if (!stats.isSymbolicLink() && process.platform !== 'win32') {
+            // Read for all; a folder, or a file its owner may run, also opened (run) by all.
+            const mode = stats.mode & 0o7777;
+            const wanted = mode | (stats.isDirectory() || (mode & 0o100) ? 0o755 : 0o644);
+            if (wanted !== mode) fs.chmodSync(target, wanted);
         }
         if (stats.isSymbolicLink() && fs.lutimesSync) fs.lutimesSync(target, timestamp, timestamp);
         else if (!stats.isSymbolicLink()) fs.utimesSync(target, timestamp, timestamp);
@@ -486,7 +503,7 @@ function createArchive(archiveName, sourceDir, innerDirName, preserveSymlinks) {
     // output directory would keep files deleted since the last build (and
     // the checksum step would bless them). Always start from scratch.
     if (fs.existsSync(outPath)) fs.rmSync(outPath, { force: true });
-    normalizeArchiveTimestamps(path.join(sourceDir, innerDirName));
+    normalizeArchiveEntries(path.join(sourceDir, innerDirName));
     if (archiveName.endsWith('.tar.gz')) {
         execFileSync('tar', ['czf', outPath, '-C', sourceDir, innerDirName], {
             env: { ...process.env, TZ: 'UTC' }, stdio: 'pipe'
@@ -534,7 +551,7 @@ function assertWindowsSafeNames(dir, offenders = [], base = dir) {
 function createNwPackage(sourceDir, destPath) {
     assertWindowsSafeNames(sourceDir);
     if (fs.existsSync(destPath)) fs.rmSync(destPath, { force: true });
-    normalizeArchiveTimestamps(sourceDir);
+    normalizeArchiveEntries(sourceDir);
     if (process.platform === 'win32') {
         execFileSync('tar', ['-a', '-c', '-f', destPath, '-C', sourceDir, '.'], {
             env: { ...process.env, TZ: 'UTC' }, stdio: 'pipe'
@@ -581,7 +598,7 @@ function flatZipOrder(sourceDir) {
 function createFlatZip(sourceDir, destPath) {
     assertWindowsSafeNames(sourceDir);
     if (fs.existsSync(destPath)) fs.rmSync(destPath, { force: true });
-    normalizeArchiveTimestamps(sourceDir, webPackageTime());
+    normalizeArchiveEntries(sourceDir, webPackageTime());
     const order = flatZipOrder(sourceDir);
     if (process.platform === 'win32') {
         const list = destPath + '.files';
@@ -1155,9 +1172,10 @@ function buildWeb(stageRoot, stagingDir) {
 
     let webHtml = sourceHtml.replace(scriptPattern, '');
     // Browsers cannot list the images directory; bake the available splash art into the page.
-    const splashImages = fs.readdirSync(path.join(webRoot, 'images'), { withFileTypes: true })
-        .filter(entry => entry.isFile() && /^splash-screen-\d+\.png$/i.test(entry.name))
-        .map(entry => entry.name).sort();
+    const splashFolder = path.join(webRoot, 'images', 'splash');
+    const splashImages = !fs.existsSync(splashFolder) ? [] : fs.readdirSync(splashFolder, { withFileTypes: true })
+        .filter(entry => entry.isFile() && /\.(png|jpe?g|webp)$/i.test(entry.name) && !entry.name.startsWith('.'))
+        .map(entry => 'splash/' + entry.name).sort();
     webHtml = webHtml.replace(/data-splash-images="[^"]*"/, `data-splash-images="${splashImages.join(',')}"`);
     webHtml = webHtml.replace('</head>', [
         '    <script src="libs/pixi.js"></script>',
@@ -1259,12 +1277,31 @@ function buildWeb(stageRoot, stagingDir) {
     logInfo(phrase('Staging editor files...'));
     progress(2, phrase('Staging editor files...'));
 
+    // The Forge's model packs are not in git: those this package ships are fetched into libs/ (and the others
+    // left out after the copy below; their tools download them on first use).
+    if (shippedModels.length) {
+        try {
+            const got = await fetchForgeModels(shippedModels.map(p => p.id), { log: () => {} });
+            if (got.files) logInfo(phrase('Forge models: {count} files downloaded ({mb} MB)', { count: got.files, mb: (got.bytes / 1048576).toFixed(1) }));
+        } catch (error) {
+            logWarn(phrase('Forge models not included ({error}). Their tools will download them on first use.', { error: error.message }));
+        }
+    }
+    for (const pack of leftOutModels) logInfo(phrase('Left out: {name}, downloaded by its tool on first use', { name: phrase(pack.name) }));
+
     // Copy whitelisted top-level directories
     for (const dir of INCLUDE_DIRS) {
         const src = path.join(appRoot, dir);
         if (fs.existsSync(src)) {
             copyDirRecursive(src, path.join(stageRoot, dir));
         }
+    }
+    for (const pack of leftOutModels) fs.rmSync(ForgeModels.shippedDir(pack, stageRoot), { recursive: true, force: true });
+    // Packs never shipped (the music models: gigabytes; per-platform engines): always downloaded by their tool.
+    for (const pack of ForgeModels.PACKS.filter(p => p.ship === false)) fs.rmSync(ForgeModels.shippedDir(pack, stageRoot), { recursive: true, force: true });
+    // Native engines built here for testing (libs/audiocpp/<platform>) go too; the browser engine (web/) ships.
+    for (const name of fs.existsSync(path.join(stageRoot, 'libs', 'audiocpp')) ? fs.readdirSync(path.join(stageRoot, 'libs', 'audiocpp')) : []) {
+        if (name !== 'web' && fs.statSync(path.join(stageRoot, 'libs', 'audiocpp', name)).isDirectory()) fs.rmSync(path.join(stageRoot, 'libs', 'audiocpp', name), { recursive: true, force: true });
     }
 
     // The repository-scoped authored Demo accompanies every editor package,
@@ -1370,6 +1407,9 @@ function buildWeb(stageRoot, stagingDir) {
     if (!steamworksPath) throw new Error('Editor runtime dependencies are missing. Run npm ci before packaging the editor.');
     copyDirRecursive(steamworksPath, path.join(stageRoot, 'node_modules', 'steamworks.js'));
     fs.rmSync(path.join(stageRoot, 'node_modules', 'steamworks.js', 'dist', 'win64', 'steam_api64.lib'), { force: true });
+    // The npm Windows addon stops NW.js the moment it loads; ours finds Node-API in node.dll (build-scripts/steamworks-nw).
+    fs.copyFileSync(path.join(__dirname, 'steamworks-nw', 'steamworksjs.win32-x64-msvc.node'),
+        path.join(stageRoot, 'node_modules', 'steamworks.js', 'dist', 'win64', 'steamworksjs.win32-x64-msvc.node'));
 
     // Copy runtime corescript used for newly created projects.
     const runtimeCandidates = [

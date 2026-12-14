@@ -239,7 +239,7 @@ Set **Distance** (or **Automatic**) and **Hills**. **Advanced** gives each side 
 
 ### Neighboring maps
 
-A neighbor is a map past one side of this one, entered without a break. Set it in **Beyond the Border › Neighboring Maps**, one map per side, on a 3D or 2D map. **Shift (tiles)** is the tile of this map the neighbor's first tile lies against; the 3D view shows the neighbor past the border and moves it as Shift changes. Saving writes the way back into each neighbor whose facing side names no map; to make a one-way border, clear or change the way back on the other map.
+A neighbor is a map past one side of this one, entered without a break. Set it in **Beyond the Border › Neighboring Maps**, one map per side, on a 3D or 2D map. **Shift (tiles)** is the tile of this map the neighbor's first tile lies against; the 3D view shows the neighbor past the border and moves it as Shift changes. A glowing band along this map's edge, with a label naming the neighbor, marks where this map ends and the neighbor begins. An event just inside that band belongs to this map, and its triggers run only while the player is on this map. Saving writes the way back into each neighbor whose facing side names no map; to make a one-way border, clear or change the way back on the other map.
 
 In the game:
 
@@ -257,14 +257,14 @@ For borders that read as one world, give both maps the same height along the sha
 
 ### Maps above and below
 
-**Beyond the Border › Above and Below** puts a map under this one, over it, or both. Choose the map, then set:
+**Beyond the Border › Above and Below** puts a map under this one, over it, or both. **Map above** and **Map below** each have their own block. Choose the map, then set:
 
 - **Space between (tiles)**: 0 by default. At 0 the lower map's top (its room height) sits one tile of floor under the upper map's ground at the first opening, wherever that ground is; on a hilltop the room lies inside the hill. A larger number moves the maps apart.
-- **The first opening comes out at** (**Across**, **Down**): the tile of the other map the first opening leads to, which places the two maps. Type where the party should land. With no opening yet, **Across** and **Down** say which tile of this map the other map's top-left tile lies under.
+- **Comes out on the other map at** (**Across**, **Down**): the tile of the other map the first opening leads to, which places the two maps. Type where the party should land. With no opening yet, **Across** and **Down** say which tile of this map the other map's top-left tile lies under.
 
-**Openings** are rectangles of this map's tiles (**Across**, **Down**, **Width**, **Height**) with no ground between the maps: a hatch or a stairwell. Inside one, the upper ground and lower ceiling are not drawn, and what is stood on is the map below. With nothing there the player falls; with a stair or ladder built below, as tall as the grounds are apart, the player steps onto it and walks down. An opening not over the other map leads nowhere.
+**Openings** are rectangles of this map's tiles (**Across**, **Down**, **Width**, **Height**) with no ground between the maps: a hatch or a stairwell. Each side takes up to 8; **Add opening** makes one at the cursor. The height of an opening is not set: it comes out in the ground of the map above, wherever that ground stands, and in the ceiling of the map below, at its room height. For an opening at a height you choose, use a [custom opening](#custom-openings). Inside one, the upper ground and lower ceiling are not drawn, and what is stood on is the map below. With nothing there the player falls; with a stair or ladder built below, as tall as the grounds are apart, the player steps onto it and walks down. An opening not over the other map leads nowhere.
 
-Once the other map is built through an opening, the player passes into it with no fade, the map left behind stays in view, and the party follows. Before then, and without an opening, it is a transfer with a fade.
+Once the other map is built through an opening, the player passes into it with no fade, the map left behind stays in view, and the party follows. A player who reaches the crossing before the other map is built waits there, held still, for up to a second; a map still not built then, or a level with no opening, is entered with a fade. Two maps can lead into each other (the Reactor Room under the High Lake and the High Lake under the Reactor Room) for a fall without end: the map just left serves as the map ahead.
 
 **Lining of the openings** is what the shaft walls wear: the lower room's walls (default), its ceiling, or **None** (open). A larger Space between makes a longer shaft.
 
@@ -272,11 +272,51 @@ Once the other map is built through an opening, the player passes into it with n
 
 In the editor each opening is outlined in both views (blue down, yellow up). The 3D view draws the shaft, cuts the ground, and shows the other map as last saved: all of the map below, and of the map above what lies within 3 tiles of an opening. The 2D view names the map an opening leads to. The **Surroundings** tick hides the other map.
 
-Without an opening, height decides. **Down:** a pit deeper than half the distance between the grounds drops the player into the lower map on the matching tile. **Up:** a ladder or stair reaching half that distance brings them up into the upper map on the matching tile.
+Without an opening, height decides. **Down:** a pit deeper than half the distance between the grounds drops the player into the lower map on the matching tile. **Up:** a ladder or stair reaching half that distance brings them up into the upper map on the matching tile. In a room with a ceiling, only the ceiling's height counts up, so nothing inside the room crosses up except through an opening. From inside such a room, the map above is not drawn past the room's walls below its ceiling.
 
-Fall damage counts the whole drop, so a fall into a tall room can knock the party out. Give the drop a stair, ladder or water, or turn fall damage off for the map.
+Fall damage counts the whole drop, so a fall into a tall room can knock the party out. Give the drop a stair, ladder or water, or turn fall damage off for the map. A falling body stops gaining speed at 55 metres a second (about 1.5 tiles a frame).
 
 Saving keeps both maps in step: a map set as Below gets this one as its Above, with the same openings.
+
+### Custom openings
+
+A custom opening is a doorway in a wall, a floor or a ceiling that leads to a place on the same map or on another map, at any height: a vent halfway up a wall, a hatch into another building, a hole in the floor that drops you out of the sky. Make one in **Beyond the Border › Custom Openings**:
+
+1. Put the cursor on a tile and click **Add custom opening**.
+2. In the new card, pick its **Side**: **North wall**, **East wall**, **South wall**, **West wall**, **Floor** or **Ceiling** of that tile.
+3. Under **Leads to**, pick the **Map** (**This map** or another), the tile (**Across**, **Down**) and the **Side** it comes out of there.
+4. Save the map.
+
+Each card also has:
+
+- **Bottom at (tiles)** (**Height** for a floor or ceiling): **Automatic** is the ground of the tile; a ceiling's is the room's height. Type a number to raise a wall opening off the floor.
+- **Width (tiles)** and **Tall (tiles)** (**Length** for a floor or ceiling). A wall opening is 3.5 tiles tall by default, room for a character.
+- **Glow**: the colour of the opening's surface and sparks.
+- **Animation on arrival**: a Database animation played on whoever comes out.
+- **Both ways**: on by default. Saving writes the other end into the other map, leading back here. An opening to another place on the same map leads back without a second card.
+
+What happens going through:
+
+- **Into a wall**: walk into it; you walk out of the other end, facing away from its wall. Come out of a raised wall opening and you drop to the floor.
+- **Into a floor**: step onto it and fall in. Out of a ceiling, you fall at the speed you went in; out of a floor, you are thrown up as fast as you fell (a walk in throws you about a jump high). A floor opening under a ceiling opening makes a fall without end.
+- **Into a ceiling**: jump into it.
+
+The whole party goes along. Another map an opening leads to is built ahead while you are on this one, so you go into it with no fade; the map you left stays built for the way back. Arriving before it is built, you wait at the opening for it (a few seconds at most). The 3D editor view draws each opening where it is.
+
+### Opening guns (the Stargate Gun)
+
+An opening gun makes two linked openings in play. The Demo's **Stargate Gun** lies a few tiles north of the start in the Reactor Room; picking it up equips it as an accessory.
+
+With it equipped by the party leader on a 3D map:
+
+- **F** (a gamepad's right trigger) opens the blue end where you aim, and **G** (the left trigger) the orange one. In third and first person you aim with the camera: look down at the floor to open the floor, at a wall to open the wall, up at a room's ceiling to open the ceiling. In the other views the shot goes straight ahead to the first wall.
+- Hold **Shift** to open the end standing upright right in front of you, wherever you stand, wall or not.
+
+Each end leads to the other once both are open, on one map or across two. Firing again moves that end. The ends are saved with the game.
+
+Each end shows what is on the other side, under its swirl. Walk, fall or jump in and you come out of the other end turned the way it faces: in by a north wall and out of a west one, you walk out heading east, and in third and first person the camera turns with you. Fall into a floor end and out of a wall one, and you are thrown out of the wall as fast as you fell; walk into a wall end and out of a floor one, and you rise out of the floor. Vehicles drive and flying craft fly through ends in walls, keeping their speed.
+
+Any weapon or armor can be an opening gun: turn on **Database › Weapons** (or **Armors**) **› Opening Gun** and set its **Reach** (tiles), **Width** and **Tall**, the **Glow** of each end, **Shot sound**, **Going through sound**, **Shot animation**, **Going through animation** and **Portal animation**, the animation played over each end (the Demo's gun plays a stargate portal made in the Forge).
 
 ## Time of day
 
@@ -288,6 +328,14 @@ The map's ambient light sets the time of day, and a sun follows it. Use the **Li
 - Untick a sun's **Follows time of day** to keep its light fixed.
 
 A sun is directional: its position and radius set how far its light reaches, and its yaw and pitch aim it like a spotlight (yaw 0 shines south; pitch −40 shines down at 40 degrees). A level sun (pitch 0, as the Sun preset makes it) stands 50 degrees up, and at yaw 0 it shines mostly east, so shadows fall to the side in views facing north or south. The brightest sun casts shadows around the player; shade also loses part of the ambient, so it reads clearly but never goes black.
+
+## Trigger range
+
+**Action Button**, **Player Touch** and **Event Touch** have a **Range (tiles)** under the trigger. At 0, they work as in RPG Maker. Above 0:
+- **Player Touch and Event Touch** start when the player and the event come within that many tiles, measured from the event's middle (on a 3D map, height counts too).
+- **Action Button** starts when the player presses the button within range, facing the event.
+
+A touch page with a range starts once, and again only after the player has gone out of range and come back. If another event is running, it starts as soon as that one ends, if the player is still near. A page that turns a self switch on, and so shows another such page, doesn't start the new page until the player leaves and returns.
 
 ## Event size
 
@@ -414,9 +462,20 @@ Equipment works as for actors: the class's [Equipment Slots](#class-equipment-sl
 
 ### Vehicles in battle
 
-**Tactical battles** keep the party on land vehicles. A mounted unit moves the vehicle's range (its or its class's `<move: N>` note, or 0.4 tiles per tile-per-second of top speed, from 4 to 12) and climbs nothing. **Dismount** and **Mount** each take the unit's move. When the battle ends the leader rides on and others retake the nearest vehicle; if the leader is on foot, vehicles stay put.
+**Tactical battles** keep the party on land vehicles. A mounted unit moves the vehicle's range (its or its class's `<move: N>` note, or 0.4 tiles per tile-per-second of top speed, from 4 to 12) and climbs nothing. **Dismount** and **Mount** each take the unit's move. Members who rode with the leader keep its passenger seats, as many as its **Seats** allow. A passenger goes where the vehicle goes and can't be struck while it stands. On its turn it can act from there, **Dismount** to a cell beside it, or **Drive** when nobody does. **Mount** beside a driven vehicle with a free seat takes that seat. When the battle ends the leader rides on and others retake the nearest vehicle; if the leader is on foot, vehicles stay put.
 
-On the battle screen (Classic) and in a Battle Room the party stays aboard. A vehicle with a class, traits, skills or equipment fights too: **Attack** asks who attacks, and the vehicle's skills follow the rider's under its name, using its own strength, MP and TP. In a Battle Room a rider who closes in for a weapon strike leaves the vehicle to make it.
+**Classic battles** keep the party aboard, each vehicle with a crew: the driver, and the members who rode with it in its passenger seats, as many as its **Seats** allow. Members with no seat start on foot.
+- **The driver's turn** has a command named after the vehicle, with its attack and its skills. They use the vehicle's own strength, MP and TP. Its attack and physical skills fire bolts from the model's hardpoints, or from two guns at its nose. **Attack** and the skill commands are the driver's own.
+- **Dismount** puts anyone aboard on foot at their own place. **Mount** seats someone on foot in a vehicle with a free seat. **Drive** lets a passenger take an empty driver's seat. Each is free: the same member then chooses an action.
+- **A small vehicle** (one that fits a member's place, such as a motorcycle) stands where its driver does. Its driver rides it up to what they strike. Anyone else aboard keeps their seat, and close-up attacks aren't offered to them.
+- **A larger vehicle** stands side on behind the party's line, its crew in their seats (hidden if they ride inside). Nobody aboard leaves it: close-up attacks aren't offered, and enemies strike the vehicle instead of the crew.
+- **A wrecked vehicle** puts its crew on foot.
+
+When the battle ends, everyone rides as they did before it.
+
+**Seats** (Database › Vehicles › General) is how many ride, driver included. **Automatic** counts the driver plus each passenger seat placed on the model. On the map, members past the last placed seat ride unseen.
+
+**Vehicle boxes.** In **Database › User Interfaces**, an **Actor Panel** with **Shows: Vehicles the party rides** has a box for each vehicle, with its HP, MP and TP. **From vehicle**, **Every** and **At most** say which vehicles a box shows (At most 0 shows all), so several boxes can share them, and **Rows from the bottom up** grows a box upward. The Demo's Battle HUD puts the 1st and 2nd vehicles in boxes beside the party's, and the rest at the screen's two ends (3rd, 5th and so on at the left; 4th, 6th and so on at the right), stacking upward.
 
 Action and First Person battles, and boats or aircraft in Tactical battles, put the party on foot.
 
@@ -482,6 +541,7 @@ A class without `rrEquipSlots` has one slot per type, with Dual Wield turning th
 | Class equipment slots | `data/Classes.json` › `rrEquipSlots` | Database › Classes › Equipment Slots |
 | Battle settings of a record | `rrBattle` on skills, items, weapons, armors, states, actors, classes, enemies ([Battle modes](BATTLE-MODES.md#a-records-battle-settings)) | The record's **Combat** section |
 | An armor's grapple | `data/Armors.json` › `rrGrapple`: `{ range, height, uses, cooldown, cost: "move" \| "action", moveCost }` | Database › Armors › Grapple |
+| An opening gun | `rrOpeningGun` on a weapon or armor: `{ range, fire, through, fireAnimation, throughAnimation }` (sounds as `{ name, volume, pitch, pan }`), or `<Opening Gun>` in its note; its two ends in the save (`$gameSystem._rrGunOpenings`) | Database › Weapons or Armors › Opening Gun |
 
 ### Pieces
 
@@ -720,12 +780,30 @@ A ground type has a `material` (with its companions), `tint`, `scale` (tiles per
 | `haze` | 0-1, how far the far land fades into the sky |
 | `neighbors` | The map past each side |
 | `levels` | Maps above and below, with their openings |
+| `openings` | Custom openings (below) |
 
 ```json
 "surround": { "style": "continue", "neighbors": { "north": { "map": 7 }, "east": { "map": 9, "shift": 12 } } }
 ```
 
 `shift` defaults to 0.
+
+```json
+"surround": { "style": "none", "openings": [
+  { "id": "vent", "x": 12, "y": 4, "z": 6, "side": "north", "w": 2, "h": 3.5, "color": "#46e0d0", "animation": 96,
+    "to": { "map": 3, "x": 8, "y": 20, "side": "ceiling" } } ] }
+```
+
+| Field | Meaning |
+| --- | --- |
+| `id` | Its name; the other end on another map has the same one |
+| `x`, `y` | The tile it is on |
+| `side` | `floor`, `ceiling`, `north`, `east`, `south` or `west` |
+| `z` | Its bottom (a wall's), floor or ceiling height in tiles; left out: the tile's ground, a ceiling's room height |
+| `w`, `h` | Width, and height (a wall's) or length (a floor's or ceiling's) in tiles |
+| `color`, `animation` | Its glow, and the Database animation played on arrival |
+| `oneWay` | `true`: no way back is made |
+| `to` | Where it leads: `map`, `x`, `y`, `side`, and `z` as above |
 
 ### Foliage data
 

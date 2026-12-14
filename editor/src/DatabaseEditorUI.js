@@ -2963,6 +2963,7 @@ class DatabaseEditorUI {
                     }
                     // A folded card shows nothing: the walk waits for it to open.
                     if (canvas.closest('.database-section.is-collapsed')) return;
+                    if (document.hidden || window.reactor?.playtestManager?.ownsGpu?.()) return;
                     animate();
                 }, 125);
                 animate();
@@ -4356,7 +4357,7 @@ class DatabaseEditorUI {
      */
     static BATTLE_WORDS = {
         wait: 'Wait', endTurn: 'End Turn', auto: 'Auto', overwatch: 'Overwatch',
-        mount: 'Mount', dismount: 'Dismount', whyNoRoom: 'No room to get off here', whyNoTurn: 'No room to turn that way',
+        mount: 'Mount', dismount: 'Dismount', drive: 'Drive', whyNoRoom: 'No room to get off here', whyNoTurn: 'No room to turn that way',
         grapple: 'Grapple', tipGrapple: '%1: next place to grapple to', tipGrappleMove: '%1 or a teal tile: grapple',
         goalDefeatAll: 'Defeat all enemies', goalSurvive: 'Survive %1 turns', goalDefeatUnit: 'Defeat %1', goal: 'Complete the objective',
         goalEnemiesLeft: 'Enemies left: %1', goalSurviveLeft: 'Survive: %1 turns left', goalSurviveLast: 'Survive: last turn', goalChanged: 'New goal: %1',

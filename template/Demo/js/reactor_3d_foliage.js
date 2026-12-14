@@ -352,7 +352,10 @@
         // Vertex colours are linear, and the daylight brightens them (FOLIAGE_LIGHT).
         const lin = c => c.map(v => (v <= 0.04045 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4)) * R.FOLIAGE_LIGHT * 1.6);
         const colour = lin(rgb(bush.colour)), bloom = bush.bloom ? lin(rgb(bush.bloom)) : null;
-        const cards = Math.round(clamp(60 + bush.size * 60, 40, 320));
+        /** On weak GPUs, reduce overlapping alpha-tested bush leaf cards to this share (scaling cards slightly wider to keep volume); 1 keeps full density. */
+        const weakBush = R.BUSH_WEAK_CARDS > 0 && R.BUSH_WEAK_CARDS < 1 && R.isWeakGpu && R.isWeakGpu();
+        const cards = Math.round(clamp((60 + bush.size * 60) * (weakBush ? R.BUSH_WEAK_CARDS : 1), 24, 320));
+        const bushCardBoost = weakBush ? Math.min(1.35, 0.92 / Math.sqrt(R.BUSH_WEAK_CARDS)) : 1;
         const cy = ground + height * 0.52;
         const push = (px, py, pz, u, v, r, g, b, sway) => {
             out.position.push(px, py, pz);
@@ -401,7 +404,7 @@
             // A bush sits on the ground: flatten the bottom of its ball.
             const px = bush.x + nx * radius * shell, pz = bush.y + nz * radius * shell;
             const py = Math.max(ground + 0.08, cy + ny * height * 0.5 * shell);
-            const card = (0.45 + random() * 0.35) * Math.sqrt(bush.size) * 0.6;
+            const card = (0.45 + random() * 0.35) * Math.sqrt(bush.size) * 0.6 * bushCardBoost;
             // The card's two edges: one roughly round the bush, one tilted toward up.
             const ax = -nz, az = nx;
             const tilt = random() * Math.PI * 2;
@@ -473,6 +476,11 @@
         return own;
     };
 
+    /** Weak-tier foliage geometry controls (1 / false restores full detail). */
+    R.BUSH_WEAK_CARDS = 0.55;
+    R.FOLIAGE_WEAK_GRASS = true;
+    R.FOLIAGE_WEAK_FERN = true;
+    R.FOLIAGE_CULL_MOVE = 0.5;
     /** A kind's clump, built in the shader from these: (side or u, height share t or v, which blade) and the part (0 blade, 1 flower head, 2 cattail, 3 bulb). */
     R.foliageTemplate = function(kind) {
         const pos = [], part = [], index = [];
@@ -483,8 +491,9 @@
             for (let r = 0; r + 1 < rows.length; r++) { const a = start + r * 2; index.push(a, a + 1, a + 2, a + 2, a + 1, a + 3); }
             if (tip) { const a = start + (rows.length - 1) * 2; index.push(a, a + 1, a + 2); }
         };
-        if (kind === "grass") for (let b = 0; b < 3; b++) blade(b, [0, 0.35, 0.68], true);
-        else if (kind === "fern") for (let b = 0; b < 6; b++) blade(b, [0, 0.12, 0.24, 0.36, 0.48, 0.6, 0.72, 0.84, 0.93], true);
+        const weak = !!(R.isWeakGpu && R.isWeakGpu());
+        if (kind === "grass") for (let b = 0; b < 3; b++) blade(b, weak && R.FOLIAGE_WEAK_GRASS ? [0, 0.45] : [0, 0.35, 0.68], true);
+        else if (kind === "fern") for (let b = 0; b < 6; b++) blade(b, weak && R.FOLIAGE_WEAK_FERN ? [0, 0.22, 0.44, 0.66, 0.86] : [0, 0.12, 0.24, 0.36, 0.48, 0.6, 0.72, 0.84, 0.93], true);
         else if (kind === "tendrils") for (let b = 0; b < 3; b++) blade(b, [0, 0.12, 0.24, 0.36, 0.48, 0.6, 0.7, 0.8, 0.88, 0.95], true);
         // Three shards, each two crossed cards: wide at the shoulder, to a point.
         else if (kind === "crystals") for (let b = 0; b < 6; b++) blade(b, [0, 0.55], true);
@@ -827,6 +836,7 @@
             this._foliageGroup = new THREE.Group();
             this._foliageGroup.name = "foliage";
             R.StillGroup.hold(this._foliageGroup);
+            if (R.StillGroup.holdStatic) R.StillGroup.holdStatic(this._foliageGroup);
             this.piecesGroup().add(this._foliageGroup);
             liveGroups.add(this._foliageGroup);
         }
@@ -912,6 +922,9 @@
         const mesh = new THREE.Mesh(geometry, this._bushMaterial);
         mesh.name = "foliage:bushes";
         mesh.userData.rrBushChunk = cx * 65536 + cy;
+        geometry.computeBoundingBox();
+        const bb = geometry.boundingBox;
+        if (bb) mesh.userData.rrBushBounds = { x0: bb.min.x, z0: bb.min.z, x1: bb.max.x, z1: bb.max.z, y0: bb.min.y, y1: bb.max.y };
         mesh.onBeforeRender = beforeBush;
         mesh.matrixAutoUpdate = false;
         mesh.updateMatrix();
@@ -1095,15 +1108,32 @@
             const at = eye.cull || (eye.cull = new THREE.Vector3());
             at.setFromMatrixPosition(camera.matrixWorld).applyMatrix4(eye.inverse.copy(group.matrixWorld).invert());
             const far = lodOf().far + 2;
-            for (const mesh of group.children) {
-                const info = mesh.userData.rrFoliageChunk;
-                // A chunk drawn in its region's batch stays hidden; the batch is culled by the region. A chunk alone
-                // in its region is listed in a batch that never makes a mesh: it is drawn as itself, and culled here
-                // like any other (skipped, one hidden as it was laid far off stayed hidden however near one came).
-                const batch = mesh.userData.rrBatchedIn;
-                if (!info || (batch && batch.mesh)) continue;
-                const dx = Math.max(info.x0 - at.x, 0, at.x - info.x1), dz = Math.max(info.z0 - at.z, 0, at.z - info.z1), dy = Math.max(info.y0 - at.y, 0, at.y - info.y1);
-                mesh.visible = dx * dx + dy * dy + dz * dz < far * far;
+            const bushFar = R.BUSH_CULL !== false ? Math.max(24, far * 1.4) : Infinity;
+            const bushFarSq = bushFar * bushFar;
+            const cache = R.FOLIAGE_CULL_CACHE !== false ? (group.userData._rrCullCache || (group.userData._rrCullCache = { x: NaN, y: NaN, z: NaN, far: -1, bFar: -1, len: -1 })) : null;
+            const len = group.children.length;
+            const tol = R.FOLIAGE_CULL_MOVE > 0 ? R.FOLIAGE_CULL_MOVE : 0.05;
+            const moved = !cache || cache.len !== len || cache.far !== far || cache.bFar !== bushFar
+                || Math.abs(at.x - cache.x) > tol || Math.abs(at.y - cache.y) > tol || Math.abs(at.z - cache.z) > tol;
+            if (moved) {
+                if (cache) { cache.x = at.x; cache.y = at.y; cache.z = at.z; cache.far = far; cache.bFar = bushFar; cache.len = len; }
+                const farSq = far * far;
+                for (let ci = 0; ci < len; ci++) {
+                    const mesh = group.children[ci];
+                    const batch = mesh.userData.rrBatchedIn;
+                    if (batch && batch.mesh) continue;
+                    const info = mesh.userData.rrFoliageChunk;
+                    if (info) {
+                        const dx = Math.max(info.x0 - at.x, 0, at.x - info.x1), dz = Math.max(info.z0 - at.z, 0, at.z - info.z1), dy = Math.max(info.y0 - at.y, 0, at.y - info.y1);
+                        mesh.visible = dx * dx + dy * dy + dz * dz < farSq;
+                        continue;
+                    }
+                    const bb = mesh.userData.rrBushBounds;
+                    if (bb && Number.isFinite(bushFarSq)) {
+                        const dx = Math.max(bb.x0 - at.x, 0, at.x - bb.x1), dz = Math.max(bb.z0 - at.z, 0, at.z - bb.z1), dy = Math.max(bb.y0 - at.y, 0, at.y - bb.y1);
+                        mesh.visible = dx * dx + dy * dy + dz * dz < bushFarSq;
+                    }
+                }
             }
         }
         const pushers = this.foliageOwn().rrFolPush.value;

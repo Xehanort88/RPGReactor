@@ -87,6 +87,35 @@ test('a player past the middle of the gap is sent on, falling as it was, and arr
     assert.equal(p._levelArrival, null); assert.equal(p.isTransferring(), false);
 });
 
+test('a crossing waits where it is for the map there to stand built, held still, and goes with a fade only after a second', () => {
+    // Owner, 2026-12-07: a fall without end (the Reactor room and the Lake under each other) went with a fade after
+    // the Lake's short fall, and fell on through the ground under the fade; "the point of these options is that
+    // there wouldn't be a fade".
+    const ctx = world({ below: { map: 2, gap: 1, x: 2, y: 1 } }), p = ctx.$gamePlayer, R = ctx.Reactor3D;
+    R.Neighbors.records.set(2, { mapId: 2, state: 'ready', map: { width: 4, height: 3, reactor3d: { room: { height: 8 } } }, used: 1 });
+    let coming = true;
+    R.Levels.coming = () => coming;
+    p._reactorAlt = -5.5; p._reactorVz = -0.4;
+    for (let i = 0; i < ctx.Game_Player.LEVEL_WAIT; i++) assert.equal(p.leaveByLevel(), false, 'waits, frame ' + i);
+    assert.equal(p._levelWait, ctx.Game_Player.LEVEL_WAIT);
+    ctx.ReactorPhysics.update(p);
+    assert.equal(p._reactorAlt, -5.5, 'held where it crossed while it waits'); assert.equal(p._reactorVz, -0.4);
+    assert.equal(p.leaveByLevel(), true, 'a second gone: with a fade');
+    assert.equal(p._levelArrival.whole, false); assert.equal(p._levelWait, undefined, 'the wait is over (and nothing is left to be saved)');
+    ctx.ReactorPhysics.update(p);
+    assert.equal(p._reactorAlt, -5.5, 'and held while the fade takes it there: it fell on through the ground under the fade');
+    // A map that will never stand built (levels off, a map that failed) is not waited for.
+    const later = world({ below: { map: 2, gap: 1, x: 2, y: 1 } }), q = later.$gamePlayer;
+    later.Reactor3D.Neighbors.records.set(2, { mapId: 2, state: 'ready', map: { width: 4, height: 3, reactor3d: { room: { height: 8 } } }, used: 1 });
+    later.Reactor3D.Levels.coming = () => false;
+    q._reactorAlt = -5.5;
+    assert.equal(q.leaveByLevel(), true);
+    // No fall gathers speed past a falling body's own: 55 m/s, a tile being 0.6 m.
+    assert.ok(Math.abs(ctx.ReactorPhysics.TERMINAL_FALL - 55 / 0.6 / 60) < 1e-9);
+    const physics = fs.readFileSync(path.join(root, 'runtime/reactor_physics.js'), 'utf8');
+    assert.match(physics, /vz = Math\.max\(-this\.TERMINAL_FALL, vz - this\.gravityPerFrame\(settings\)\);/);
+});
+
 test('an event\'s transfer, a forced route, a battle on the map or a map with no such map keeps the player here', () => {
     let ctx = world({ above: { map: 3, gap: 0 } }), p = ctx.$gamePlayer;
     const rise = ctx.Reactor3D.levelRise(ctx.$dataMap, 'above', { map: 3, gap: 0 });
@@ -102,7 +131,8 @@ test('an event\'s transfer, a forced route, a battle on the map or a map with no
     ctx = world({}); p = ctx.$gamePlayer; p._reactorAlt = -50;
     assert.equal(p.leaveByLevel(), false);
     const source = fs.readFileSync(path.join(root, 'runtime/reactor_objects_map.js'), 'utf8');
-    assert.match(source, /if \(sceneActive\) this\.leaveByLevel\(\);/, 'asked each update the player is played');
+    // (Not while a transfer is under way already: an opening's crossing, checked first, has the step.)
+    assert.match(source, /if \(\(sceneActive \|\| this\.crossesWhileFading\(\)\) && !this\.isTransferring\(\) && !this\._openingPending\) this\.leaveByLevel\(\);/, 'asked each update the player is played, and while the screen fades in');
 });
 
 function edges() {
@@ -158,6 +188,14 @@ test('Beyond the Border has an Above and Below section beside Neighboring Maps',
     assert.match(bar, /data-more="levels"[^\n]*tt\('Above and Below'\)/);
     assert.match(bar, /class="database-field-value rr-build-lmap" data-side="\$\{side\}"/);
     for (const label of ['Space between (tiles)', 'Across (tiles)', 'Down (tiles)']) assert.ok(bar.includes(`'${label}'`), label);
+    // Owner, 2026-12-07: the two sides in one grid read as the same settings twice ("dense", "confusing"). Each side
+    // is a block under its own heading; its openings are numbered, each with its own Remove; a line says where the height comes from.
+    assert.match(bar, /const levels = edges\.LEVELS\.map\(levelBlock\)\.join\(''\);/);
+    assert.match(bar, /class="rr-build-level-head">\$\{escape\(tt\(side === 'above' \? 'Map above' : 'Map below'\)\)\}/);
+    assert.match(bar, /<div class="rr-build-lopening"><div class="rr-build-lopening-head"><span>\$\{escape\(tt\('Opening'\)\)\} \$\{i \+ 1\}<\/span>/);
+    assert.ok(bar.includes("'Height: it comes out in the ground of the map above, wherever that ground stands. Space between adds room under it.'"));
+    const deep = fs.readFileSync(path.join(root, 'editor/src/I18nDeepTranslations.js'), 'utf8');
+    for (const label of ['Map above', 'Map below', 'Comes out on the other map at', 'None yet. Add opening cuts one where the cursor is.']) assert.equal(deep.split(JSON.stringify(label) + ':').length - 1, 17, label + ' in every language');
     assert.match(bar, /commit\(\{ levels: \{ \[side\]: el\.value \? Object\.assign\(\{ x: 0, y: 0 \}, was, \{ map: Number\(el\.value\) \}\) : null \} \}\);/);
     const terrain = fs.readFileSync(path.join(root, 'editor/src/TerrainManager.js'), 'utf8');
     assert.match(terrain, /const \{ style, edges, neighbors, levels, \.\.\.numbers \}/, 'a level taken away is not kept with the numbers the land comes back with');
@@ -618,7 +656,8 @@ test('holding a ladder under the 3D camera, forward is up and back is down where
     const at = source.indexOf('Game_Player.prototype.moveByInput = function() {\n                const state = currentState();');
     assert.ok(at > 0);
     const body = source.slice(at, source.indexOf('Game_Player.prototype.moveByInput.__reactorCamera3d = true;', at));
-    assert.match(body, /if \(forward && this\._reactorOnLadder && Reactor3D\.ladderAt && typeof \$dataMap !== "undefined" && \$dataMap\) \{/);
+    // (And in the air on a ladder's cell, forward takes hold of it: 2026-12-08.)
+    assert.match(body, /if \(forward && \(this\._reactorOnLadder \|\| reaching\) && Reactor3D\.ladderAt && typeof \$dataMap !== "undefined" && \$dataMap\) \{/);
     assert.match(body, /this\.executeMove\(forward > 0 \? ladder\.dir : 10 - ladder\.dir\);\n\s*return;/);
     // Before the view's own turn of the keys is used, in both the over-the-shoulder and the isometric views.
     assert.ok(body.indexOf('this._reactorOnLadder') < body.indexOf('if (!move && $gameTemp.isDestinationValid())'));
@@ -648,7 +687,7 @@ test('a vehicle ridden through an opening goes with its rider; a reflection is t
     // Owner, 2026-11-14: a motorcycle down the hole lay on the floor of the map below while the view stayed above.
     assert.match(map, /if \(this\.isTransferring\(\) \|\| this\.isMoveRouteForcing\(\) \|\| \(riding && this\._vehicleType !== "reactor"\)\) return false;/);
     // Owner, later that day: no fade for a ride either. Where the map under stands built the ride goes on, falling.
-    assert.match(map, /whole = !!\(N && N\.ready && N\.ready\(exit\.side\)\);\n\s*const drive = riding && whole \? this\._rrDrive : null;/);
+    assert.match(map, /whole = !!\(N && N\.ready && N\.ready\(exit\.side\)\);[\s\S]{0,700}?const drive = riding && whole \? this\._rrDrive : null;/);
     assert.match(map, /drive\.crossFall = \{ alt: alt \+ exit\.rise, vz: Number\(drive\.vz\) \|\| 0,/);
     assert.match(map, /if \(drive && !this\._levelArrival\.whole\) \{ delete drive\.crossV;/, 'given up (no world under it after all): as a transfer with a fade');
     const drive = fs.readFileSync(path.join(root, 'runtime/reactor_vehicles_drive.js'), 'utf8');
@@ -675,4 +714,44 @@ test('a mirror picture read a little past its drawn area gives its edge; a refle
     // A screen that refreshes once an update never drew a face again after the first six.
     const core = fs.readFileSync(path.join(root, 'runtime/reactor_3d.js'), 'utf8');
     assert.match(core, /F\._owed = owed;\n\s*\} else if \(!\(reflections && !F\.idle\(\) && F\.SPARE_REFRESH && F\._ready\)\) F\._owed = null;/);
+});
+
+test('a closed room clips level bodies inside the room and windows them through openings, and mid-step crossings keep their target tile', () => {
+    const L = R.Levels, cut = L.cutUniforms();
+    const room = { width: 50, height: 50, data: [], reactor3d: { room: { height: 25, ceiling: 'Walls', floor: 'Floor' },
+        surround: { levels: { above: { map: 12, gap: 0, openings: [{ x: 24, y: 23, w: 3, h: 3 }] }, below: { map: 12, gap: 0, openings: [{ x: 24, y: 23, w: 3, h: 3 }] } } } } };
+    const openAir = { width: 120, height: 120, data: [], reactor3d: { room: { height: 30, ceiling: '' } } };
+    L.rock(cut, room);
+    assert.ok(cut.rrLvlRock.value[0] <= -1e8, 'past a closed room\'s walls, below-floor level geometry is hidden too');
+    assert.ok(Math.abs(cut.rrLvlRock.value[1] - 25.06) < 1e-4);
+    assert.deepEqual(L.clipRange('above', room, room.reactor3d.surround.levels.above), [0, 25, 1]);
+    assert.deepEqual(L.clipRange('below', room, room.reactor3d.surround.levels.below), [0, 25, -1]);
+    assert.deepEqual(L.clipRange('below', openAir, null), [0, 0, 0], 'open-air map leaves level bodies unclipped');
+    // Shared materials between above and below merge to mode 2, and __rrLvlClip lives on the material (not userData).
+    const sharedMat = { userData: {} }, aboveOnly = { userData: {} }, belowOnly = { userData: {} };
+    const seen = new Set();
+    L.applyClip({ _scene: { children: [{ material: sharedMat }, { material: aboveOnly }] } }, 0, 25, 1, false, seen);
+    L.applyClip({ _scene: { children: [{ material: sharedMat }, { material: belowOnly }] } }, 0, 25, -1, false, seen);
+    assert.deepEqual(Array.from(aboveOnly.__rrLvlClip.value), [0, 25, 1]);
+    assert.deepEqual(Array.from(belowOnly.__rrLvlClip.value), [0, 25, -1]);
+    assert.deepEqual(Array.from(sharedMat.__rrLvlClip.value), [0, 25, 2]);
+    assert.equal('rrLvlClip' in sharedMat.userData, false, 'not in userData so Material.clone() JSON copy cannot corrupt it');
+    const shader = { uniforms: {}, vertexShader: '#include <project_vertex>', fragmentShader: 'varying vec3 vRRWorldPos;\nvoid main() {\n#include <map_fragment>\n}' };
+    const mat = {};
+    R.injectLevelCut(mat, shader);
+    assert.equal(shader.uniforms.rrLvlClip, mat.__rrLvlClip);
+    assert.match(shader.fragmentShader, /uniform vec3 rrLvlClip;/);
+    // Mid-step seamless crossing keeps the target tile (tx, ty) instead of rounding _realY backwards.
+    const ctx = world({ below: { map: 2, gap: 1, x: 2, y: 1, openings: [{ x: 5, y: 4, w: 1, h: 2 }] } }, { party: [1] });
+    const E = ctx.Reactor3D, N = E.Neighbors, p = ctx.$gamePlayer;
+    N.records.set(2, { mapId: 2, state: 'ready', map: { width: 8, height: 8, reactor3d: { room: { height: 8 } } }, text: ['{}', ''], used: 1 });
+    const main = { _scene: {} }; N.live = { scene: main }; E.Levels.main = main;
+    E.Levels.bodies = { below: { mapId: 2, side: 'below', stage: 0, offset: { x: 2, z: 1 }, rise: -10, scene: {}, group: {} } };
+    p._x = 5; p._y = 5; p._realX = 5; p._realY = 4.25; p._reactorAlt = -5.5; p._reactorVz = -1.2;
+    assert.equal(p.leaveByLevel(), true);
+    assert.deepEqual([p._levelArrival.tx, p._levelArrival.ty], [5, 5]);
+    ctx.$dataMap = Object.assign(plain(ctx.$dataMap), { width: 8, height: 8, data: new Array(8 * 8 * 6).fill(0), reactor3d: undefined });
+    p.performTransfer();
+    assert.deepEqual([p.x, p.y, p._realY], [3, 4, 3.25], 'target tile (5-2, 5-1) preserved so step finishes forward');
+    N.crossing = null; N.live = null; E.Levels.bodies = null; E.Levels.main = null; N.records.delete(2);
 });

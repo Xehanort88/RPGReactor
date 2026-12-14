@@ -69,17 +69,15 @@ class DatabaseWeaponEditor {
                         <span class="db-col">
                             <label>${tt('Price')}</label>
                             <input type="number" class="database-field-value" value="${rrEscapeHtml(weapon.price || 0)}" min="0" data-field="price" data-weapon-id="${weapon.id}">
-                            ${noSell ? `
-                            <span class="db-no-sell" style="display: flex; align-items: center; gap: 6px; margin-top: 4px; font-size: 11px; color: var(--color-text-muted);">
-                                <input type="checkbox" class="system-checkbox" id="weapon-no-sell-${weapon.id}" ${weapon.rrNoSell ? 'checked' : ''} data-field="rrNoSell" data-weapon-id="${weapon.id}">
-                                <label for="weapon-no-sell-${weapon.id}" style="margin: 0; cursor: pointer;">${tt("Can't be sold")}</label>
-                            </span>` : ''}
                         </span>
                         <span class="db-col">
                             <label>${tt('Animation')}</label>
                             <button type="button" class="database-field-value db-anim-picker" data-target-field="animationId" data-rr-i18n-skip>${rrEscapeHtml(animationLabel(weapon.animationId || 0))}</button>
                             <input type="hidden" value="${weapon.animationId || 0}" data-field="animationId" data-weapon-id="${weapon.id}">
                         </span>
+                    </div>
+                    <div class="db-row-options">
+                        ${noSell ? `<label class="db-option"><input type="checkbox" class="system-checkbox" ${weapon.rrNoSell ? 'checked' : ''} data-field="rrNoSell" data-weapon-id="${weapon.id}">${tt("Can't be sold")}</label>` : ''}
                     </div>
                 </div></div>
             </div>
@@ -210,6 +208,10 @@ class DatabaseWeaponEditor {
         const tacticsSection = window.RRTactics?.createSection({ kind: 'weapon', record: weapon, databaseManager: this.databaseManager });
         if (tacticsSection) gridWrapper.appendChild(tacticsSection);
 
+        // Opening Gun: makes two linked custom openings on the map (the Demo's Stargate Gun).
+        const openingGunSection = window.RROpeningGun?.createSection({ kind: 'weapon', record: weapon, databaseManager: this.databaseManager });
+        if (openingGunSection) gridWrapper.appendChild(openingGunSection);
+
         // Note Section
         const noteSection = document.createElement('div');
         noteSection.className = 'database-section';
@@ -228,7 +230,7 @@ class DatabaseWeaponEditor {
         const leftColumn = document.createElement('div'), rightColumn = document.createElement('div');
         leftColumn.className = rightColumn.className = 'database-item-column';
         leftColumn.append(generalSection, paramsSection, noteSection);
-        rightColumn.append(...[traitsSection, passiveSection, tacticsSection].filter(Boolean));
+        rightColumn.append(...[traitsSection, passiveSection, tacticsSection, openingGunSection].filter(Boolean));
         gridWrapper.append(leftColumn, rightColumn);
         wrapper.appendChild(gridWrapper);
         container.appendChild(wrapper);

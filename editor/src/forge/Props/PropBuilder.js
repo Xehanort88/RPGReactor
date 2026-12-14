@@ -29,7 +29,10 @@ class PropBuilder {
         this._slowKinds = new Set();
         this._pageKinds = new Set();
         this._images = {};
+        this._failedImages = new Set();
         this._minis = new Map();
+        this._exporting = false;
+        this._saving = false;
     }
 
     _t(text, params) {
@@ -43,14 +46,14 @@ class PropBuilder {
         return project && project.path ? project : null;
     }
 
-    holdsWork() { return false; }
+    holdsWork() { return !!(this._exporting || this._saving); }
 
     renderInto(containerEl, projectController) {
         this.projectController = projectController;
         const project=this._project()?.path;
         if(this._imageProject!==project) {
-            this._imageProject=project;this._images={};this._loadingImages=new Map();
-            if(this.cache.emblemProject!==project){delete this.cache.emblemPictures;delete this.cache.atlas;this.cache.emblemProject=project;}
+            this._imageProject=project;this._images={};this._loadingImages=new Map();this._failedImages=new Set();
+            this.cache={emblemProject:project};this._minis.clear();
         }
         this.root = containerEl;
         if (!this._project()) {
@@ -63,18 +66,31 @@ class PropBuilder {
 
     detach() {
         const view = this._view;
+        if (this._pending > 0) { cancelAnimationFrame(this._pending); this._pending = 0; }
+        const previewImg = this.root?.querySelector?.('.rr-c3d-export img');
+        if (previewImg?.src?.startsWith('blob:')) URL.revokeObjectURL(previewImg.src);
         if (this._worker) { this._worker.terminate(); this._worker = null; }
         // Bakes the worker was running are refused, so an export waiting on them ends (with its error) instead of hanging.
         this._failBakes(new Error('The prop builder was closed while a loop was baking.'));
         this._closeOffPage();
         this._closeGallery?.();
+        this.cache = {};
+        this._minis.clear();
         if (!view) return;
         cancelAnimationFrame(view.loop);
+        view._wakeOff?.();
+        view._wakeOff = null;
         view.clock?.dispose?.();
         cancelAnimationFrame(view.frame);
         view.resize?.disconnect();
         this._clearModel();
         for (const t of view.textures.values()) t.texture.dispose();
+        view.textures.clear();
+        // Dispose stage meshes (do NOT dispose blob.material.map: Character3DBuilder.blobTexture() is shared).
+        for (const prop of [view.floor, view.blob, view.wall]) {
+            prop?.geometry?.dispose?.();
+            prop?.material?.dispose?.();
+        }
         for (const t of this._envTargets || []) t.dispose();
         this._envTargets = [];
         view.renderer.dispose();
@@ -165,6 +181,7 @@ class PropBuilder {
                     <button class="rr-btn-chip rr-prop-picture">${this._t('Export Picture')}</button>
                     <button class="rr-btn-chip rr-prop-sheet">${this._t('Export Sprite Sheet')}</button>
                     <button class="rr-btn-chip rr-c3d-save rr-prop-save">${this._t('Export Model To Project')}</button>
+                    <button class="rr-btn-chip rr-forge-save-to rr-prop-save-to" aria-label="${rrEscapeHtml(this._t('Export To Folder…'))}" title="${rrEscapeHtml(this._t('Export To Folder…') + ' · ' + this._t('Write the model (its GLB, picture and design) into a folder you choose, outside the project too'))}"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="display:block"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M12 10v6"/><path d="M9 13l3 3 3-3"/></svg></button>
                 </div>
                 <div class="rr-c3d-body rr-prop-body">
                     <div class="rr-prop-types">
@@ -215,6 +232,7 @@ class PropBuilder {
         });
         this._renderDesignGroups();
         q('.rr-prop-save').addEventListener('click', () => this.save());
+        q('.rr-prop-save-to')?.addEventListener('click', () => RRForgeSaveAs.folder(this._lastExportDir || null, chosen => { this._lastExportDir = chosen; this.save({ folder: chosen }); }));
         q('.rr-prop-picture').addEventListener('click', () => { if (window.RRPropSpriteSheet && this._view && this._result) { this._settle(); RRPropSpriteSheet.openPicturePanel(this); } });
         q('.rr-prop-sheet').addEventListener('click', () => { if (window.RRPropSpriteSheet && this._view && this._result) { this._settle(); RRPropSpriteSheet.openPanel(this); } });
         q('.rr-prop-motion').addEventListener('click', e => { const b = e.target.closest('[data-motion]'); if (b) this._setMotion(b.dataset.motion); });
@@ -390,6 +408,14 @@ class PropBuilder {
             + `<span class="rr-c3d-tile-label">${rrEscapeHtml(this._t(it.label))}</span></button>`).join('')}</div>`;
     }
 
+    _needsPanelRefresh(path) {
+        return path === 'cloth.height' || path === 'cloth.width' || path === 'marks.text'
+            || path === 'shine' || path === 'craters' || path === 'count'
+            || path === 'lights.count' || path === 'banners.count'
+            || path === 'coils' || path === 'capacitors'
+            || /\.field\.(count|rows)$/.test(path) || /\.layers\.\d+\.count$/.test(path);
+    }
+
     _onInput(event, committed) {
         const el = event.target, path = el.dataset && el.dataset.path;
         if (!path) return;
@@ -406,7 +432,14 @@ class PropBuilder {
         }
         this._set(path, value);
         this._syncSliders();
-        if (committed) { this._commit(); if (path === 'cloth.height' || path === 'cloth.width' || path === 'marks.text') this._renderPanel(); }
+        if (committed) {
+            this._commit();
+            if (this._needsPanelRefresh(path)) {
+                const refocus = typeof document !== 'undefined' && document.activeElement === el;
+                this._renderPanel();
+                if (refocus && this.root) [...this.root.querySelectorAll('.rr-c3d-panel [data-path]')].find(n => n.dataset.path === path)?.focus?.({ preventScroll: true });
+            }
+        }
         this._quick = !committed;
         this._queueRebuild();
     }
@@ -531,12 +564,14 @@ class PropBuilder {
         scene.add(wall);
         const view = this._view = { renderer, scene, camera, key, floor, blob, wall, group, meshes: [], bones: [], textures: new Map(), yaw: 0.5, pitch: 0.12, distance: 8, target: new THREE.Vector3(0, 3, 0), frame: 0, loop: 0, clock: new THREE.Timer(), extent: 6 };
         const size = () => {
+            if (this._exporting || !this._view) return;
             const w = Math.max(1, host.clientWidth), h = Math.max(1, host.clientHeight);
             renderer.setSize(w, h, false);
             camera.aspect = w / h;
             camera.updateProjectionMatrix();
             this._draw();
         };
+        view.resizeToHost = size;
         view.resize = new ResizeObserver(size);
         view.resize.observe(host);
         size();
@@ -565,8 +600,11 @@ class PropBuilder {
         if (!view) return;
         view.clock.reset();
         let carried = 0;
+        const paused = () => (typeof document !== 'undefined' && document.hidden)
+            || (typeof window !== 'undefined' && (window.reactor?.playtestManager?.ownsGpu?.() || window.RRDetachedWindow?.previewActive?.(this.root) === false));
         const step = () => {
             if (!this._view) return;
+            if (paused()) { view.loop = 0; return; }
             view.loop = requestAnimationFrame(step);
             const dt = Math.min(0.1, view.clock.update().getDelta());
             carried += dt;
@@ -575,7 +613,24 @@ class PropBuilder {
             carried = 0;
             if (moving) this._render();
         };
-        view.loop = requestAnimationFrame(step);
+        const wake = () => {
+            if (this._view === view && !view.loop && !paused()) {
+                view.clock.reset();
+                carried = 0;
+                view.loop = requestAnimationFrame(step);
+            }
+        };
+        if (typeof window !== 'undefined' && !view._wakeOff) {
+            const offActivity = window.RRDetachedWindow?.onPreviewActivity?.(wake);
+            window.addEventListener?.('rr-playtest-state', wake);
+            document?.addEventListener?.('visibilitychange', wake);
+            view._wakeOff = () => {
+                offActivity?.();
+                window.removeEventListener?.('rr-playtest-state', wake);
+                document?.removeEventListener?.('visibilitychange', wake);
+            };
+        }
+        if (!paused()) view.loop = requestAnimationFrame(step);
     }
 
     _advance(dt) {
@@ -772,7 +827,7 @@ class PropBuilder {
     _structure(result) {
         // Where every vertex stands, summed: a reshaped part with as many vertices is still a new shape.
         const sum = (positions, colors) => { let s = 0; for (let i = 0; i < positions.length; i++) s += positions[i] * ((i % 7) + 1); if (colors) for (let i = 0; i < colors.length; i++) s += colors[i] * 7.31; return s.toFixed(5); };
-        const materialLayout=p=>JSON.stringify([p.kind==='cloth',p.texture||'',p.normalTexture||'',p.metallicRoughnessTexture||'',p.emissiveTexture||'',!!p.uvs1,p.normalTexCoord||0,p.metallicRoughnessTexCoord||0,!!p.doubleSided,!!p.blend]);
+        const materialLayout=p=>JSON.stringify([p.kind==='cloth',p.texture||'',p.normalTexture||'',p.metallicRoughnessTexture||'',p.occlusionTexture||'',p.emissiveTexture||'',!!p.colors,!!p.uvs1,p.normalTexCoord||0,p.metallicRoughnessTexCoord||0,p.occlusionTexCoord||0,!!p.doubleSided,!!p.blend]);
         return result.kind + '|' + result.bones.map(b => b.head.map(v => v.toFixed(4)).join(',')).join(';') + '|' + result.parts.map(p => [p.name, p.positions.length, p.index.length, p.cutout ? 1 : 0, materialLayout(p), sum(p.positions, p.colors)].join(':')).join(';')
             + '|' + RRPropModel.clothsOf(result).map(c => Array.from(c.setup.holes || []).join('')).join('/');
     }
@@ -883,7 +938,7 @@ class PropBuilder {
         v.group.add(group);
     }
 
-    _clearModel() {
+    _clearModel(keepTextures = false) {
         const view = this._view;
         if (!view) return;
         if(view.effects){view.group.remove(view.effects);view.effects=null;}
@@ -891,8 +946,31 @@ class PropBuilder {
         for (const m of view.meshes) { m.geometry.dispose(); m.material.dispose(); view.group.remove(m); }
         for (const b of view.bones) if (b.parent === view.group) view.group.remove(b);
         if (view.skeleton) view.skeleton.dispose();
+        if (!keepTextures) {
+            for (const t of view.textures.values()) t.texture.dispose();
+            view.textures.clear();
+        }
         view.meshes = []; view.bones = []; view.skeleton = null; view.mixer = null; view.action = null; view.structure = null;
         view.clipAction = null; view.clipKey = null;
+    }
+
+    _pruneTextures() {
+        const view = this._view;
+        if (!view) return;
+        const used = new Set();
+        for (const mesh of view.meshes) {
+            const mat = mesh.material;
+            if (!mat) continue;
+            for (const key of ['map', 'normalMap', 'emissiveMap', 'roughnessMap', 'metalnessMap', 'aoMap', 'sheenColorMap']) {
+                if (mat[key]) used.add(mat[key]);
+            }
+        }
+        for (const [id, entry] of [...view.textures.entries()]) {
+            if (!used.has(entry.texture)) {
+                entry.texture.dispose();
+                view.textures.delete(id);
+            }
+        }
     }
 
     _texture(name, tex, color, channel=0) {
@@ -922,9 +1000,10 @@ class PropBuilder {
             for(const channel of [0,1]){
                 const kept=this._view.textures.get(name+'@'+channel);if(!kept)continue;
                 const fresh=this._texture(name,tex,!/normal|surface|orm/.test(name),channel);
-                if(kept.texture!==fresh)for(const mesh of this._view.meshes)for(const key of ['map','normalMap','emissiveMap','roughnessMap','metalnessMap','aoMap'])if(mesh.material[key]===kept.texture){mesh.material[key]=fresh;mesh.material.needsUpdate=true;}
+                if(kept.texture!==fresh)for(const mesh of this._view.meshes)for(const key of ['map','normalMap','emissiveMap','roughnessMap','metalnessMap','aoMap','sheenColorMap'])if(mesh.material[key]===kept.texture){mesh.material[key]=fresh;mesh.material.needsUpdate=true;}
             }
         }
+        this._pruneTextures();
     }
 
     /** Colors, roughness and how much cloth shines, on the materials already made. */
@@ -985,7 +1064,7 @@ class PropBuilder {
 
     _show(result, structure) {
         const view = this._view;
-        this._clearModel();
+        this._clearModel(true);
         view.structure = structure;
         // Bind with the group unposed: the skins then follow whatever pose _stage gives the group.
         this._pose(null);
@@ -1016,6 +1095,7 @@ class PropBuilder {
             view.group.add(mesh);
             view.meshes.push(mesh);
         }
+        this._pruneTextures();
         view.bones = bones;
         view.skeleton = skeleton;
         view.mixer = new THREE.AnimationMixer(view.group);
@@ -1220,7 +1300,7 @@ class PropBuilder {
         const folder = this._picturesFolder(), picker = window.reactor?.databaseEditorUI, assets = window.RRAssetFiles;
         if (!folder || !picker || typeof picker.showImagePicker !== 'function' || !assets) return;
         const recipe = this.recipe, project = this._project()?.path;
-        const apply = name => { if (name && this.recipe === recipe && this._project()?.path === project) onPick(name); };
+        const apply = name => { if (name && this.recipe === recipe && this._project()?.path === project) { this._failedImages?.delete(name); onPick(name); } };
         let files = [];
         try { files = assets.listImageReferences(folder); } catch (error) { files = []; }
         picker.showImagePicker(this._t('Choose a picture'), files, apply, name => assets.imageUrlFor(folder, name), current || undefined,
@@ -1250,7 +1330,8 @@ class PropBuilder {
         if (!assets.IMAGE_EXTENSIONS.includes(extension)) throw new Error('Unsupported picture format');
         const stem = path.basename(file.name, path.extname(file.name)).replace(/[\\/:*?"<>|\x00-\x1f]/g, '').trim().slice(0, 80) || 'Picture';
         const folder = path.join(project, 'img', 'pictures');
-        await fs.promises.mkdir(folder, { recursive: true });
+        if (fs.promises) await fs.promises.mkdir(folder, { recursive: true });
+        else fs.mkdirSync(folder, { recursive: true });
         const used = new Set(assets.listImageReferences(folder).map(n => n.toLowerCase()));
         const data = file.path ? null : Buffer.from(await file.arrayBuffer());
         for (let n = 0; ; n++) {
@@ -1259,20 +1340,64 @@ class PropBuilder {
             if (used.has(name.toLowerCase())) continue;
             const target = path.join(folder, name + extension);
             try {
-                if (file.path) await fs.promises.copyFile(file.path, target, fs.constants.COPYFILE_EXCL);
-                else await fs.promises.writeFile(target, data, { flag: 'wx' });
+                if (fs.promises) {
+                    if (file.path) await fs.promises.copyFile(file.path, target, fs.constants.COPYFILE_EXCL);
+                    else await fs.promises.writeFile(target, data, { flag: 'wx' });
+                } else {
+                    if (fs.existsSync(target)) continue;
+                    if (file.path && typeof fs.copyFileSync === 'function') fs.copyFileSync(file.path, target);
+                    else fs.writeFileSync(target, data);
+                }
+                await window.RPGReactorHost?.flush?.();
+                this._failedImages?.delete(name);
                 return name;
             } catch (error) { if (error.code !== 'EEXIST') throw error; }
         }
     }
 
+    /** Every project picture name referenced by `recipe` across all prop kinds. */
+    _recipePictures(recipe) {
+        if (!recipe || typeof recipe !== 'object') return [];
+        const kind = RRPropModel.kindOf(recipe);
+        const out = new Set();
+        const add = n => { if (typeof n === 'string' && n) out.add(n); };
+        const addDesign = d => {
+            if (!d || typeof d !== 'object') return;
+            if (d.field?.layout === 'image') add(d.image);
+            for (const l of Array.isArray(d.layers) ? d.layers : []) if (l?.source === 'picture') add(l.image);
+        };
+        const item = recipe.garment || recipe.accessory;
+        if (item?.pattern === 'emblem') add(item.emblemPicture);
+        if (item?.mark?.shape === 'picture') add(item.mark.picture);
+        if (recipe.kind === 'picture') add(recipe.image);
+        if (recipe.kind === 'flag' || recipe.kind === 'shield' || recipe.kind === 'span') addDesign(recipe.design);
+        if (recipe.kind === 'span' && recipe.banners?.alternate) addDesign(recipe.design2);
+        if (recipe.kind === 'vehicle' && Array.isArray(recipe.insignia?.layers)) {
+            for (const l of recipe.insignia.layers) if (l?.source === 'picture') add(l.image);
+        }
+        if (recipe.kind === 'container') {
+            add(recipe.marks?.image);
+            if (recipe.display?.mode === 'picture') add(recipe.display.image);
+        }
+        for (const n of kind?.pictures?.(recipe) || []) add(n);
+        return [...out];
+    }
+
     /** A picture's pixels, read once (at most 1024 on a side) and kept by name; the view is built again when it is in. */
-    _loadImage(name) {
-        if (!name || this._images[name]) return Promise.resolve(!!this._images[name]);
+    _loadImage(name, options) {
+        if (!name) return Promise.resolve(false);
+        if (this._images[name]) return Promise.resolve(true);
+        const failed = this._failedImages || (this._failedImages = new Set());
+        if (options?.force) failed.delete(name);
+        else if (failed.has(name)) return Promise.resolve(false);
         const jobs=this._loadingImages||(this._loadingImages=new Map());
         if(jobs.has(name))return jobs.get(name);
         const folder = this._picturesFolder(), url = folder && window.RRAssetFiles ? window.RRAssetFiles.imageUrlFor(folder, name) : '';
-        if (!url) return Promise.resolve(false);
+        if (!url) {
+            failed.add(name);
+            this._status(this._t('{name} could not be opened.', { name }), 'error');
+            return Promise.resolve(false);
+        }
         const project=this._project()?.path;
         const job=new Promise(resolve=>{
             const img=new Image();let timer,settled=false;
@@ -1286,17 +1411,20 @@ class PropBuilder {
                     const c=document.createElement('canvas');c.width=w;c.height=h;
                     const g=c.getContext('2d');g.drawImage(img,0,0,w,h);
                     this._images[name]={width:w,height:h,data:new Uint8Array(g.getImageData(0,0,w,h).data.buffer),version:Date.now()};
+                    failed.delete(name);
                     finish(true);if(this._view&&this.root?.isConnected){this._renderPanel();this._queueRebuild();}
                 } catch(error){img.onerror();}
             };
-            img.onerror=()=>{if(settled)return;if(this._project()?.path===project&&this._loadingImages===jobs)this._status(this._t('{name} could not be opened.',{name}),'error');finish(false);};
+            img.onerror=()=>{if(settled)return;if(this._project()?.path===project&&this._loadingImages===jobs){failed.add(name);this._status(this._t('{name} could not be opened.',{name}),'error');}finish(false);};
             timer=setTimeout(()=>{img.onerror();img.src='';},15000);img.src=url;
         });
         jobs.set(name,job);return job;
     }
 
     // ── files ──────────────────────────────────────────────────────────────
-    _folderName(name) { return String(name || '').trim().replace(/[\\/:*?"<>|]+/g, '').replace(/\s+/g, ' ').slice(0, 48); }
+    _folderName(name) {
+        return String(name || '').replace(/[\x00-\x1f\\/:*?"<>|]+/g, '').replace(/\s+/g, ' ').trim().replace(/^\.+|\.+$/g, '').trim().slice(0, 48).replace(/\.+$/g, '').trim();
+    }
 
     _propsDir() {
         const project = this._project();
@@ -1337,6 +1465,7 @@ class PropBuilder {
             const kept = await RRForgeDesigns.save(this._designsDir(), group, name, { builder: 'prop3d', version: 1, recipe: this.recipe },
                 this._thumbnail(), this._openedDesign, (s, v) => this._t(s, v));
             if (!kept) return;
+            await window.RPGReactorHost?.flush?.();
             this._openedDesign = { group, name };
             this._renderDesignGroups();
             this._status(this._t('Design {name} saved.', { name }), 'ok');
@@ -1385,6 +1514,8 @@ class PropBuilder {
                 RRForgeDesigns.remove(this._designsDir(), group, name, t).then(done => {
                     if (!done) return;
                     if (this._openedDesign && this._openedDesign.group === group && this._openedDesign.name === name) this._openedDesign = null;
+                    if (this.designGroup && this.designGroup === group && typeof RRForgeDesigns.groups === 'function' && !RRForgeDesigns.groups(this._designsDir()).includes(this.designGroup)) this.designGroup = '';
+                    this._renderDesignGroups();
                     this._showGallery();
                 });
                 return;
@@ -1436,8 +1567,9 @@ class PropBuilder {
         return Buffer.from(c.toDataURL('image/png').split(',')[1], 'base64');
     }
 
-    async save() {
-        const project = this._project();
+    /** Export Model To Project, or (`folder`) Export To Folder: the same files, in `<folder>/<name>/`. */
+    async save(options = {}) {
+        const project = this._project(), outside = options.folder || null;
         if (!project) return;
         let name = this._folderName(this.name);
         if (!name) {
@@ -1448,17 +1580,16 @@ class PropBuilder {
             if (input) input.value = name;
         }
         const fs = require('fs'), path = require('path');
-        const folder = path.join(this._propsDir(), name), file = path.join(folder, name + '.glb');
+        const folder = path.join(outside || this._propsDir(), name), file = path.join(folder, name + '.glb');
         if ([file, path.join(folder, 'source', name + '.glb')].some(at => fs.existsSync(at)) && !await RRDialog.confirm(this._t('Replace the saved prop {name}?', { name }), { title: this._t('Export Model To Project'), ok: this._t('Replace'), danger: true })) return;
         this._status(this._t('Saving…'));
+        this._saving = true;
         try {
             const recipe = JSON.parse(JSON.stringify(this.recipe));
             const kind = RRPropModel.kindOf(recipe);
             await kind.prepare?.();
-            const item=recipe.garment||recipe.accessory;
-            // A kind names its own pictures (a planet's custom surface) through `pictures(recipe)`.
-            const pictures=[item?.pattern==='emblem'?item.emblemPicture:'',item?.mark?.shape==='picture'?item.mark.picture:'',...(kind.pictures?.(recipe)||[])].filter(Boolean);
-            for(const name of pictures)if(!await this._loadImage(name))throw new Error('Emblem picture could not be loaded.');
+            const pictures = this._recipePictures(recipe);
+            for (const pic of pictures) if (!await this._loadImage(pic, { force: true })) throw new Error('Referenced picture could not be loaded: ' + pic);
             const stillCurrent = this._view && JSON.stringify(this.recipe) === JSON.stringify(recipe);
             // The thumbnail needs the view to be this very recipe, even with a preview on its way.
             if (kind.prepare && stillCurrent) this._rebuild(); else if (stillCurrent) this._settle();
@@ -1482,24 +1613,45 @@ class PropBuilder {
             let kept = {};
             try { kept = JSON.parse(fs.readFileSync(sidecarFile, 'utf8')); } catch (_) { kept = {}; }
             const own = RRPropModel.sidecar(result);
-            if (!own.animations) delete kept.animations;
-            // The vehicle block merges too: seats placed on the 3D Models page stay where the build writes none.
-            const was = kept.vehicle && typeof kept.vehicle === 'object' ? kept.vehicle : {};
-            const vehicle = own.vehicle ? { vehicle: Object.assign({}, was, own.vehicle) } : {};
-            // Seat by seat: one placed on the 3D Models page stays as placed; the build's fill the seats it has none for.
-            if (own.vehicle && Array.isArray(was.seats) && was.seats.length) {
-                const built = Array.isArray(own.vehicle.seats) ? own.vehicle.seats : [];
-                vehicle.vehicle.seats = was.seats.concat(built.slice(was.seats.length));
+            // Preserve seats/hardpoints authored on the 3D Models page when re-exporting a vehicle; clear stale PropBuilder-owned keys otherwise.
+            const was = own.vehicle && kept.vehicle && typeof kept.vehicle === 'object' ? kept.vehicle : {};
+            for (const key of ['animations', 'effects', 'wear', 'vehicle', 'rig', 'parts', 'pivots', 'span']) {
+                if (!Object.hasOwn(own, key)) delete kept[key];
             }
-            // Hardpoints placed on the 3D Models page stay as they are; the build's are the first ones.
-            if (own.vehicle && Array.isArray(was.hardpoints) && was.hardpoints.length) vehicle.vehicle.hardpoints = was.hardpoints;
+            const vehicle = own.vehicle ? { vehicle: Object.assign({}, was, own.vehicle) } : {};
+            if (own.vehicle) {
+                // Seat by seat: only preserve seats edited on the 3D Models page; otherwise let the resized/reconfigured build update them.
+                if (was.seatsEdited === true) {
+                    if (Array.isArray(was.seats) && was.seats.length) {
+                        const built = Array.isArray(own.vehicle.seats) ? own.vehicle.seats : [];
+                        vehicle.vehicle.seats = was.seats.concat(built.slice(was.seats.length));
+                    }
+                    vehicle.vehicle.seatsEdited = true;
+                } else {
+                    delete vehicle.vehicle.seatsEdited;
+                    if (!Object.hasOwn(own.vehicle, 'seats')) delete vehicle.vehicle.seats;
+                }
+                // Hardpoints: only preserve hardpoints edited on the 3D Models page; otherwise let the build update them.
+                if (was.hardpointsEdited === true) {
+                    if (Array.isArray(was.hardpoints) && was.hardpoints.length) vehicle.vehicle.hardpoints = was.hardpoints;
+                    else delete vehicle.vehicle.hardpoints;
+                    vehicle.vehicle.hardpointsEdited = true;
+                } else {
+                    delete vehicle.vehicle.hardpointsEdited;
+                    if (!Object.hasOwn(own.vehicle, 'hardpoints')) delete vehicle.vehicle.hardpoints;
+                }
+            }
             atomic(fs, sidecarFile, JSON.stringify(Object.assign(kept, own, { transform: Object.assign({}, kept.transform || {}, own.transform) }, vehicle), null, 2) + '\n');
+            await window.RPGReactorHost?.flush?.();
+            if (outside) { this._status(this._t('Saved to {path}.', { path: folder }), 'ok'); return; }
             this._status(this._t('Saved to 3D Models › Props/{name}.', { name }), 'ok');
             window.RRAchievements?.earn('FORGE_PROP');
             window.dispatchEvent(new CustomEvent('rr-models-changed', { detail: { name: 'Props/' + name } }));
         } catch (error) {
             console.error('[PropBuilder] save', error);
             this._status(this._t('{name} could not be saved.', { name }), 'error');
+        } finally {
+            this._saving = false;
         }
     }
 }
@@ -1856,6 +2008,7 @@ PropBuilder.prototype._mini = function(key, make) {
     if (have && have.sig === sig) return have.url;
     let url = '';
     try { url = make(); } catch (error) { url = ''; }
+    if (this._minis.size >= 200 && !this._minis.has(key)) this._minis.delete(this._minis.keys().next().value);
     this._minis.set(key, { sig, url });
     return url;
 };

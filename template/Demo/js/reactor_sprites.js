@@ -266,6 +266,15 @@ Sprite_Character.prototype.update = function() {
         this.updatePosition();
         return;
     }
+    // On a 3D map, an event with no character graphic and no children/animations has nothing to draw in 2D:
+    // skip PIXI Sprite.update / bitmap / frame work while its graphic stays empty.
+    if (Sprite_Character.FAST_3D_SKIP && this._character && !this.visible
+        && !(this.children && this.children.length) && !(this._animationSprites && this._animationSprites.length)
+        && !this._character.characterName() && !this._character.tileId()
+        && !this._characterName && !this._tileId && this.catchUpSkips()) {
+        this.updatePosition();
+        return;
+    }
     Sprite.prototype.update.call(this);
     this.updateBitmap();
     this.updateFrame();
@@ -303,7 +312,30 @@ Sprite_Character.throttleModelSprites = function() {
         if (Sprite_Character.ONCE_A_FRAME && typeof SceneManager !== "undefined" && SceneManager._finalUpdateOfFrame === false && this.catchUpSkips()) return;
         // Installed twice (a plugin wrapped the method after the first): the outer one has already decided this update
         // is due and stamped it, so the inner one must not find it "updated this very update" and stop it for good.
-        if (every > 1 && !this._rrThrottlePassed && (this._rrDrawnByModel || elsewhere) && (!this._rrCulled || offView) && typeof Graphics !== "undefined") {
+        // Fast outermost exit on 3D maps for invisible sprites with no character graphic/tile or children:
+        // skips all plugin/core wrappers and PIXI Sprite.update work.
+        if (Sprite_Character.FAST_3D_SKIP && !this.visible && this._character
+            && !(this.children && this.children.length) && !(this._animationSprites && this._animationSprites.length)
+            && this.catchUpSkips()) {
+            const isEmpty = !this._character.characterName() && !this._character.tileId() && !this._characterName && !this._tileId;
+            if (isEmpty) {
+                const now = typeof Graphics !== "undefined" ? Graphics.frameCount : 0;
+                const last = this._rrEmptyAt;
+                if (last !== undefined && now >= last && now - last < Math.max(every, 4)) return;
+                this._rrEmptyAt = now;
+                this.updatePosition();
+                return;
+            }
+            if (this._rrDrawnByModel && every >= 4) {
+                const now = typeof Graphics !== "undefined" ? Graphics.frameCount : 0;
+                const last = this._rrThrottledAt;
+                if (last !== undefined && now >= last && now - last < Math.max(every, 8)) return;
+            }
+        }
+        const emptyHidden = Sprite_Character.FAST_3D_SKIP && !this.visible && this._character
+            && !this._character.characterName() && !this._character.tileId()
+            && !this._characterName && !this._tileId && this.catchUpSkips();
+        if (every > 1 && !this._rrThrottlePassed && (this._rrDrawnByModel || elsewhere || emptyHidden || (Sprite_Character.FAST_3D_SKIP && this._rrCulled && this.catchUpSkips())) && (!this._rrCulled || offView || Sprite_Character.FAST_3D_SKIP) && typeof Graphics !== "undefined") {
             // Due `every` updates after its last (not on a beat of the update count, which the skipped updates above
             // would miss); each sprite's first is put back by its own share so a crowd's are spread.
             const now = Graphics.frameCount, last = this._rrThrottledAt;
@@ -332,6 +364,7 @@ Sprite_Character.throttleModelSprites = function() {
  * yet updated once. `ONCE_A_FRAME = false` updates every sprite in every update, as before.
  */
 Sprite_Character.ONCE_A_FRAME = true;
+Sprite_Character.FAST_3D_SKIP = true;
 Sprite_Character.prototype.catchUpSkips = function() {
     if (this._rrUpdatedAt === undefined || (this.children && this.children.length) || (this._animationSprites && this._animationSprites.length)) return false;
     // Asked once an update for the whole map, not once a sprite.
@@ -2772,6 +2805,19 @@ Sprite_Animation.prototype.update = function() {
                         this._handle.setRandomSeed(seed);
                         this._companionHandle.setRandomSeed(seed);
                     }
+                    // Place anchored in-scene effects on their world anchor immediately at spawn so
+                    // Effekseer never steps a catch-up tick with particles emitting from (0, 0, 0).
+                    const fxPlay = this._reactorFxPlay;
+                    if (fxPlay && fxPlay.placed && this._handle) {
+                        this._handle.setLocation(fxPlay.world.x, fxPlay.world.y, fxPlay.world.z);
+                        this._handle.setScale(fxPlay.scale[0], fxPlay.scale[1], fxPlay.scale[2]);
+                        this._handle.setRotation(fxPlay.rotation[0], fxPlay.rotation[1], fxPlay.rotation[2]);
+                        if (this._companionHandle) {
+                            this._companionHandle.setLocation(fxPlay.world.x, fxPlay.world.y, fxPlay.world.z);
+                            this._companionHandle.setScale(fxPlay.scale[0], fxPlay.scale[1], fxPlay.scale[2]);
+                            this._companionHandle.setRotation(fxPlay.rotation[0], fxPlay.rotation[1], fxPlay.rotation[2]);
+                        }
+                    }
                     Graphics.effekseer._makeContextCurrent?.();
                     this._started = true;
                     this._effectFrame = 0;
@@ -4072,15 +4118,25 @@ Sprite_AnimationMV.prototype.updateAllCellSprites = function(frame) {
     }
 };
 
+// 5-column MV/MZ animation sheets derive cell size from width / 5 so sheets
+// larger than 192×192 (e.g. 256×256 or 512×512 per frame) slice cleanly while
+// standard 960 px sheets stay 192×192.
+Sprite_AnimationMV.sheetCellSize = function(bitmap) {
+    const w = bitmap && bitmap.width > 0 ? bitmap.width : 0;
+    return w > 0 && w % 5 === 0 ? w / 5 : 192;
+};
+
 Sprite_AnimationMV.prototype.updateCellSprite = function(sprite, cell) {
     const pattern = cell[0];
     if (pattern >= 0) {
-        const sx = (pattern % 5) * 192;
-        const sy = Math.floor((pattern % 100) / 5) * 192;
+        const bitmap = pattern < 100 ? this._bitmap1 : this._bitmap2;
+        const cellSize = Sprite_AnimationMV.sheetCellSize(bitmap);
+        const sx = (pattern % 5) * cellSize;
+        const sy = Math.floor((pattern % 100) / 5) * cellSize;
         const mirror = this._mirror;
-        sprite.bitmap = pattern < 100 ? this._bitmap1 : this._bitmap2;
+        sprite.bitmap = bitmap;
         sprite.setHue(pattern < 100 ? this._hue1 : this._hue2);
-        sprite.setFrame(sx, sy, 192, 192);
+        sprite.setFrame(sx, sy, cellSize, cellSize);
         sprite.x = cell[1];
         sprite.y = cell[2];
         sprite.rotation = (cell[4] * Math.PI) / 180;
@@ -5312,7 +5368,11 @@ Sprite_Picture.prototype.picture = function() {
     return $gameScreen.picture(this._pictureId);
 };
 
+Sprite_Picture.FAST_EMPTY_SKIP = true;
 Sprite_Picture.prototype.update = function() {
+    if (Sprite_Picture.FAST_EMPTY_SKIP && !this.visible && !this._pictureName && !this.picture() && this.children.length === 0) {
+        return;
+    }
     Sprite_Clickable.prototype.update.call(this);
     this.updateBitmap();
     if (this.visible) {
@@ -5574,7 +5634,23 @@ Spriteset_Base.prototype.createUpperLayer = function() {
     this.createOverallFilters();
 };
 
+Spriteset_Base.HIDE_EMPTY_PICTURES = true;
 Spriteset_Base.prototype.update = function() {
+    if (Spriteset_Base.HIDE_EMPTY_PICTURES && this._pictureContainer && typeof $gameScreen !== "undefined" && $gameScreen && $gameScreen._pictures) {
+        const pics = $gameScreen._pictures;
+        let any = false;
+        for (let i = 1; i < pics.length; i++) if (pics[i]) { any = true; break; }
+        if (any) {
+            this._pictureContainer.visible = true;
+            this._pictureContainer.renderable = true;
+            this._rrPicsIdle = 0;
+        } else if (this._pictureContainer.visible) {
+            if ((this._rrPicsIdle = (this._rrPicsIdle || 0) + 1) >= 2) {
+                this._pictureContainer.visible = false;
+                this._pictureContainer.renderable = false;
+            }
+        }
+    }
     Sprite.prototype.update.call(this);
     this.updateBaseFilters();
     this.updateOverallFilters();
@@ -6061,8 +6137,37 @@ Spriteset_Map.prototype.updateReactor2DCamera = function() {
 // oversized sprites and fast scrolls safe. Set
 // `window.$reactorDisableCulling` to true to turn this off for debugging.
 Spriteset_Map.CULL_ONCE_A_FRAME = true;
+Spriteset_Map.CULL_STILL_STRIDE = 6;
+/** On a 3D map, the 384 px (8-tile) culling margin safely allows running offscreen culling every N frames while walking (1: every frame). */
+Spriteset_Map.CULL_WALK_STRIDE = 4;
 Spriteset_Map.prototype.updateOffscreenCulling = function() {
     const disabled = typeof window !== "undefined" && window.$reactorDisableCulling;
+    if (!disabled && this._reactor3d && this._rrCullHolder && this._characterSprites) {
+        const cam = this._reactor3d.viewport && this._reactor3d.viewport.camera ? this._reactor3d.viewport.camera() : null;
+        if (cam && typeof $gamePlayer !== "undefined" && $gamePlayer) {
+            const p = cam.position, q = cam.quaternion, pl = $gamePlayer;
+            const st = this._rrCullStill || (this._rrCullStill = { x: NaN, y: NaN, z: NaN, qx: 0, qy: 0, qz: 0, qw: 1, px: NaN, py: NaN, n: -1, left: 0, walkLeft: 0 });
+            if (Spriteset_Map.CULL_STILL_STRIDE > 1 && st.left > 0 && st.n === this._characterSprites.length
+                && Math.abs(p.x - st.x) < 0.04 && Math.abs(p.y - st.y) < 0.04 && Math.abs(p.z - st.z) < 0.04
+                && Math.abs(q.x * st.qx + q.y * st.qy + q.z * st.qz + q.w * st.qw) > 0.9999
+                && st.px === pl._realX && st.py === pl._realY) {
+                st.left--;
+                this.updateParkedWindows();
+                return;
+            }
+            if (Spriteset_Map.CULL_WALK_STRIDE > 1 && st.walkLeft > 0 && st.n === this._characterSprites.length
+                && Math.abs(p.x - st.x) < 1.5 && Math.abs(p.y - st.y) < 1.5 && Math.abs(p.z - st.z) < 1.5
+                && Math.abs(q.x * st.qx + q.y * st.qy + q.z * st.qz + q.w * st.qw) > 0.995) {
+                st.walkLeft--;
+                this.updateParkedWindows();
+                return;
+            }
+            st.x = p.x; st.y = p.y; st.z = p.z; st.qx = q.x; st.qy = q.y; st.qz = q.z; st.qw = q.w;
+            st.px = pl._realX; st.py = pl._realY; st.n = this._characterSprites.length;
+            st.left = Spriteset_Map.CULL_STILL_STRIDE - 1;
+            st.walkLeft = Spriteset_Map.CULL_WALK_STRIDE - 1;
+        }
+    }
     if (!this._rrCullHolder) {
         // Deliberately NOT part of the display tree (that is the point).
         // destroy() below folds it back in so teardown cascades normally.
@@ -6688,7 +6793,10 @@ Spriteset_Map.prototype.updateReactor3DWarm = function(job) {
     if (warmup && A.WARM_COMPILES) warmup.COMPILES_PER_FRAME = Math.max(pace, A.WARM_COMPILES);
     if (warmup && A.WARM_SERIAL_COMPILES) warmup.SERIAL_COMPILES_PER_FRAME = Math.max(serial, A.WARM_SERIAL_COMPILES);
     // (And the reads between these draws go more at a time: `ShaderWarmup.readSoon`. It lapses by itself.)
-    if (warmup) warmup.unseenUntil = performance.now() + 250;
+    if (warmup) {
+        warmup.unseenUntil = performance.now() + 250;
+        if (warmup.drainUnseenReads) warmup.drainUnseenReads();
+    }
     state.warming = true;
     try { this.updateReactor3D(); } finally { state.warming = false; if (warmup) { warmup.COMPILES_PER_FRAME = pace; warmup.SERIAL_COMPILES_PER_FRAME = serial; } }
     // (The wait is counted from the end of the first draw, which builds what cannot be built in the background.)
@@ -6746,9 +6854,12 @@ Spriteset_Map.prototype.updateReactor3D = function() {
     // The camera is aimed once per update, at the top of `update`: every aim
     // steps a camera transition and the turn ease by one frame.
     // The maps past the borders the player is near: read, built beside this one, let go when left behind.
-    if (Reactor3D.Neighbors) Reactor3D.Neighbors.update(state, this._tilemap.bitmaps);
+    // Skipped while unseen arrival draws warm the current map so neighbor building does not delay map entry.
+    if (Reactor3D.Neighbors && !(state.warming && Reactor3D.Arrival && Reactor3D.Arrival.SKIP_NEIGHBORS_WARM)) Reactor3D.Neighbors.update(state, this._tilemap.bitmaps);
     // The map over or under this one, seen through the openings between them.
     if (Reactor3D.Levels) Reactor3D.Levels.update(state);
+    // The custom openings of this map, and the Stargate Gun's ends on it.
+    if (Reactor3D.Openings && Reactor3D.Openings.update) Reactor3D.Openings.update(state);
     if (state.scene.updateSky) state.scene.updateSky(state.viewport.camera ? state.viewport.camera() : null, Graphics.frameCount);
     if (state.scene.updateWater) state.scene.updateWater(Graphics.frameCount);
     if (state.scene.updateRipples) {
@@ -7408,9 +7519,26 @@ Spriteset_Map.prototype.updateShadow = function() {
     this._shadowSprite.opacity = airship.shadowOpacity();
 };
 
+Spriteset_Map.HIDE_IDLE_WEATHER = true;
 Spriteset_Map.prototype.updateWeather = function() {
-    this._weather.type = $gameScreen.weatherType();
-    this._weather.power = $gameScreen.weatherPower();
+    const type = $gameScreen.weatherType();
+    const power = $gameScreen.weatherPower();
+    this._weather.type = type;
+    this._weather.power = power;
+    if (Spriteset_Map.HIDE_IDLE_WEATHER) {
+        const active = type !== "none" || power > 0 || (this._weather._dimmerSprite && this._weather._dimmerSprite.opacity > 0);
+        if (active) {
+            this._weather.visible = true;
+            this._weather.renderable = true;
+            this._rrWeatherIdle = 0;
+        } else if (this._weather.visible) {
+            if ((this._rrWeatherIdle = (this._rrWeatherIdle || 0) + 1) >= 2) {
+                this._weather.visible = false;
+                this._weather.renderable = false;
+            }
+        }
+        if (!this._weather.visible) return;
+    }
     this._weather.origin.x = $gameMap.displayX() * $gameMap.tileWidth();
     this._weather.origin.y = $gameMap.displayY() * $gameMap.tileHeight();
 };
@@ -7724,6 +7852,13 @@ Spriteset_Map.prototype.initialize = function() {
     _reactorSpritesetMapInitialize.apply(this, arguments);
 };
 
+// Each priority set (a page's, or a command's) is counted, so the spriteset knows to look for sorted-above events again.
+const _reactorSetPriorityType = Game_CharacterBase.prototype.setPriorityType;
+Game_CharacterBase.prototype.setPriorityType = function(priorityType) {
+    if (priorityType !== this._priorityType) Game_CharacterBase._rrPrioritySerial = (Game_CharacterBase._rrPrioritySerial || 0) + 1;
+    return _reactorSetPriorityType.apply(this, arguments);
+};
+
 const _reactorSpritesetMapStaleUpdate = Spriteset_Map.prototype.update;
 Spriteset_Map.prototype.update = function() {
     if (this._reactorBuiltForMapId && typeof $gameMap !== "undefined" && $gameMap
@@ -7732,12 +7867,19 @@ Spriteset_Map.prototype.update = function() {
     }
     // The sorted-above events, looked up by every character sprite this frame.
     // One list for the spriteset's life, refilled in place.
+    // On a 3D map with none, it is looked for again only when a priority is set (a page turned) or a sprite comes or goes.
     const sprites = this._characterSprites || [];
     const sorted = this._reactorSortedAbove || (this._reactorSortedAbove = []);
-    sorted.length = 0;
-    for (let i = 0; i < sprites.length; i++) {
-        const character = sprites[i]._character;
-        if (character && character.isSortedAbovePriority && character.isSortedAbovePriority()) sorted.push(sprites[i]);
+    const serial = Game_CharacterBase._rrPrioritySerial || 0;
+    if (!this._reactor3d || this._rrHasSortedAbove !== false || this._rrSortedSerial !== serial || this._rrSortedCount !== sprites.length) {
+        sorted.length = 0;
+        for (let i = 0; i < sprites.length; i++) {
+            const character = sprites[i]._character;
+            if (character && character.isSortedAbovePriority && character.isSortedAbovePriority()) sorted.push(sprites[i]);
+        }
+        this._rrHasSortedAbove = sorted.length > 0;
+        this._rrSortedSerial = serial;
+        this._rrSortedCount = sprites.length;
     }
     _reactorSpritesetMapStaleUpdate.apply(this, arguments);
     // Where the sprites were just put, for the frames drawn between updates (Graphics.FramePacing.posed).

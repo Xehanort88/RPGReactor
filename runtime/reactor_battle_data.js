@@ -58,6 +58,18 @@
     ];
     B.purposes = [['action','Complete Action'], ...B.actionPhases.map(([id,label])=>[id,label]), ['motion','Battler State / Reaction'], ['routine','Reusable Routine']];
     B.purpose = sequence => sequence?.purpose || 'action';
+    // The shared motion library's motions, as a Battler Motion step names them (`library:<id>`: BattleRoomView.libraryRule),
+    // by the groups the 3D Character Builder lists them under: [{ id, label, motions: [{ value, id, label }] }]. None
+    // before the library is in (Reactor3D.motionLibrary).
+    B.LIBRARY_MOTION = 'library:';
+    B.libraryMotionGroups = () => {
+        const R=typeof Reactor3D!=='undefined'?Reactor3D:root.Reactor3D,library=R?.motionLibrary?R.motionLibrary():null;
+        if(!library||!Array.isArray(library.POSES))return [];
+        const groups=(library.GROUPS||[]).map(g=>({id:g.id,label:g.label,motions:[]})),byId=new Map(groups.map(g=>[g.id,g]));
+        for(const pose of library.POSES){let group=byId.get(pose.group);if(!group){group={id:pose.group,label:String(pose.group||'Other'),motions:[]};byId.set(pose.group,group);groups.push(group);}group.motions.push({value:B.LIBRARY_MOTION+pose.id,id:pose.id,label:pose.label||pose.id});}
+        return groups.filter(g=>g.motions.length);
+    };
+    B.libraryMotionLabel = value => { const id=String(value||'').startsWith(B.LIBRARY_MOTION)?String(value).slice(B.LIBRARY_MOTION.length):''; if(!id)return ''; for(const g of B.libraryMotionGroups())for(const m of g.motions)if(m.id===id)return m.label; return id; };
     // The kinds a sequence is used as. Phases are no longer separate
     // sequences: an action sequence marks each step with the phase it
     // belongs to, and the phases it provides are exactly the ones a record
@@ -751,6 +763,50 @@
         projection: map.reactor3d?.mode === '3d' || /<3d>/i.test(map.note||'') ? '3d' : '2d',
         camera: { x: map.width / 2 - .5, y: map.height / 2 - .5, z: 0, yaw: 0, pitch: 45, distance: 24 },
         actors: [], enemies: [], eventModes: {} }, copy(previous), { type: 'room', mapId: map.id });
+    /**
+     * A battle laid out on the map where it starts, round a spot (`x`, `y`) facing `d` (2, 4, 6 or 8): the party in a
+     * line across the spot, the enemies `ahead` tiles the way it faces (further and wider apart for big ones: half the
+     * largest `enemySizes` across, and more), each on `ground(x, y)`, and the view from behind the party and a little
+     * to its side, high, over a point nearer the party (`look` of the way). `camera` keeps its mode and field of view.
+     * The game's own for a troop on the map the battle starts on (ReactorBattlePresentation.resolveRoom), and where the
+     * Troops screen starts a place's layout from.
+     */
+    B.HERE = { ahead: 6, actorSpacing: 1.6, enemySpacing: 2.2, side: 0.35, pitch: 50, distance: 16, look: 0.3, clearance: 1.5 };
+    B.hereLayout = ({ x, y, d, actors, enemySizes, ground, camera }) => {
+        const H = B.HERE, at = typeof ground === 'function' ? ground : () => 0;
+        const f = ({ 2: [0, 1], 4: [-1, 0], 6: [1, 0], 8: [0, -1] })[d] || [0, 1], r = [-f[1], f[0]];
+        const largest = Math.max(2, ...(enemySizes || []).map(size => (size > 0 ? size : 2))), ahead = Math.max(H.ahead, largest / 2 + H.ahead - 1);
+        const facing = (dx, dy) => Math.atan2(dx, dy) * 180 / Math.PI;
+        const line = (count, spacing, forward, sign) => Array.from({ length: count }, (_, i) => {
+            const side = (i - (count - 1) / 2) * spacing, px = x + f[0] * forward + r[0] * side, py = y + f[1] * forward + r[1] * side;
+            return { x: px, y: py, z: at(Math.round(px), Math.round(py)), facing: facing(f[0] * sign, f[1] * sign) };
+        });
+        const cx = x + f[0] * ahead * H.look, cy = y + f[1] * ahead * H.look, ox = -f[0] + f[1] * H.side, oy = -f[1] - f[0] * H.side;
+        const kept = camera || {}, cz = at(Math.round(cx), Math.round(cy)) + 1, length = Math.hypot(ox, oy) || 1;
+        // Clear of the ground: a hill behind the party (a road cut through it) hid the whole fight. Steeper, then
+        // nearer, until the line from the view to the fight passes over the ground (CLEARANCE tiles at least).
+        const clear = (pitch, distance) => {
+            const flat = Math.cos(pitch * Math.PI / 180) * distance, rise = Math.sin(pitch * Math.PI / 180) * distance;
+            for (let step = 1; step <= 8; step++) {
+                const t = step / 8, gx = cx + ox / length * flat * t, gy = cy + oy / length * flat * t;
+                if (at(Math.round(gx), Math.round(gy)) > cz + rise * t - H.clearance) return false;
+            }
+            return true;
+        };
+        const far = H.distance + Math.max(0, ahead - H.ahead);
+        let view = null;
+        for (const distance of [far, far * 0.75, far * 0.5]) {
+            for (const pitch of [H.pitch, 60, 70, 80]) if (clear(pitch, distance)) { view = { pitch, distance }; break; }
+            if (view) break;
+        }
+        view = view || { pitch: 80, distance: far * 0.5 };
+        return {
+            actors: line(actors, H.actorSpacing, 0, 1),
+            enemies: line((enemySizes || []).length, Math.max(H.enemySpacing, largest * 0.6), ahead, -1),
+            camera: Object.assign({}, kept, { x: cx, y: cy, z: cz, yaw: Math.atan2(-ox, oy) * 180 / Math.PI,
+                pitch: view.pitch, distance: view.distance, mode: kept.mode || 'cinematic' })
+        };
+    };
     B.facingToward = (from,to) => Math.atan2(to.x-from.x,to.y-from.y)*180/Math.PI;
     // The yaw a Face Direction step turns its battler to: a fixed way, about
     // face, or toward the targets, the home spot or a screen position.

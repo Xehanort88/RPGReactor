@@ -11,29 +11,32 @@ RPG Reactor is an open-source, cross-platform RPG game editor and runtime for RP
 
 Use RPG Reactor to create, edit, playtest, and package 2D RPGs with familiar RPG Maker-style maps, events, database records, plugins, and deployment workflows, without depending on the original RPG Maker runtime or editor.
 
-The latest stable source release is [0.99.8.3](https://github.com/Psychronic-Games/RPGReactor/releases/tag/v0.99.8.3). Read the [release notes](docs/posts/release-notes-0.99.8.2.md) for the changes. Pre-built downloads are published separately at <https://psychronic.itch.io/rpg-reactor>.
+The latest stable source release is [0.99.8.4](https://github.com/Psychronic-Games/RPGReactor/releases/tag/v0.99.8.4). Read the [release notes](docs/posts/release-notes-0.99.8.4.md) for the changes. Pre-built downloads are published separately at <https://psychronic.itch.io/rpg-reactor>.
+
+**RPG Reactor is coming to Steam.** Its store page is live: [RPG Reactor on Steam](https://store.steampowered.com/app/4817110/RPG_Reactor/). If you would like to follow it there, a wishlist is the simplest way to help it reach more game makers.
 
 <table>
 <tr>
-<td width="50%" align="center"><img src="docs/media/releases/0.99.8.3/01-title-screen.jpg" alt="Your own title screen"><br><sub>A title screen built in User Interfaces: a Discord logo fitted inside its box and an Exit Game button that closes the game.</sub></td>
-<td width="50%" align="center"><img src="docs/media/releases/0.99.8.3/02-sound-effect-generator.jpg" alt="Sound Effect Generator, rebuilt"><br><sub>146 sounds to start from, up to four layers, seamless loops, and a picture of the tone over time beside the waveform.</sub></td>
+<td width="50%" align="center"><img src="docs/media/releases/0.99.8.4/01-battle-on-the-map.jpg" alt="Battles on the map"><br><sub>The Psychronic Mascot's troop fought on Open Road: Forest, right where the battle starts, the party and enemies placed on the Troops page.</sub></td>
+<td width="50%" align="center"><img src="docs/media/releases/0.99.8.4/02-stargate-gun.jpg" alt="The Stargate Gun"><br><sub>Open a portal on a wall, a floor or the ceiling and walk, fall or drive through to the other end, even on another map.</sub></td>
 </tr>
 <tr>
-<td width="50%" align="center"><img src="docs/media/releases/0.99.8.3/03-3d-models.jpg" alt="3D Models"><br><sub>Animate a part with a click, place effects that follow it, and undo every change. The monitor arm from the Demo's reactor room.</sub></td>
-<td width="50%" align="center"><img src="docs/media/releases/0.99.8.3/06-flying-up.jpg" alt="Flying up out of the Lake"><br><sub>The Shuttle climbs into the sky above the Lake, the Pass and its road down in the valley below.</sub></td>
+<td width="50%" align="center"><img src="docs/media/releases/0.99.8.4/05-music-generator.jpg" alt="Music Generator"><br><sub>Describe the music or pick a style, generate takes on your own computer, and save a seamless loop to your project.</sub></td>
+<td width="50%" align="center"><img src="docs/media/releases/0.99.8.4/04-change-3d-camera.jpg" alt="Change 3D Camera, with a live preview"><br><sub>Pick a shot of the target, drag to aim, and press Play to watch a sweep or an orbit. Characters stand where the cutscene puts them.</sub></td>
 </tr>
 </table>
 
-## What's new in 0.99.8.3
+## What's new in 0.99.8.4
 
-- **Sound Effect Generator, rebuilt:** 146 sounds to start from, up to four layers, seamless loops, and a picture of the tone over time.
-- **3D Models:** animate a part with a click, effects that follow the part they sit on, Undo for every change, heavy models rebuilt light, and holes filled.
-- **Long coats, skirts and robes swing** on rigged characters, outside the legs, in the wind and in water.
-- **Your own menus:** buttons that exit the game, open a link, play a sound, show or hide panels and copy to the clipboard; a font for any text from your fonts folder.
-- **Saves that survive a crash**, and every event command and Database page checked through to the game.
-- **Contributed** by Xehanort88: the Effekseer preview's pause and frame scrubber, Align to Bottom in the preview, a finer HDR bloom, pop-out windows and smoother 3D battles.
+- **Battles on the map:** a troop can fight right where the battle starts, with the party and enemies placed on the Troops page; vehicle crews fight from their seats.
+- **Music Generator and Voiceover Studio:** two new Forge tools that make music and speech on your own computer.
+- **Cutscene cameras:** Change 3D Camera has a live preview, ready-made shots, sweeps and orbits.
+- **The Stargate Gun and openings between maps:** walk, fall or drive through to the other end, even on another map.
+- **Battle polish:** a shattered-glass transition, battlers that carry their weapons, state auras that play out, and steadier Cinematic Cuts.
+- **Smoother on laptops and integrated graphics**, with shadows and reflections kept on Low quality.
+- **Contributed** by Xehanort88: state animations that play out, effects loaded as a battle opens, and the animation preview's square viewport.
 
-See the [0.99.8.3 notes](docs/posts/release-notes-0.99.8.3.md), the [plugin guide](docs/PLUGIN-DEVELOPMENT.md) and [open items](docs/OPEN-ITEMS.md).
+See the [0.99.8.4 notes](docs/posts/release-notes-0.99.8.4.md), the [plugin guide](docs/PLUGIN-DEVELOPMENT.md) and [open items](docs/OPEN-ITEMS.md).
 
 ## Repository Layout
 
@@ -52,8 +55,8 @@ RPGReactor/
 ## Documentation
 
 - [Editor README](editor/README.md): detailed feature list, source launch steps, project structure, shortcuts, and technical notes.
-- [Latest release notes](docs/posts/release-notes-0.99.8.3.md): features and screenshots for 0.99.8.3.
-- [Previous release notes](docs/posts/release-notes-0.99.7.md): features and fixes in 0.99.7.
+- [Latest release notes](docs/posts/release-notes-0.99.8.4.md): features and screenshots for 0.99.8.4.
+- [Previous release notes](docs/posts/release-notes-0.99.8.3.md): features and fixes in 0.99.8.3.
 - [Changelog](CHANGELOG.md): upcoming development and previous releases.
 - [Current status](docs/STATUS.md): the verified state of the tree, runtime defaults, test results, and open work.
 - [Online worlds](docs/DESIGN-ONLINE.md): using Online Server today, measured capacity and the plan.
@@ -65,6 +68,8 @@ RPGReactor/
 - [Rigging a 3D model](docs/RIGGING-MODELS.md): templates, hand markers, and what the runtime reads.
 - [3D Character Builder](docs/CHARACTER-BUILDER.md): shaping a character and saving it as a rigged model or sprite sheet.
 - [3D Prop Builder](docs/PROP-BUILDER.md): props, weapons, wearables, furniture and vehicles saved as models.
+- [Voiceover Studio](docs/VOICEOVER-STUDIO.md): spoken lines from text, a microphone or a file, made into any voice.
+- [Music Generator](docs/MUSIC-GENERATOR.md): game music from a description, made on your computer.
 - [Media surface guide](docs/MEDIA-SURFACES.md): image/video placement, transforms, proportions, and legacy command support.
 - [Custom user interfaces design](docs/DESIGN-USER-INTERFACES.md): the User Interfaces database section, its runtime, how it stays invisible to RPG Maker, twelve opt-in stock-scene replacements, the Battle HUD, and what stays stock.
 - [3D worlds design](docs/DESIGN-3D-WORLDS.md): the tileset-class and facing model behind HD-2D maps, with its phasing table marked to what shipped.
@@ -97,6 +102,7 @@ RPGReactor/
   - **Character Creation**: let players choose an actor or build their own 3D character inside the game, single player or online, with the same tools and catalog. See the [guide](docs/DESIGN-ONLINE.md#using-it-today).
   - **3D Prop Builder**: build flags, props made from pictures, weapons, wearables, containers, furniture and vehicles, and save them as 3D models. See the [guide](docs/PROP-BUILDER.md).
   - **Sound Effect Generator**: procedural sfxr-style sound design on Web Audio, baked to WAV, OGG or MP3 in the project's `audio/se/`. 29 archetypes across RPG SFX and tuned instruments, six waveforms including a physically modelled Karplus-Strong pluck, 27 parameters, live waveform/envelope/pitch visualizers, and a 16-step sequencer for jingles and stingers.
+  - **Voiceover Studio**: speak a line with text to speech (28 English voices, on your computer), record it from a microphone or open a sound file, and make it any voice: pitch and size apart, speed, expression, breath, growl, metal, radio, chorus, echo and room. Saved to the project, anywhere on disk, or kept as a voice to reuse and share on the Workshop. See the [guide](docs/VOICEOVER-STUDIO.md).
 - **Build & deploy**: one-click isolated playtests; cross-platform game packaging for Windows, macOS, Linux, and Web, where a Web build can pack its files into a few zip archives read on demand, for hosts that limit file count and size; optional Linux AppImages for games and the editor; configurable NW.js releases and runtime locales; optional staged PNG/audio optimization; a Don't bundle unused files option that leaves out the files a game never uses, plugins and playtests included; and an editor distribution builder with SHA-256 checksums. Eligible full desktop packages default to an exact-NW.js-version H.264/AAC codec overlay verified by a trusted archive hash plus extracted-binary validation; users can disable it, and Web/Minimal packages never include it. Every overlay carries machine-readable provenance, recorded archive/binary hashes, the complete LGPL text, corresponding-source/build references, and a patent notice.
 - **Source-audited 18-language localization** across editor-generated interface text, with locale-key and placeholder validation, Arabic right-to-left direction, and project-authored game content deliberately left untouched; plus a theme system with multiple color palettes in light and dark modes.
 
@@ -181,7 +187,7 @@ npm test               # every test, as CI runs it
 
 Every run keeps each pass as it happens, so an interrupted `test:changed` or `test:whole` resumes where it stopped. The same tests run on a working machine and on CI. Tests use small default pictures (`tests/helpers/small-pictures.cjs`, which the npm scripts load and a bare `node --test` run does not); a test that judges pixels asks for its size explicitly. Sweeps use `tests/helpers/coverage.cjs`: every value, paired rather than multiplied; `RR_TEST_EXHAUSTIVE=1` walks every combination.
 
-GitHub Actions runs syntax checks, the full Node suite, dependency audit, patch hygiene, and clean-checkout checks. The suite covers editor data round trips, runtime compatibility, rendering contracts, save safety, localization, generators, deployment, and release infrastructure. On 2026-12-07, before the 0.99.8.3 cut, local validation completed with **10899 passing tests**, 12 skipped and no failures. A separate CI GUI job runs the Web persistence smoke and five NW.js smokes (save, interaction order, keyboard, menus, event double-click); the other smokes in `editor/tests/smoke` are local gates. See [current status](docs/STATUS.md) for verification limits and [the release checklist](docs/RELEASE-CHECKLIST.md) for the release steps.
+GitHub Actions runs syntax checks, the full Node suite, dependency audit, patch hygiene, and clean-checkout checks. The suite covers editor data round trips, runtime compatibility, rendering contracts, save safety, localization, generators, deployment, and release infrastructure. On 2026-12-14, before the 0.99.8.4 cut, local validation completed with **11234 passing tests**, 12 skipped and no failures. A separate CI GUI job runs the Web persistence smoke and five NW.js smokes (save, interaction order, keyboard, menus, event double-click); the other smokes in `editor/tests/smoke` are local gates. See [current status](docs/STATUS.md) for verification limits and [the release checklist](docs/RELEASE-CHECKLIST.md) for the release steps.
 
 ## Trusted Projects
 

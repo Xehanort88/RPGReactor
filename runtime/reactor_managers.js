@@ -1574,6 +1574,9 @@ function EffectManager() {
 EffectManager._cache = {};
 EffectManager._errorUrls = [];
 EffectManager._softLoadErrors = new Map();
+// Effects whose HDR sidecar has been followed this map, and the sidecars still being read (name -> deadline).
+EffectManager._hdrFollowed = new Set();
+EffectManager._hdrReads = new Map();
 
 EffectManager.load = function(filename, onError) {
     if (filename) {
@@ -1615,6 +1618,9 @@ EffectManager.clear = function() {
     }
     this._cache = {};
     this._softLoadErrors.clear();
+    // The HDR extras are followed again for the next map: its effects are loaded anew.
+    this._hdrFollowed.clear();
+    this._hdrReads.clear();
     // The in-scene layer's effects go once the next map has named its own
     // (preloadMap): what both maps play stays loaded.
     this._sceneEffectsStale = true;
@@ -1654,6 +1660,11 @@ EffectManager.isReady = function() {
     this.checkErrors();
     const layer = this.sceneLayer();
     if (layer && !layer.isReady()) return false;
+    // An HDR sidecar still being read names effects not loading yet (preloadHdrExtras): up to PRELOAD_WAIT_MS.
+    if (this._hdrReads.size) {
+        const now = performance.now();
+        for (const deadline of this._hdrReads.values()) if (now < deadline) return false;
+    }
     for (const url in this._cache) {
         const effect = this._cache[url];
         if (!effect.isLoaded) {
@@ -1738,11 +1749,122 @@ EffectManager.mapAnimationIds = function(mapData) {
 };
 
 /**
+ * The effects a battle can play, loaded while its scene opens: the scene
+ * waits for them (`isReady`) behind the battle's start, as a map's scene waits
+ * for `preloadMap`. Unlike the map's guess, the battle is known: each battle
+ * member's attack, guard and every skill, the items the party can use in
+ * battle, the attacks and actions of every enemy in the troop (those that
+ * appear halfway included), and the Show Animation and Show Battle Animation
+ * commands of the troop's battle events. What the map loaded already is not
+ * loaded again. `preloadWithBattle = false` loads each effect when it is
+ * first played.
+ */
+EffectManager.preloadWithBattle = true;
+EffectManager.preloadBattle = function() {
+    if (!this.preloadWithBattle || !Graphics.effekseer) return 0;
+    const names = new Set();
+    for (const id of this.battleAnimationIds()) {
+        const animation = typeof $dataAnimations !== "undefined" && $dataAnimations ? $dataAnimations[id] : null;
+        if (animation && animation.effectName) names.add(animation.effectName);
+    }
+    let started = 0;
+    for (const name of names) if (this.preload(name)) started++;
+    return started;
+};
+
+/** The animations the battle about to start can show: see `preloadBattle`. */
+EffectManager.battleAnimationIds = function() {
+    const ids = new Set();
+    if (typeof $dataSkills === "undefined" || !$dataSkills) return ids;
+    // An action's animation; -1 is the subject's normal attack: an actor's weapons, an enemy's weapon.
+    const add = (item, subject) => {
+        if (!item) return;
+        if (item.animationId > 0) ids.add(item.animationId);
+        else if (item.animationId < 0 && subject) {
+            if (subject.attackAnimationId1) ids.add(subject.attackAnimationId1());
+            if (subject.attackAnimationId2) ids.add(subject.attackAnimationId2());
+            if (subject.rrWeaponAnimationId) ids.add(subject.rrWeaponAnimationId());
+        }
+    };
+    const party = typeof $gameParty !== "undefined" ? $gameParty : null;
+    if (party && party.battleMembers) {
+        for (const actor of party.battleMembers()) {
+            if (!actor) continue;
+            add($dataSkills[actor.attackSkillId()], actor);
+            add($dataSkills[actor.guardSkillId()], actor);
+            for (const skill of actor.skills ? actor.skills() : []) add(skill, actor);
+        }
+        const leader = party.leader ? party.leader() : null;
+        for (const item of party.items ? party.items() : []) {
+            if (item && (item.occasion === 0 || item.occasion === 1)) add(item, leader);
+        }
+    }
+    const troop = typeof $gameTroop !== "undefined" ? $gameTroop : null;
+    if (troop && troop.members) {
+        for (const enemy of troop.members()) {
+            const data = enemy && enemy.enemy ? enemy.enemy() : null;
+            if (!data) continue;
+            add($dataSkills[enemy.attackSkillId()], enemy);
+            for (const action of data.actions || []) add($dataSkills[action.skillId], enemy);
+        }
+        const record = troop.troop ? troop.troop() : null;
+        for (const page of (record && record.pages) || []) {
+            for (const command of (page && page.list) || []) {
+                if (command && (command.code === 212 || command.code === 337)) ids.add(command.parameters[1]);
+            }
+        }
+    }
+    ids.delete(0); ids.delete(-1);
+    return ids;
+};
+
+/**
  * One effect loaded ahead of its first play; false when it is loaded or
  * loading already. One let go that loads after all is released, unless it
- * is the cached one by then.
+ * is the cached one by then. An HDR effect brings the effects its sidecar
+ * names (`preloadHdrExtras`).
  */
 EffectManager.preload = function(filename) {
+    const started = this.preloadFile(filename);
+    this.preloadHdrExtras(filename);
+    return started;
+};
+
+/**
+ * An HDR effect plays with two effects its animation does not name: the
+ * companion it draws with and the fallback twin that plays where HDR cannot
+ * run (ReactorHdrOverlay). The overlay reads the sidecar and loads them when
+ * the effect is first cast, and the cast waits for them: an effect preloaded
+ * without them still stopped the game for the companion's load. The sidecar
+ * is read now, through the overlay's own cache (the cast does not read it
+ * again), and both are preloaded; the scene waits for the read up to
+ * PRELOAD_WAIT_MS. An effect already loaded is still followed once a map:
+ * its extras may not be.
+ */
+EffectManager.preloadHdrExtras = function(filename) {
+    const hdr = globalThis.ReactorHdrOverlay;
+    if (!filename || !Graphics.effekseer || !hdr || typeof hdr.request !== "function") return;
+    if (this._hdrFollowed.has(filename)) return;
+    this._hdrFollowed.add(filename);
+    let entry = null;
+    try { entry = hdr.request(filename); } catch (error) { return; }
+    if (!entry) return;
+    const follow = () => {
+        const sidecar = entry.sidecar;
+        if (!sidecar) return;
+        const folder = filename.slice(0, filename.lastIndexOf("/") + 1);
+        for (const other of [sidecar.companion, sidecar.fallback]) {
+            // As the overlay resolves them: a bare name is beside the effect, one with "/" is under effects/.
+            if (typeof other === "string" && other) this.preload(other.includes("/") ? other : folder + other);
+        }
+    };
+    if (entry.ready) { follow(); return; }
+    if (!entry.promise || typeof entry.promise.then !== "function") return;
+    this._hdrReads.set(filename, performance.now() + this.PRELOAD_WAIT_MS);
+    entry.promise.then(follow).catch(() => {}).then(() => { this._hdrReads.delete(filename); });
+};
+
+EffectManager.preloadFile = function(filename) {
     // Screen animations play inside PIXI's scene: load there, not into the overlay's context.
     const layer = this.sceneLayer();
     if (layer) return layer.preload(filename);
@@ -2071,6 +2193,13 @@ AudioManager.rollSePitch = function(range) {
 // nothing. Otherwise it returns a *fresh* object: the pool entries are live
 // $dataSystem/$dataAnimations objects, and writing a rolled pitch back into one
 // would persist it on the editor's next save.
+// How a slot with more than one sound plays them (`variantPlay`, owner 2026-12-13: two sounds wanted at once for
+// Battle Start): "random" (absent: one of them at random each time, as before), "turns" (each in turn, from the
+// first: the count is kept per slot object while the game runs), "together" (all of them at once, layered).
+AudioManager.seVariantPlay = function(se) {
+    return se && (se.variantPlay === "turns" || se.variantPlay === "together") ? se.variantPlay : "random";
+};
+
 AudioManager.resolveSeVariant = function(se) {
     if (!se || (!se.variants && !se.pitchRandom)) {
         return se;
@@ -2079,9 +2208,17 @@ AudioManager.resolveSeVariant = function(se) {
     if (pool.length === 0) {
         return se;
     }
-    const picked = pool.length === 1
-        ? pool[0]
-        : pool[Math.floor(Math.random() * pool.length)];
+    let picked;
+    if (pool.length === 1) {
+        picked = pool[0];
+    } else if (this.seVariantPlay(se) === "turns") {
+        this._seTurns = this._seTurns || new WeakMap();
+        const turn = this._seTurns.get(se) || 0;
+        picked = pool[turn % pool.length];
+        this._seTurns.set(se, turn + 1);
+    } else {
+        picked = pool[Math.floor(Math.random() * pool.length)];
+    }
     const pitch = this.rollSePitch(se.pitchRandom);
     // Nothing to vary: one take and no usable range. Returning the SE itself
     // keeps a cleared pitch control indistinguishable from never having set
@@ -2097,9 +2234,27 @@ AudioManager.resolveSeVariant = function(se) {
     };
 };
 
+// The sounds to play for `se`: every take of a slot set to play together (each its own pitch from the range), else
+// the one resolveSeVariant picks.
+AudioManager.resolveSeTakes = function(se) {
+    if (se && this.seVariantPlay(se) === "together") {
+        const pool = this.seVariantPool(se);
+        if (pool.length > 1) {
+            return pool.map(take => {
+                const pitch = this.rollSePitch(se.pitchRandom);
+                return { name: take.name, volume: take.volume, pitch: pitch === null ? take.pitch : pitch, pan: take.pan };
+            });
+        }
+    }
+    return [this.resolveSeVariant(se)];
+};
+
 AudioManager.playSe = function(se) {
-    se = this.resolveSeVariant(se);
-    if (se.name) {
+    for (const take of this.resolveSeTakes(se)) this.playOneSe(take);
+};
+
+AudioManager.playOneSe = function(se) {
+    if (se && se.name) {
         if (this.isMissingLocalSe(se.name)) return;
         // [Note] Do not play the same sound in the same frame.
         const latestBuffers = this._seBuffers.filter(
@@ -2162,8 +2317,11 @@ AudioManager.stopSe = function() {
 };
 
 AudioManager.playStaticSe = function(se) {
-    se = this.resolveSeVariant(se);
-    if (se.name) {
+    for (const take of this.resolveSeTakes(se)) this.playOneStaticSe(take);
+};
+
+AudioManager.playOneStaticSe = function(se) {
+    if (se && se.name) {
         this.loadStaticSe(se);
         for (const buffer of this._staticBuffers) {
             if (buffer.name === se.name) {
@@ -4995,6 +5153,12 @@ BattleManager.checkTpbInputClose = function() {
 };
 
 BattleManager.checkTpbInputOpen = function() {
+    // Time Progress (Wait): the next actor's commands open once the action under way has played out, its return home
+    // included. They opened mid-attack whenever two turns came close on the timeline (owner, 2026-12-13: 4 of 16 in
+    // troop 9's battle). Active keeps the engine's way: choosing while others act is what it is for.
+    if (!this.isActiveTpb() && this.isTpbActionPlaying()) {
+        return;
+    }
     if (this.isPartyTpbInputtable()) {
         if (this._tpbNeedsPartyCommand) {
             this._inputting = true;
@@ -5003,6 +5167,11 @@ BattleManager.checkTpbInputOpen = function() {
             this.selectNextCommand();
         }
     }
+};
+
+// Whether a battler's action is still playing: its phase, a battler still acting, or what it shows still busy.
+BattleManager.isTpbActionPlaying = function() {
+    return this._phase === "action" || !!this._subject || this.isBusy();
 };
 
 BattleManager.isPartyTpbInputtable = function() {
@@ -5683,12 +5852,121 @@ PluginManager.loadScript = function(filename) {
     const url = this.makeUrl(filename);
     const script = document.createElement("script");
     script.type = "text/javascript";
-    script.src = url;
+    script.src = this.ownThree.scriptUrl(url) || url;
     script.async = false;
     script.defer = true;
     script.onerror = this.onError.bind(this);
     script._url = url;
+    // Run before the next plugin does: the map painting methods this one changed are its own (Tilemap.ChunkPaint.note).
+    script.addEventListener("load", () => {
+        const paint = typeof Tilemap !== "undefined" && Tilemap.ChunkPaint;
+        if (paint && paint.note) paint.note(paint.scriptName(url));
+    });
     document.body.appendChild(script);
+};
+
+/**
+ * A plugin that brings its own three.js, and the engine's, side by side.
+ *
+ * An MZ plugin may load a three.js of its own into the global THREE: Sang Hendrix's 3D Light and Shadow loads
+ * r149 from js/libs/three.min.js. The engine's 3D needs its own r187, and where the plugin's copy came first the
+ * engine took it for its own and drew with it: a placed model threw "initRenderTarget is not a function" every
+ * frame and the map stayed black (Opti_Prime on itch.io, 2026-12-09). Neither runs on the other's release, so
+ * each has its own: the global THREE is only ever the engine's, and a plugin that loads a three.js runs inside a
+ * scope where THREE, and window.THREE, are the copy it loaded (the engine's until it has loaded one).
+ *
+ * Such a plugin is found by its source: it names THREE and a three.js file. It is then run from a copy of its
+ * source wrapped in `with`, which keeps it in its place in the plugin order; `let`, `const` and `class` at its
+ * top level are its own, and `document.currentScript.src` is the copy's address. Every other plugin is loaded
+ * as before, and a project without such a plugin keeps the plain global THREE.
+ */
+PluginManager.ownThree = {
+    LOADS_THREE: /three(?:\.min|\.module)?\.js|three\.min\.|three@\d/i,
+    USES_THREE: /\bTHREE\b/,
+    engine: undefined,
+    plugin: undefined,
+    installed: false,
+    _scope: null,
+
+    /** The address to load the plugin at `url` from: a wrapped copy, or null to load it as it is. */
+    scriptUrl(url) {
+        if (typeof XMLHttpRequest === "undefined" || typeof Blob === "undefined" || typeof URL === "undefined") return null;
+        const source = this.readSource(url);
+        if (!source || !this.USES_THREE.test(source) || !this.LOADS_THREE.test(source)) return null;
+        this.install();
+        const named = new URL(url, document.baseURI).href;
+        const text = "with (PluginManager.ownThree.scope()) {\n" + source + "\n}\n//# sourceURL=" + named + "\n";
+        return URL.createObjectURL(new Blob([text], { type: "text/javascript" }));
+    },
+
+    readSource(url) {
+        try {
+            const xhr = new XMLHttpRequest();
+            xhr.open("GET", url, false);
+            xhr.overrideMimeType("text/plain");
+            xhr.send();
+            return xhr.status === 200 || (xhr.status === 0 && xhr.responseText) ? xhr.responseText : null;
+        } catch (error) {
+            return null;
+        }
+    },
+
+    /** The global THREE from here on: the engine's copy, whatever else a script writes there. */
+    install() {
+        if (this.installed) return;
+        this.installed = true;
+        const held = globalThis.THREE;
+        if (held) {
+            const engine = typeof Reactor3D !== "undefined" && String(held.REVISION) === Reactor3D.THREE_REVISION;
+            if (engine) this.engine = held;
+            else this.plugin = held;
+        }
+        Object.defineProperty(globalThis, "THREE", {
+            configurable: true,
+            enumerable: false,
+            get: () => this.engine,
+            set: value => {
+                // The engine's three.js is loaded by a script Reactor3D.ensureLoaded marks; anything else is a plugin's.
+                const script = typeof document !== "undefined" ? document.currentScript : null;
+                if (script && script._rrThree) this.engine = value;
+                else this.plugin = value;
+            }
+        });
+    },
+
+    /** The THREE a plugin sees: the copy it loaded, or the engine's while it has none. */
+    forPlugins() {
+        return this.plugin || this.engine;
+    },
+
+    /** What a wrapped plugin's own names resolve through first: THREE, and window by the names it is known by. */
+    scope() {
+        if (this._scope) return this._scope;
+        const own = this, bound = new WeakMap();
+        const view = new Proxy(window, {
+            get(target, key) {
+                if (key === "THREE") return own.forPlugins();
+                const value = Reflect.get(target, key);
+                // A built-in such as window.open or addEventListener needs the window as `this`, not this view.
+                if (typeof value !== "function" || value.prototype) return value;
+                if (!bound.has(value)) bound.set(value, value.bind(target));
+                return bound.get(value);
+            },
+            set(target, key, value) {
+                if (key === "THREE") own.plugin = value;
+                else Reflect.set(target, key, value);
+                return true;
+            },
+            has(target, key) {
+                return key === "THREE" || Reflect.has(target, key);
+            }
+        });
+        const scope = Object.create(null);
+        Object.defineProperty(scope, "THREE", { get: () => own.forPlugins(), set: value => { own.plugin = value; } });
+        for (const name of ["window", "self", "globalThis"]) Object.defineProperty(scope, name, { value: view });
+        this._scope = scope;
+        return scope;
+    }
 };
 
 PluginManager.onError = function(e) {
