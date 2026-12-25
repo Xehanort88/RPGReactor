@@ -119,6 +119,15 @@ Reactor3D.characterGround = function(mapData, character) {
     let y = (Number.isFinite(character._realY) ? character._realY : character.y || 0) + 0.5;
     // The point of a diagonal step that floors into neither of its two cells is read in one of them.
     if (physics && physics.groundPoint) { const point = physics.groundPoint(character); if (Number.isFinite(point[0]) && Number.isFinite(point[1])) { x = point[0]; y = point[1]; } }
+    const piecesRef = mapData && mapData.reactor3d ? mapData.reactor3d.pieces : null;
+    const terrainRef = mapData && mapData.reactor3d ? mapData.reactor3d.terrain : null;
+    const elevRef = mapData && mapData.reactor3d ? mapData.reactor3d.elevation : null;
+    const cache = character._rrGroundCache;
+    if (cache && cache.map === mapData && cache.pieces === piecesRef && cache.terrain === terrainRef && cache.elev === elevRef
+        && cache.x === x && cache.y === y && cache.near === near) {
+        character._reactorGround = cache.ground;
+        return cache.ground;
+    }
     let ground = this.groundHeightAt(mapData, x, y, near);
     // A diagonal step passes over the corner cell between its two cells; beside
     // a doorway that corner is a wall, whose stack reads as its top, and the
@@ -130,6 +139,8 @@ Reactor3D.characterGround = function(mapData, character) {
         ground = this.groundHeightAt(mapData, character.x + 0.5, character.y + 0.5, near);
     }
     character._reactorGround = ground;
+    if (cache) { cache.map = mapData; cache.pieces = piecesRef; cache.terrain = terrainRef; cache.elev = elevRef; cache.x = x; cache.y = y; cache.near = near; cache.ground = ground; }
+    else { try { Object.defineProperty(character, "_rrGroundCache", { value: { map: mapData, pieces: piecesRef, terrain: terrainRef, elev: elevRef, x, y, near, ground }, enumerable: false, configurable: true, writable: true }); } catch (e) {} }
     return ground;
 };
 
@@ -631,6 +642,90 @@ Reactor3D.normalizePiece = function(raw, mapData) {
  * array: the editor writes a new array on every change, so an edit is a
  * new index and a frame's many ground lookups share one.
  */
+/**
+ * Incrementally builds the same cell index as `pieceIndex(mapData)` across `budgetMs` slices so
+ * staging a huge neighbor map (14,000+ pieces) never stalls a frame by 30-50 ms. Returns true once
+ * the index is ready and cached in `_pieceIndexMemo`.
+ */
+Reactor3D.stepPieceIndex = function(mapData, budgetMs) {
+    const sidecar = mapData && mapData.reactor3d;
+    const raw = sidecar && sidecar.pieces;
+    if (!Array.isArray(raw) || !raw.length) return true;
+    const memo = this._pieceIndexMemo || (this._pieceIndexMemo = new WeakMap());
+    if (memo.has(raw)) return true;
+    const wipMap = this._pieceIndexWip || (this._pieceIndexWip = new WeakMap());
+    let wip = wipMap.get(raw);
+    if (!wip) {
+        wip = { idx: 0, phase: 0, cells: new Map(), list: [], rocks: [], footprints: new Map(), rockIdx: 0, rockCols: null, sortKeys: null, sortIdx: 0, groups: new Map(), groupIdx: 0 };
+        wipMap.set(raw, wip);
+    }
+    const clock = () => (typeof performance !== "undefined" ? performance.now() : Date.now());
+    const start = clock(), limit = budgetMs > 0 ? budgetMs : 2.5;
+    if (wip.phase === 0) {
+        const len = raw.length;
+        while (wip.idx < len) {
+            const end = Math.min(len, wip.idx + 128);
+            for (let i = wip.idx; i < end; i++) {
+                const piece = this.normalizePiece(raw[i], mapData);
+                if (!piece) continue;
+                wip.list.push(piece);
+                if (piece.kind === "rock") { wip.rocks.push(piece); continue; }
+                const fp = this.pieceFootprint(piece);
+                if (piece.group && this.isShapeKind(piece.kind)) wip.footprints.set(piece, fp);
+                for (const [fx, fy] of fp) {
+                    const key = fy * 65536 + fx;
+                    let stack = wip.cells.get(key);
+                    if (!stack) wip.cells.set(key, stack = []);
+                    stack.push(fx === piece.x && fy === piece.y ? piece : Object.assign({}, piece, { x: fx, y: fy, standIn: true, anchor: [piece.x, piece.y] }));
+                }
+            }
+            wip.idx = end;
+            if (wip.idx < len && clock() - start >= limit) return false;
+        }
+        wip.phase = 1;
+        if (clock() - start >= limit) return false;
+    }
+    if (wip.phase === 1) {
+        if (wip.rocks.length) {
+            if (!wip.rockCols) wip.rockCols = this.rockColumns(mapData, wip.rocks);
+            const cols = wip.rockCols, clen = cols.length;
+            while (wip.rockIdx < clen) {
+                const end = Math.min(clen, wip.rockIdx + 512);
+                for (let i = wip.rockIdx; i < end; i++) {
+                    const column = cols[i];
+                    const key = column.y * 65536 + column.x;
+                    let stack = wip.cells.get(key);
+                    if (!stack) wip.cells.set(key, stack = []);
+                    stack.push(Object.assign({}, column.piece, { x: column.x, y: column.y, z: column.z, rockTop: column.top, standIn: true, anchor: [column.piece.x, column.piece.y] }));
+                }
+                wip.rockIdx = end;
+                if (wip.rockIdx < clen && clock() - start >= limit) return false;
+            }
+        }
+        wip.phase = 2;
+        if (clock() - start >= limit) return false;
+    }
+    if (wip.phase === 2) {
+        for (const stack of wip.cells.values()) if (stack.length > 1) stack.sort((a, b) => a.z - b.z);
+        for (const piece of wip.list) {
+            if (!piece.group) continue;
+            const box = wip.groups.get(piece.group) || { x0: Infinity, y0: Infinity, x1: -Infinity, y1: -Infinity };
+            const fp = this.isShapeKind(piece.kind) ? (wip.footprints.get(piece) || this.pieceFootprint(piece)) : null;
+            if (fp) {
+                for (const [fx, fy] of fp) {
+                    box.x0 = Math.min(box.x0, fx); box.y0 = Math.min(box.y0, fy); box.x1 = Math.max(box.x1, fx); box.y1 = Math.max(box.y1, fy);
+                }
+            } else {
+                box.x0 = Math.min(box.x0, piece.x); box.y0 = Math.min(box.y0, piece.y); box.x1 = Math.max(box.x1, piece.x); box.y1 = Math.max(box.y1, piece.y);
+            }
+            wip.groups.set(piece.group, box);
+        }
+        memo.set(raw, { list: wip.list, cells: wip.cells, groups: wip.groups });
+        wipMap.delete(raw);
+    }
+    return true;
+};
+
 Reactor3D.pieceIndex = function(mapData) {
     const sidecar = mapData && mapData.reactor3d;
     const raw = sidecar && sidecar.pieces;
@@ -641,6 +736,7 @@ Reactor3D.pieceIndex = function(mapData) {
     const cells = new Map();
     const list = [];
     const rocks = [];
+    const footprints = new Map();
     for (const entry of raw) {
         const piece = this.normalizePiece(entry, mapData);
         if (!piece) continue;
@@ -649,7 +745,9 @@ Reactor3D.pieceIndex = function(mapData) {
         if (piece.kind === "rock") { rocks.push(piece); continue; }
         // A shape stands on every cell of its footprint: the cell rule sees a
         // stand-in there of the shape's height, so nothing walks into a tower.
-        for (const [fx, fy] of this.pieceFootprint(piece)) {
+        const fp = this.pieceFootprint(piece);
+        if (piece.group && this.isShapeKind(piece.kind)) footprints.set(piece, fp);
+        for (const [fx, fy] of fp) {
             const key = fy * 65536 + fx;
             let stack = cells.get(key);
             if (!stack) cells.set(key, stack = []);
@@ -673,8 +771,13 @@ Reactor3D.pieceIndex = function(mapData) {
         if (!piece.group) continue;
         const box = groups.get(piece.group) || { x0: Infinity, y0: Infinity, x1: -Infinity, y1: -Infinity };
         // A shape reaches past its own cell (a roof's eaves hang a tile beyond the walls): its whole footprint counts.
-        for (const [fx, fy] of this.isShapeKind(piece.kind) ? this.pieceFootprint(piece) : [[piece.x, piece.y]]) {
-            box.x0 = Math.min(box.x0, fx); box.y0 = Math.min(box.y0, fy); box.x1 = Math.max(box.x1, fx); box.y1 = Math.max(box.y1, fy);
+        const fp = this.isShapeKind(piece.kind) ? (footprints.get(piece) || this.pieceFootprint(piece)) : null;
+        if (fp) {
+            for (const [fx, fy] of fp) {
+                box.x0 = Math.min(box.x0, fx); box.y0 = Math.min(box.y0, fy); box.x1 = Math.max(box.x1, fx); box.y1 = Math.max(box.y1, fy);
+            }
+        } else {
+            box.x0 = Math.min(box.x0, piece.x); box.y0 = Math.min(box.y0, piece.y); box.x1 = Math.max(box.x1, piece.x); box.y1 = Math.max(box.y1, piece.y);
         }
         groups.set(piece.group, box);
     }
@@ -907,32 +1010,34 @@ Reactor3D.pieceSurfaceAt = function(mapData, wx, wz, near, base) {
     // A shape is drawn from one base, its own cell's ground: over rising ground its top is
     // read from there, not from each cell it covers (a ramp laid on a hill was a wall).
     const cellBase = Number.isFinite(base) ? base : null;
-    const shapeTop = piece => {
-        const top = this.pieceTop(piece, u, v);
-        if (cellBase === null || !this.isShapeKind(piece.kind)) return top;
-        const anchor = Array.isArray(piece.anchor) ? piece.anchor : [piece.x, piece.y];
-        return top + this.pieceBaseAt(mapData, anchor[0], anchor[1]) - cellBase;
-    };
-    // A shape's foot over this cell: its `z` is above its anchor cell's ground, so a deck laid from
-    // one bank stands lower over a higher bank (a rock's columns already carry their own cell's foot).
-    const shapeFoot = piece => {
-        if (cellBase === null || !this.isShapeKind(piece.kind) || Number.isFinite(piece.rockTop)) return piece.z;
-        const anchor = Array.isArray(piece.anchor) ? piece.anchor : [piece.x, piece.y];
-        return piece.z + this.pieceBaseAt(mapData, anchor[0], anchor[1]) - cellBase;
-    };
-    for (const piece of stack) {
+    for (let i = 0, len = stack.length; i < len; i++) {
+        const piece = stack[i];
         // A ladder is climbed, never stood on.
         if (piece.kind === "ladder") continue;
-        const foot = shapeFoot(piece);
+        const hasShapeBase = cellBase !== null && this.isShapeKind(piece.kind);
+        let anchorDelta = 0;
+        if (hasShapeBase) {
+            const anchor = Array.isArray(piece.anchor) ? piece.anchor : null;
+            anchorDelta = this.pieceBaseAt(mapData, anchor ? anchor[0] : piece.x, anchor ? anchor[1] : piece.y) - cellBase;
+        }
+        // A shape's foot over this cell: its `z` is above its anchor cell's ground, so a deck laid from
+        // one bank stands lower over a higher bank (a rock's columns already carry their own cell's foot).
+        const foot = (hasShapeBase && !Number.isFinite(piece.rockTop)) ? piece.z + anchorDelta : piece.z;
         if (foot > surface + reach) {
             // A rock overhead (an arch, a ledge) is a mass, not a slab: only one already up near its
             // top stands on it; anyone else walks under it.
-            const upper = piece.kind === "rock" && Number.isFinite(piece.rockTop) ? shapeTop(piece) : foot;
+            let topVal = NaN;
+            let upper = foot;
+            if (piece.kind === "rock" && Number.isFinite(piece.rockTop)) {
+                topVal = this.pieceTop(piece, u, v) + anchorDelta;
+                upper = topVal;
+            }
             if (standing + reach < upper) break;
-            surface = Math.max(0, shapeTop(piece));
+            if (topVal !== topVal) topVal = this.pieceTop(piece, u, v) + anchorDelta;
+            surface = topVal > 0 ? topVal : 0;
             continue;
         }
-        const height = shapeTop(piece);
+        const height = this.pieceTop(piece, u, v) + anchorDelta;
         if (height > surface) surface = height;
     }
     return surface;
@@ -1659,7 +1764,20 @@ Reactor3D.emitPiece = function(piece, base, out, hidden) {
     // A box may carry its own colour over the material (a shutter's paint, a flower): [r, g, b], 0-1; else the piece's tint.
     const own = piece.tint ? [1, 3, 5].map(i => parseInt(piece.tint.slice(i, i + 2), 16) / 255) : null;
     let tint = null;
-    const tri = (a, b, c) => {
+    // World-space UVs give narrow fence rails and posts only a sliver of
+    // the image. Map the whole material onto each face so its pattern shows.
+    const fenceUv = piece.kind === "fence" ? [[0, 0], [1, 0], [1, 1], [0, 1]] : null;
+    const pushVert = (p, nx, ny, nz, shade, ay, ax, az, uv) => {
+        out.positions.push(p[0], p[1], p[2]);
+        if (out.normals) out.normals.push(nx, ny, nz);
+        if (uv) out.uvs.push(uv[0], uv[1]);
+        else if (ay >= ax && ay >= az) out.uvs.push(p[0], p[2]);
+        else if (ax >= az) out.uvs.push(p[2], p[1]);
+        else out.uvs.push(p[0], p[1]);
+        if (tint) out.colors.push(shade * tint[0], shade * tint[1], shade * tint[2]);
+        else out.colors.push(shade, shade, shade);
+    };
+    const tri = (a, b, c, uvA, uvB, uvC) => {
         const ux = b[0] - a[0], uy = b[1] - a[1], uz = b[2] - a[2];
         const vx = c[0] - a[0], vy = c[1] - a[1], vz = c[2] - a[2];
         let nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
@@ -1667,16 +1785,38 @@ Reactor3D.emitPiece = function(piece, base, out, hidden) {
         nx /= length; ny /= length; nz /= length;
         const shade = shadeFor(nx, ny, nz);
         const ax = Math.abs(nx), ay = Math.abs(ny), az = Math.abs(nz);
-        for (const p of [a, b, c]) {
-            out.positions.push(p[0], p[1], p[2]);
-            if (ay >= ax && ay >= az) out.uvs.push(p[0], p[2]);
-            else if (ax >= az) out.uvs.push(p[2], p[1]);
-            else out.uvs.push(p[0], p[1]);
-            if (tint) out.colors.push(shade * tint[0], shade * tint[1], shade * tint[2]);
-            else out.colors.push(shade, shade, shade);
-        }
+        const v0 = out.indices ? out.positions.length / 3 : 0;
+        pushVert(a, nx, ny, nz, shade, ay, ax, az, uvA);
+        pushVert(b, nx, ny, nz, shade, ay, ax, az, uvB);
+        pushVert(c, nx, ny, nz, shade, ay, ax, az, uvC);
+        if (out.indices) out.indices.push(v0, v0 + 1, v0 + 2);
     };
-    const quad = (a, b, c, d) => { tri(a, b, c); tri(a, c, d); };
+    const quad = (a, b, c, d) => {
+        if (!out.indices) {
+            tri(a, b, c, fenceUv?.[0], fenceUv?.[1], fenceUv?.[2]);
+            tri(a, c, d, fenceUv?.[0], fenceUv?.[2], fenceUv?.[3]);
+            return;
+        }
+        let ux = b[0] - a[0], uy = b[1] - a[1], uz = b[2] - a[2];
+        let vx = c[0] - a[0], vy = c[1] - a[1], vz = c[2] - a[2];
+        let nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+        let length = Math.hypot(nx, ny, nz);
+        if (length < 1e-8) {
+            ux = c[0] - a[0]; uy = c[1] - a[1]; uz = c[2] - a[2];
+            vx = d[0] - a[0]; vy = d[1] - a[1]; vz = d[2] - a[2];
+            nx = uy * vz - uz * vy; ny = uz * vx - ux * vz; nz = ux * vy - uy * vx;
+            length = Math.hypot(nx, ny, nz) || 1;
+        }
+        nx /= length; ny /= length; nz /= length;
+        const shade = shadeFor(nx, ny, nz);
+        const ax = Math.abs(nx), ay = Math.abs(ny), az = Math.abs(nz);
+        const v0 = out.positions.length / 3;
+        pushVert(a, nx, ny, nz, shade, ay, ax, az, fenceUv?.[0]);
+        pushVert(b, nx, ny, nz, shade, ay, ax, az, fenceUv?.[1]);
+        pushVert(c, nx, ny, nz, shade, ay, ax, az, fenceUv?.[2]);
+        pushVert(d, nx, ny, nz, shade, ay, ax, az, fenceUv?.[3]);
+        out.indices.push(v0, v0 + 1, v0 + 2, v0, v0 + 2, v0 + 3);
+    };
     const shapes = this.pieceShapes(piece.kind, piece);
     // The highest box face of the piece: the top the skip rule speaks of (a window's header, not its sill).
     let boxTop = 0;
@@ -2116,11 +2256,10 @@ Reactor3D.previewPieces = function(pieces, mapData, at) {
     });
 };
 
-Reactor3D.pieceGeometry = function(pieces, mapData) {
-    const out = { positions: [], uvs: [], colors: [] };
-    const index = mapData ? this.pieceIndex(mapData) : null;
-    // Rocks are one mass, meshed together over their own bounds (a chunk lays its own, see layRockChunks).
+Reactor3D.pieceGeometry = function(pieces, mapData, indexed) {
     const rocks = pieces.filter(piece => piece.kind === "rock");
+    const out = { positions: [], uvs: [], colors: [], normals: rocks.length ? null : [], indices: indexed && !rocks.length ? [] : null };
+    const index = mapData ? this.pieceIndex(mapData) : null;
     if (rocks.length) {
         const frames = rocks.map(piece => this.rockFrame(piece, mapData ? this.pieceBaseAt(mapData, piece.x, piece.y) : 0));
         const box = frames.reduce((b, f) => ({ x0: Math.min(b.x0, f.min[0]), z0: Math.min(b.z0, f.min[2]), x1: Math.max(b.x1, f.max[0]), z1: Math.max(b.z1, f.max[2]) }), { x0: Infinity, z0: Infinity, x1: -Infinity, z1: -Infinity });
@@ -2180,7 +2319,15 @@ Reactor3D.pieceGeometry = function(pieces, mapData) {
     geometry.setAttribute("position", new THREE.BufferAttribute(new Float32Array(out.positions), 3));
     geometry.setAttribute("uv", new THREE.BufferAttribute(new Float32Array(out.uvs), 2));
     geometry.setAttribute("color", new THREE.BufferAttribute(new Float32Array(out.colors), 3));
-    geometry.computeVertexNormals();
+    if (out.normals && out.normals.length === out.positions.length) {
+        geometry.setAttribute("normal", new THREE.BufferAttribute(new Float32Array(out.normals), 3));
+    } else {
+        geometry.computeVertexNormals();
+    }
+    if (out.indices && out.indices.length) {
+        const vCount = out.positions.length / 3;
+        geometry.setIndex(new THREE.BufferAttribute(vCount > 65535 ? new Uint32Array(out.indices) : new Uint16Array(out.indices), 1));
+    }
     geometry.computeBoundingSphere();
     return geometry;
 };
@@ -2198,8 +2345,8 @@ Reactor3D.pieceGeometry = function(pieces, mapData) {
 
 /** The mesh grid, in tiles. */
 Reactor3D.ROCK_STEP = 0.5;
-/** Coarser rock mesh step on weak GPUs in-game (4x fewer triangles, 4-8x faster meshing; collision unchanged). 0 disables. */
-Reactor3D.WEAK_ROCK_STEP = 1.0;
+/** Optional coarser rock mesh step on weak GPUs (0 keeps authored ROCK_STEP = 0.5 so cliffs never tear at chunk seams or coarsen beside waterfalls). */
+Reactor3D.WEAK_ROCK_STEP = 0;
 /** Skip negligible triplanar texture taps (< 0.02 weight) on rock faces. */
 Reactor3D.TRIPLANAR_FAST = true;
 Reactor3D.rockMeshStep = function() {
@@ -2346,7 +2493,8 @@ Reactor3D.rockField = function(frames, x, y, z, near) {
 Reactor3D.rockMesh = function(frames, box, bucketFor, groundFloor) {
     if (!frames.length) return;
     const s = this.rockMeshStep ? this.rockMeshStep() : this.ROCK_STEP;
-    const live = frames.filter(f => f.max[0] >= box.x0 - 1 && f.min[0] <= box.x1 + 1 && f.max[2] >= box.z0 - 1 && f.min[2] <= box.z1 + 1);
+    const pad = Math.max(1, Math.ceil(s * 2));
+    const live = frames.filter(f => f.max[0] >= box.x0 - pad && f.min[0] <= box.x1 + pad && f.max[2] >= box.z0 - pad && f.min[2] <= box.z1 + pad);
     if (!live.length) return;
     const ylo = Math.floor(Math.min(...live.map(f => f.min[1])) / s) * s - s, yhi = Math.ceil(Math.max(...live.map(f => f.max[1])) / s) * s + s;
     const nx = Math.round((box.x1 - box.x0) / s), nz = Math.round((box.z1 - box.z0) / s), ny = Math.round((yhi - ylo) / s);
@@ -2510,10 +2658,13 @@ Reactor3D.triplanarMaterial = function(material, tiles) {
                 "#ifdef USE_MAP",
                 "\tvec3 rrTriW = pow(abs(normalize(vRRTriNormal)), vec3(4.0));",
                 "\trrTriW /= max(rrTriW.x + rrTriW.y + rrTriW.z, 1e-4);",
+                "\tvec3 rrTriP = vRRTriPos * rrTriScale;",
+                "\tfloat rrTriMip = exp2(rrMipBias);",
+                "\tvec3 rrTriDx = dFdx(rrTriP) * rrTriMip, rrTriDy = dFdy(rrTriP) * rrTriMip;",
                 "\tvec4 sampledDiffuseColor = vec4(0.0);",
-                "\tif (rrTriW.x > 0.02) sampledDiffuseColor += texture2D(map, vRRTriPos.zy * rrTriScale, rrMipBias) * rrTriW.x;",
-                "\tif (rrTriW.y > 0.02) sampledDiffuseColor += texture2D(map, vRRTriPos.xz * rrTriScale, rrMipBias) * rrTriW.y;",
-                "\tif (rrTriW.z > 0.02) sampledDiffuseColor += texture2D(map, vRRTriPos.xy * rrTriScale, rrMipBias) * rrTriW.z;",
+                "\tif (rrTriW.x > 0.02) sampledDiffuseColor += textureGrad(map, rrTriP.zy, rrTriDx.zy, rrTriDy.zy) * rrTriW.x;",
+                "\tif (rrTriW.y > 0.02) sampledDiffuseColor += textureGrad(map, rrTriP.xz, rrTriDx.xz, rrTriDy.xz) * rrTriW.y;",
+                "\tif (rrTriW.z > 0.02) sampledDiffuseColor += textureGrad(map, rrTriP.xy, rrTriDx.xy, rrTriDy.xy) * rrTriW.z;",
                 "\tdiffuseColor *= sampledDiffuseColor;",
                 "#endif"
             ] : [
@@ -2861,8 +3012,58 @@ Reactor3D.hasRocks = function(mapData) {
     return this.piecesOf(mapData).some(piece => piece.kind === "rock");
 };
 
+/**
+ * A tileset tile worn as a material: `tile:<sheet>:<x>,<y>,<w>,<h>`, the sheet under img/tilesets and the tile's
+ * square on it in pixels (an autotile's seamless middle where the picker chose one). The tile is cut out of its
+ * sheet into a picture of its own, which repeats across a piece like any material; it has no normal map, roughness
+ * or settings file. Picked from the Build bar's Tileset tab (editor/src/utils/MaterialPopup.js).
+ */
+Reactor3D.TILE_MATERIAL = /^tile:([^:/\\]+):(\d+),(\d+),(\d+),(\d+)$/;
+Reactor3D.tileMaterial = function(name) {
+    const found = this.TILE_MATERIAL.exec(String(name || ""));
+    if (!found) return null;
+    const [x, y, w, h] = found.slice(2).map(Number);
+    return w > 0 && h > 0 ? { sheet: found[1], x, y, w, h } : null;
+};
+Reactor3D.tileMaterialName = function(sheet, x, y, w, h) {
+    return "tile:" + sheet + ":" + [x, y, w, h].map(v => Math.max(0, Math.round(v))).join(",");
+};
+/** The tile's square of `source` (an image or a canvas) as a canvas of its own. */
+Reactor3D.cropTileMaterial = function(source, tile) {
+    const canvas = document.createElement("canvas");
+    canvas.width = tile.w; canvas.height = tile.h;
+    const context = canvas.getContext("2d");
+    context.imageSmoothingEnabled = false;
+    context.drawImage(source, tile.x, tile.y, tile.w, tile.h, 0, 0, tile.w, tile.h);
+    return canvas;
+};
+/**
+ * A picture of the tile, shaped as a game Bitmap is to the texture that wears it: ready once `sheet` (a Bitmap, or
+ * `{ image }` already loaded) has loaded and the tile is cut out; `isError` when the sheet could not load.
+ */
+Reactor3D.tileMaterialBitmap = function(sheet, tile) {
+    const out = { canvas: null, width: tile.w, height: tile.h };
+    const waiting = [];
+    const cut = () => {
+        if (out.canvas) return;
+        const source = sheet && (sheet.image || sheet._image || sheet.canvas);
+        if (!source) return;
+        out.canvas = this.cropTileMaterial(source, tile);
+        for (const listener of waiting.splice(0)) listener(out);
+    };
+    out.isReady = () => !!out.canvas;
+    out.isError = () => !!(sheet && sheet.isError && sheet.isError());
+    out.addLoadListener = listener => { if (out.canvas) listener(out); else waiting.push(listener); };
+    if (!sheet) return out;
+    if (sheet.isReady && !sheet.isReady()) { if (sheet.addLoadListener) sheet.addLoadListener(cut); } else cut();
+    return out;
+};
+
 Reactor3D.defaultMaterialLoader = function(name) {
     if (!name || typeof ImageManager === "undefined" || !ImageManager || typeof ImageManager.loadBitmap !== "function") return null;
+    // A tileset tile: cut from its sheet (img/tilesets), not looked for under img/materials.
+    const tile = this.tileMaterial(name);
+    if (tile) return typeof ImageManager.loadTileset === "function" ? this.tileMaterialBitmap(ImageManager.loadTileset(tile.sheet), tile) : null;
     // A `…Glow` material needs no image: one that is not there shines its own colour instead of stopping the game.
     if (this.materialLook(name).glow && typeof this.materialFileExists === "function" && !this.materialFileExists(name)) return null;
     return ImageManager.loadBitmap("img/materials/", name);
@@ -2894,10 +3095,13 @@ Reactor3D.MapScene.prototype.materialTexture = function(name, load) {
     const texture = new THREE.Texture();
     texture.wrapS = THREE.RepeatWrapping;
     texture.wrapT = THREE.RepeatWrapping;
-    texture.magFilter = THREE.LinearFilter;
+    // A tileset tile is pixel art: its texels stay square up close.
+    texture.magFilter = Reactor3D.tileMaterial(name) ? THREE.NearestFilter : THREE.LinearFilter;
     texture.minFilter = THREE.LinearMipmapLinearFilter;
     if (THREE.SRGBColorSpace) texture.colorSpace = THREE.SRGBColorSpace;
     const fill = () => {
+        delete texture.userData.rrPending;
+        delete texture.userData.rrPendingCheck;
         const source = bitmap.image || bitmap.canvas;
         if (!source) return;
         texture.image = source;
@@ -2907,6 +3111,11 @@ Reactor3D.MapScene.prototype.materialTexture = function(name, load) {
         if (this._drawBatches) this._drawBatches.tick = -1;
     };
     if (bitmap.isReady && !bitmap.isReady()) {
+        const started = typeof performance !== "undefined" ? performance.now() : Date.now();
+        texture.userData.rrPending = true;
+        texture.userData.rrPendingCheck = () => (bitmap.isReady && bitmap.isReady())
+            || (bitmap.isError && bitmap.isError())
+            || ((typeof performance !== "undefined" ? performance.now() : Date.now()) - started > 3000);
         if (typeof bitmap.addLoadListener === "function") bitmap.addLoadListener(fill);
     } else {
         fill();
@@ -2961,7 +3170,7 @@ Reactor3D.normalizeMaterialSettings = function(raw) {
 
 /** Whether img/materials holds `<name>.json`, by disk or a web build's file index. */
 Reactor3D.materialSettingsExist = function(name) {
-    if (!name || typeof Utils === "undefined") return false;
+    if (!name || typeof Utils === "undefined" || this.tileMaterial(name)) return false;
     const file = "img/materials/" + name + ".json";
     try {
         if (Utils.isNwjs && Utils.isNwjs() && typeof require === "function") {
@@ -3076,7 +3285,7 @@ Reactor3D._packMaterialDetail = function(normal, rough, maxSize) {
  * loader answers null for one it has not got.
  */
 Reactor3D.MapScene.prototype.materialDetail = function(name, load) {
-    if (!Reactor3D.MATERIAL_DETAIL || !name || name === Reactor3D.ROCK_GROUND || Reactor3D.isMaterialCompanion(name) || typeof THREE === "undefined") return null;
+    if (!Reactor3D.MATERIAL_DETAIL || !name || name === Reactor3D.ROCK_GROUND || Reactor3D.isMaterialCompanion(name) || Reactor3D.tileMaterial(name) || typeof THREE === "undefined") return null;
     if (!this._materialDetails) this._materialDetails = new Map();
     if (this._materialDetails.has(name)) return this._materialDetails.get(name);
     const probe = this._materialProbe;
@@ -3438,7 +3647,7 @@ Reactor3D.pieceChunkLists = function(mapData, wanted) {
 
 /** One chunk's pieces other than rocks: a mesh per material and surface. */
 Reactor3D.MapScene.prototype.layPieceChunk = function(key, byMaterial, mapData, load) {
-    for (const list of byMaterial.values()) this.addPieceChunkMesh(key, list[0].material, Reactor3D.pieceSurface(list[0]), Reactor3D.pieceGeometry(list, mapData), load);
+    for (const list of byMaterial.values()) this.addPieceChunkMesh(key, list[0].material, Reactor3D.pieceSurface(list[0]), Reactor3D.pieceGeometry(list, mapData, true), load);
 };
 
 /** Shared chunk boundaries and signatures for synchronous and worker builds. */
@@ -3459,7 +3668,8 @@ Reactor3D.rockChunkPlan = function(mapData, rocks, wanted) {
         if (wanted && !wanted.has(key)) continue;
         const cx = Math.floor(key / 65536), cy = key % 65536;
         const box = { x0: cx * size, z0: cy * size, x1: cx * size + size, z1: cy * size + size };
-        const reaching = frames.filter(f => f.max[0] >= box.x0 - 1 && f.min[0] <= box.x1 + 1 && f.max[2] >= box.z0 - 1 && f.min[2] <= box.z1 + 1);
+        const pad = Math.max(1, Math.ceil((Reactor3D.rockMeshStep ? Reactor3D.rockMeshStep() : Reactor3D.ROCK_STEP) * 2));
+        const reaching = frames.filter(f => f.max[0] >= box.x0 - pad && f.min[0] <= box.x1 + pad && f.max[2] >= box.z0 - pad && f.min[2] <= box.z1 + pad);
         const sig = reaching.map(signature).sort().join("|") + "|" + Reactor3D.rockGroundSignature(floor, box);
         chunks.push({ key, box, reaching, sig });
     }
@@ -3480,7 +3690,7 @@ Reactor3D.MapScene.prototype.layRockChunks = function(mapData, load, rocks, want
     // A whole map laid in the game: the chunks round the player now, the rest in the background,
     // nearest first. An edit relays its own chunks at once.
     const pool = !wanted && this._rockWorkers ? Reactor3D.rockWorkerPool() : null;
-    const focus = pool ? Reactor3D.rockFocus(mapData) : null;
+    const focus = pool ? (this._rockFocus || Reactor3D.rockFocus(mapData)) : null;
     const jobs = [];
     for (const chunk of chunks) {
         const { key, box, reaching, sig } = chunk;
@@ -3489,10 +3699,11 @@ Reactor3D.MapScene.prototype.layRockChunks = function(mapData, load, rocks, want
         // The ground decides which faces are buried, so it is part of what the chunk was meshed from.
         let buckets = cache.get(key);
         if (!buckets || buckets.sig !== sig) {
-            const distance = focus ? Math.hypot(Math.max(box.x0 - focus.x, 0, focus.x - box.x1), Math.max(box.z0 - focus.z, 0, focus.z - box.z1)) : 0;
+            const rawDist = focus ? Math.hypot(Math.max(box.x0 - focus.x, 0, focus.x - box.x1), Math.max(box.z0 - focus.z, 0, focus.z - box.z1)) : 0;
+            const distance = this._rockStreamAll ? Infinity : rawDist;
             // A neighboring map's rocks are all meshed in the background: the chunks near the party lie by the
             // border it rides toward, and meshing them here was one frame of a quarter second (2026-11-07).
-            if (pool && (this._staged || distance > Reactor3D.ROCK_NEAR)) { jobs.push({ key, box, reaching, sig, distance }); continue; }
+            if (pool && (this._staged || distance > Reactor3D.ROCK_NEAR)) { jobs.push({ key, box, reaching, sig, distance: rawDist }); continue; }
             buckets = Reactor3D.rockChunkBuckets(reaching, box, floor);
             buckets.sig = sig;
             cache.set(key, buckets);
@@ -3656,6 +3867,7 @@ Reactor3D.MapScene.prototype.queueRockChunks = function(pool, jobs, load, floor)
             const buckets = unpack(data);
             this._rockChunkCache.set(job.key, buckets);
             this.addRockChunk(job.key, buckets, load);
+            if (this._onRockChunkReady) this._onRockChunkReady(this._rockPending.size);
             // The static shadow rows take the new rock once the arrivals settle, not once per chunk.
             clearTimeout(this._rockShadowTimer);
             this._rockShadowTimer = setTimeout(() => { if (Reactor3D.Shadows && Reactor3D.Shadows.invalidate) Reactor3D.Shadows.invalidate(); }, 150);
@@ -3863,10 +4075,10 @@ Reactor3D.LayeredPieces = {
     enabled: true,
     /** Texture layer side in pixels (power of two). */
     MAX_SIZE: 512,
-    /** Region side in tiles for layered piece super-batches (wider than per-material REGION since all materials share one draw). */
-    REGION: 256,
+    /** Region side in tiles for layered piece super-batches (small enough for camera & sun-cascade frustum culling while keeping draw counts low). */
+    REGION: 48,
     /** Region side in tiles for batched glass pieces. */
-    GLASS_REGION: 256,
+    GLASS_REGION: 64,
     /** Maximum distinct piece materials packed per scene atlas (excess stay per-material). */
     MAX_LAYERS: 48,
     /** Cache resampled RGBA layer bytes per source image so atlas growth and map revisits do not redraw on 2D canvas. */
@@ -3924,6 +4136,7 @@ Reactor3D.LayeredPieces = {
             detailCount: 0,
             detailDirty: true,
             paramsDirty: true,
+            wantDetail: !!on,
             uniforms: {
                 rrPieceMaps: { value: new THREE.DataArrayTexture(new Uint8Array([255, 255, 255, 255]), 1, 1, 1) },
                 rrPieceDetails: { value: new THREE.DataArrayTexture(new Uint8Array([128, 128, 255, 0]), 1, 1, 1) },
@@ -3978,42 +4191,115 @@ Reactor3D.LayeredPieces = {
             }
             u.rrPieceTriScale.value[i] = (detail && detail.triScale) ? detail.triScale.value : (m.__reactorTriplanar || (1 / (Reactor3D.ROCK_UV || 2)));
         }
+        const stamp = (lp._paramStamp = (lp._paramStamp || 0) + 1);
+        u.rrPieceDetParams.value.__rrStamp = stamp;
+        u.rrPieceTriScale.value.__rrStamp = stamp;
+        u.rrPieceUvXform.value.__rrStamp = stamp;
         lp.paramsDirty = false;
+    },
+
+    /**
+     * Incrementally populate `_layerCache` (and `_detailCache` for resized details) for all
+     * materials registered in `mapScene._layeredPieces` within `budgetMs` per frame so live
+     * `syncTextures` only does fast typed-array copies instead of 20–40 ms synchronous canvas readbacks.
+     * Returns true when every registered layer is cached (or caching is disabled).
+     */
+    prepareCache(mapScene, budgetMs) {
+        const lp = mapScene && mapScene._layeredPieces;
+        if (!lp || !lp.list.length || !this.CACHE_LAYERS) return true;
+        const clock = () => (typeof performance !== "undefined" ? performance.now() : Date.now());
+        const started = clock(), limit = Math.max(0.5, budgetMs || 1.5);
+        const size = lp.size, layerBytes = size * size * 4;
+        let ctx = null, worked = 0;
+        for (let i = 0; i < lp.list.length; i++) {
+            const img = lp.list[i].map && lp.list[i].map.image;
+            if (!img || typeof img !== "object") continue;
+            const cached = this._layerCache.get(img);
+            if (cached && cached.size === size && cached.bytes && cached.bytes.byteLength === layerBytes) continue;
+            if (worked > 0 && clock() - started >= limit) return false;
+            if (!ctx) {
+                const canvas = this._canvas(size);
+                ctx = canvas.getContext("2d", { willReadFrequently: true });
+                ctx.imageSmoothingEnabled = true;
+                ctx.imageSmoothingQuality = "medium";
+            }
+            ctx.clearRect(0, 0, size, size);
+            ctx.save();
+            ctx.translate(0, size);
+            ctx.scale(1, -1);
+            ctx.drawImage(img, 0, 0, size, size);
+            ctx.restore();
+            const pixels = ctx.getImageData(0, 0, size, size).data;
+            this._layerCache.set(img, { size, bytes: new Uint8Array(pixels.buffer, pixels.byteOffset, pixels.byteLength).slice() });
+            worked++;
+            if (clock() - started >= limit) return false;
+        }
+        const wantDetail = lp.wantDetail !== undefined ? lp.wantDetail : lp.uniforms.rrPieceDetailOn.value > 0.5;
+        if (wantDetail) {
+            const detSize = Math.min(size, Reactor3D.MATERIAL_DETAIL_SIZE ? Reactor3D.MATERIAL_DETAIL_SIZE[Reactor3D.isWeakGpu() ? "weak" : "full"] : 512);
+            const detBytes = detSize * detSize * 4;
+            let dCtx = null;
+            for (let i = 0; i < lp.list.length; i++) {
+                const detail = lp.list[i].userData && lp.list[i].userData.rrDetail;
+                const tex = detail && detail._hasTexture && detail.map && detail.map.value;
+                const img = tex && tex.image;
+                if (!img || !img.data || !(img.width > 0) || !(img.height > 0) || (img.width === detSize && img.height === detSize)) continue;
+                const cached = this._detailCache.get(img);
+                if (cached && cached.size === detSize && cached.bytes && cached.bytes.byteLength === detBytes) continue;
+                if (worked > 0 && clock() - started >= limit) return false;
+                if (!dCtx) {
+                    const canvas = this._canvas(detSize);
+                    dCtx = canvas.getContext("2d", { willReadFrequently: true });
+                }
+                const tmp = document.createElement("canvas");
+                tmp.width = img.width; tmp.height = img.height;
+                tmp.getContext("2d").putImageData(new ImageData(new Uint8ClampedArray(img.data.buffer, img.data.byteOffset, img.data.byteLength), img.width, img.height), 0, 0);
+                dCtx.clearRect(0, 0, detSize, detSize);
+                dCtx.drawImage(tmp, 0, 0, detSize, detSize);
+                const pixels = dCtx.getImageData(0, 0, detSize, detSize).data;
+                this._detailCache.set(img, { size: detSize, bytes: new Uint8Array(pixels.buffer, pixels.byteOffset, pixels.byteLength).slice() });
+                worked++;
+                if (clock() - started >= limit && i + 1 < lp.list.length) return false;
+            }
+        }
+        return true;
     },
 
     syncTextures(mapScene) {
         const lp = mapScene._layeredPieces;
         if (!lp || !lp.list.length) return;
         const count = lp.list.length, size = lp.size;
+        let albedoBuilt = false;
         if (lp.albedoCount !== count) {
+            albedoBuilt = true;
             const layerBytes = size * size * 4;
             const data = new Uint8Array(layerBytes * count);
             let ctx = null;
             for (let i = 0; i < count; i++) {
                 const img = lp.list[i].map && lp.list[i].map.image;
-                let cached = this.CACHE_LAYERS && img && typeof img === "object" ? this._layerCache.get(img) : null;
+                const cached = this.CACHE_LAYERS && img && typeof img === "object" ? this._layerCache.get(img) : null;
                 if (cached && cached.size === size && cached.bytes && cached.bytes.byteLength === layerBytes) {
                     data.set(cached.bytes, i * layerBytes);
-                    continue;
-                }
-                if (!ctx) {
-                    const canvas = this._canvas(size);
-                    ctx = canvas.getContext("2d", { willReadFrequently: true });
-                    ctx.imageSmoothingEnabled = true;
-                    ctx.imageSmoothingQuality = "medium";
-                }
-                ctx.clearRect(0, 0, size, size);
-                if (img) {
-                    ctx.save();
-                    ctx.translate(0, size);
-                    ctx.scale(1, -1);
-                    ctx.drawImage(img, 0, 0, size, size);
-                    ctx.restore();
-                }
-                const pixels = ctx.getImageData(0, 0, size, size).data;
-                data.set(pixels, i * layerBytes);
-                if (this.CACHE_LAYERS && img && typeof img === "object") {
-                    this._layerCache.set(img, { size, bytes: new Uint8Array(pixels.buffer, pixels.byteOffset, pixels.byteLength).slice() });
+                } else {
+                    if (!ctx) {
+                        const canvas = this._canvas(size);
+                        ctx = canvas.getContext("2d", { willReadFrequently: true });
+                        ctx.imageSmoothingEnabled = true;
+                        ctx.imageSmoothingQuality = "medium";
+                    }
+                    ctx.clearRect(0, 0, size, size);
+                    if (img) {
+                        ctx.save();
+                        ctx.translate(0, size);
+                        ctx.scale(1, -1);
+                        ctx.drawImage(img, 0, 0, size, size);
+                        ctx.restore();
+                    }
+                    const pixels = ctx.getImageData(0, 0, size, size).data;
+                    data.set(pixels, i * layerBytes);
+                    if (this.CACHE_LAYERS && img && typeof img === "object") {
+                        this._layerCache.set(img, { size, bytes: new Uint8Array(pixels.buffer, pixels.byteOffset, pixels.byteLength).slice() });
+                    }
                 }
             }
             const old = lp.albedo;
@@ -4033,8 +4319,13 @@ Reactor3D.LayeredPieces = {
             lp.uniforms.rrPieceMaps.value = arr;
             if (old) old.dispose();
         }
-        const wantDetail = lp.uniforms.rrPieceDetailOn.value > 0.5;
+        const wantDetail = lp.wantDetail !== undefined ? lp.wantDetail : lp.uniforms.rrPieceDetailOn.value > 0.5;
         if (wantDetail && (lp.detailDirty || lp.detailCount !== count)) {
+            // During live play, avoid rebuilding and uploading both 2D texture arrays (albedo + detail)
+            // in the same frame; defer detail sync by one tick so mipmap generation does not stack.
+            const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+            const unseen = !!(Reactor3D.ShaderWarmup && Reactor3D.ShaderWarmup.unseenUntil > now);
+            if (albedoBuilt && !unseen) { lp.needDetailSync = true; return; }
             const detSize = Math.min(size, Reactor3D.MATERIAL_DETAIL_SIZE ? Reactor3D.MATERIAL_DETAIL_SIZE[Reactor3D.isWeakGpu() ? "weak" : "full"] : 512);
             const layerBytes = detSize * detSize * 4;
             const data = new Uint8Array(layerBytes * count);
@@ -4087,10 +4378,16 @@ Reactor3D.LayeredPieces = {
                 arr.needsUpdate = true;
                 lp.detail = arr;
                 lp.uniforms.rrPieceDetails.value = arr;
+                lp.uniforms.rrPieceDetailOn.value = wantDetail ? 1 : 0;
                 if (old) old.dispose();
+            } else {
+                lp.uniforms.rrPieceDetailOn.value = 0;
             }
+            lp.hasAnyDetail = anyDetail;
             lp.detailCount = count;
             lp.detailDirty = false;
+        } else if (wantDetail && lp.hasAnyDetail === false) {
+            lp.uniforms.rrPieceDetailOn.value = 0;
         }
         if (lp.paramsDirty) this.syncParams(lp);
     },
@@ -4204,7 +4501,8 @@ Reactor3D.LayeredPieces = {
     syncDetail(on) {
         const val = on ? 1 : 0;
         for (const lp of this._active) {
-            lp.uniforms.rrPieceDetailOn.value = val;
+            lp.wantDetail = !!on;
+            lp.uniforms.rrPieceDetailOn.value = (on && lp.hasAnyDetail !== false) ? val : 0;
             if (on && lp.detailDirty) lp.needDetailSync = true;
         }
     },
@@ -4231,6 +4529,7 @@ Reactor3D.DrawBatches = {
     /** The scenes holding chunk meshes that may be batched. */
     _scenes: new Set(),
     _serial: 0,
+    _buildGen: 0,
 
     /**
      * `mesh`, a chunk of `mapScene` whose corner is cell (x, y), may be drawn in
@@ -4319,7 +4618,11 @@ Reactor3D.DrawBatches = {
                 if (state) { for (const batch of state.batches.values()) { batch.dirty = true; if (batch.mesh) batch.lost = true; } state.tick = -1; }
             }
         }
-        for (const mapScene of this._scenes) this.flushScene(mapScene);
+        const clock = () => (typeof performance !== "undefined" ? performance.now() : Date.now()), started = clock();
+        const unseenWarm = !!(Reactor3D.ShaderWarmup && Reactor3D.ShaderWarmup.unseenUntil > started);
+        const buildMs = unseenWarm && this.UNSEEN_BUILD_MS > 0 ? this.UNSEEN_BUILD_MS : this.BUILD_MS;
+        const shared = { started, buildMs, made: 0 };
+        for (const mapScene of this._scenes) this.flushScene(mapScene, shared);
     },
 
     /** A renderer's canvas watched for its context coming back. */
@@ -4336,7 +4639,7 @@ Reactor3D.DrawBatches = {
         this.array = null;
     },
 
-    flushScene(mapScene) {
+    flushScene(mapScene, shared) {
         const state = mapScene._drawBatches;
         if (!state || !mapScene._scene) { this.release(mapScene, true); return; }
         if (!this.enabled || typeof THREE === "undefined") {
@@ -4349,9 +4652,19 @@ Reactor3D.DrawBatches = {
             state.layeredOn = lpOn;
             if (state.batches.size) this.release(mapScene, false);
         }
-        if (lpOn && mapScene._layeredPieces && (mapScene._layeredPieces.needDetailSync || mapScene._layeredPieces.paramsDirty)) {
-            mapScene._layeredPieces.needDetailSync = false;
-            LP.syncTextures(mapScene);
+        const pieceQueue = this.COALESCE_STREAMING && mapScene._pieceQueue;
+        const pieceStreaming = !!(pieceQueue && (pieceQueue.active || (pieceQueue.chunks && pieceQueue.chunks.length > 0) || (pieceQueue.rocks && pieceQueue.rocks.length > 0)));
+        const pieceDone = !!(state.pendingPieces && !pieceStreaming);
+        if (pieceStreaming) state.pendingPieces = true;
+        else if (pieceDone) state.pendingPieces = false;
+        if (lpOn && !pieceStreaming && mapScene._layeredPieces) {
+            const lp = mapScene._layeredPieces;
+            if (lp.needDetailSync && lp.albedoCount === lp.list.length) {
+                lp.needDetailSync = false;
+                LP.syncTextures(mapScene);
+            } else if (lp.paramsDirty && lp.albedoCount === lp.list.length) {
+                LP.syncParams(lp);
+            }
         }
         // Looked over only when something may have changed: chunks laid, a group holding batches gained or
         // lost a child (a chunk taken away, a batch's mesh removed with the plants), and once a second
@@ -4359,7 +4672,7 @@ Reactor3D.DrawBatches = {
         const queue = this.COALESCE_STREAMING && mapScene._foliageQueue;
         const queueLength = queue ? queue.length : 0;
         const advanced = state.pending && (state.pendingQueue !== queue || state.pendingLength !== queueLength);
-        if (!state.fresh.length && !advanced && !state.more && ++state.tick % this.CHECK_EVERY !== 0 && !this.groupsChanged(state)) return;
+        if (!state.fresh.length && !advanced && !pieceDone && !state.more && ++state.tick % this.CHECK_EVERY !== 0 && !this.groupsChanged(state)) return;
         state.pending = false;
         state.more = false;
         state.pendingQueue = queue;
@@ -4412,20 +4725,58 @@ Reactor3D.DrawBatches = {
         }
         let made = 0, built = 0;
         const builtMeshes = [];
-        const clock = () => (typeof performance !== "undefined" ? performance.now() : Date.now()), started = clock();
+        const clock = () => (typeof performance !== "undefined" ? performance.now() : Date.now());
+        const started = shared ? shared.started : clock();
         const unseenWarm = !!(Reactor3D.ShaderWarmup && Reactor3D.ShaderWarmup.unseenUntil > started);
-        const buildMs = unseenWarm && this.UNSEEN_BUILD_MS > 0 ? this.UNSEEN_BUILD_MS : this.BUILD_MS;
+        const buildMs = shared ? shared.buildMs : (unseenWarm && this.UNSEEN_BUILD_MS > 0 ? this.UNSEEN_BUILD_MS : this.BUILD_MS);
+        // Pre-register every dirty layered batch's materials up front so LayeredPieces reaches its final
+        // layer count once instead of rebuilding 15+ MB DataArrayTextures multiple times as batches trickle in.
+        let layeredCacheReady = true;
+        if (lpOn && !pieceStreaming) {
+            let hasDirtyLayered = false;
+            for (const batch of state.batches.values()) {
+                if (!batch.dirty || !batch.layered || batch.members.length < 2) continue;
+                hasDirtyLayered = true;
+                for (let i = 0; i < batch.members.length; i++) LP.register(mapScene, batch.members[i].material);
+            }
+            if (hasDirtyLayered && !unseenWarm && LP.prepareCache) {
+                const frame = typeof Graphics !== "undefined" && Graphics ? Graphics.frameCount : 0;
+                const neighborBusy = !!(Reactor3D.Neighbors && frame > 0 && Reactor3D.Neighbors._builtAt === frame);
+                if (neighborBusy) {
+                    layeredCacheReady = false;
+                    state.more = true;
+                } else {
+                    const remain = Math.max(0.5, buildMs - (clock() - started));
+                    if (!LP.prepareCache(mapScene, remain)) {
+                        layeredCacheReady = false;
+                        state.more = true;
+                        if (shared) shared.made++;
+                    }
+                }
+            }
+        }
         for (const [key, batch] of state.batches) {
             if (!batch.dirty) continue;
+            // While piece chunks are actively streaming into a neighbor/arrival scene, wait until the piece queue
+            // finishes before merging piece batches or building LayeredPieces texture arrays (avoids O(N^2) rebuilds).
+            const first = batch.members[0], cell = first && first.userData.rrBatchCell;
+            if (pieceStreaming && (batch.layered || (first && first.userData && first.userData.pieces))) {
+                if (batch.mesh && batch.lost) { this.drop(batch); for (const member of batch.members) this.reveal(member); }
+                continue;
+            }
+            if (!layeredCacheReady && batch.layered) {
+                if (batch.mesh && batch.lost) { this.drop(batch); for (const member of batch.members) this.reveal(member); }
+                continue;
+            }
             // At most BUILD_MS of merging a refresh (one batch at least): after a border crossing every region's
             // batches were made again in one frame, 8 to 19 ms a frame for several frames (2026-11-07). One left
             // for a later frame draws as it did, or, having lost a chunk, as its chunks until it is made again.
-            if (made && clock() - started >= buildMs) {
+            const anyMade = shared ? shared.made : made;
+            if (anyMade && clock() - started >= buildMs) {
                 if (batch.mesh && batch.lost) { this.drop(batch); for (const member of batch.members) this.reveal(member); }
                 state.more = true;
                 continue;
             }
-            const first = batch.members[0], cell = first && first.userData.rrBatchCell;
             if (batch.members.length > 1 && (first.userData.rrFoliageChunk || first.userData.rrBushChunk !== undefined) && pendingRegions
                 && pendingRegions.has(regionKey(Math.floor(cell.x / this.REGION), Math.floor(cell.y / this.REGION)))) {
                 if (batch.mesh) { this.drop(batch); for (const member of batch.members) this.reveal(member); }
@@ -4439,6 +4790,7 @@ Reactor3D.DrawBatches = {
                 if (batch.mesh && batch.lost) { this.drop(batch); for (const member of batch.members) this.reveal(member); batch.lost = false; }
                 if (!batch.job) batch.job = this.mergeInstancedJob(batch.members);
                 made++;
+                if (shared) shared.made++;
                 if (!batch.job.step(started + buildMs)) { state.more = true; continue; }
                 ready = batch.job.geometry;
                 batch.job = null;
@@ -4452,10 +4804,11 @@ Reactor3D.DrawBatches = {
             if (batch.members.length < 2) { if (hidden) this.reveal(batch.members[0]); continue; }
             this.build(batch, ready, mapScene);
             made++;
+            if (shared) shared.made++;
             built++;
             if (batch.mesh) builtMeshes.push(batch.mesh);
         }
-        if (lpOn && mapScene._layeredPieces) LP.syncTextures(mapScene);
+        if (lpOn && !pieceStreaming && layeredCacheReady && mapScene._layeredPieces) LP.syncTextures(mapScene);
         if (builtMeshes.length && Reactor3D.Shadows && Reactor3D.Shadows.invalidate) Reactor3D.Shadows.invalidate(builtMeshes);
         if (built) state.builds = (state.builds || 0) + built;
         state.counts.clear();
@@ -4574,6 +4927,7 @@ Reactor3D.DrawBatches = {
             }
             if (casts && S._static) S._static.delete(m);
         }
+        this._buildGen = ((this._buildGen || 0) + 1) | 0;
     },
 
     /** A batch's mesh taken out and let go of; the members stay hidden until `show`. */
@@ -4584,6 +4938,7 @@ Reactor3D.DrawBatches = {
         if (mesh.parent) mesh.parent.remove(mesh);
         if (Reactor3D.Shadows && Reactor3D.Shadows._static) Reactor3D.Shadows._static.delete(mesh);
         mesh.geometry.dispose();
+        this._buildGen = ((this._buildGen || 0) + 1) | 0;
     },
 
     /** A chunk out of its batch, drawn as itself again if the batch's mesh stood for it. */
@@ -4630,8 +4985,8 @@ Reactor3D.DrawBatches = {
     /** Plain meshes end to end: each attribute copied, an index offset by the vertices before it. */
     merge(members, layerIds) {
         const first = members[0].geometry, names = Object.keys(first.attributes);
-        let vertices = 0, indices = 0;
-        for (const m of members) { vertices += m.geometry.attributes.position.count; if (first.index) indices += m.geometry.index.count; }
+        let vertices = 0, indices = 0, anyIndex = false;
+        for (const m of members) { vertices += m.geometry.attributes.position.count; if (m.geometry.index) anyIndex = true; }
         const geometry = new THREE.BufferGeometry();
         for (const name of names) {
             const a = first.attributes[name];
@@ -4650,15 +5005,22 @@ Reactor3D.DrawBatches = {
             }
             geometry.setAttribute("rrPieceLayer", new THREE.BufferAttribute(layers, 1));
         }
-        if (first.index) {
+        if (anyIndex) {
+            for (const m of members) indices += m.geometry.index ? m.geometry.index.count : m.geometry.attributes.position.count;
             const index = vertices > 65535 ? new Uint32Array(indices) : new Uint16Array(indices);
             let at = 0, base = 0;
             for (const m of members) {
-                const src = m.geometry.index.array, n = m.geometry.index.count;
-                if (base === 0) index.set(n === src.length ? src : src.subarray(0, n), 0);
-                else for (let i = 0; i < n; i++) index[at + i] = src[i] + base;
-                at += n;
-                base += m.geometry.attributes.position.count;
+                const vCount = m.geometry.attributes.position.count;
+                if (m.geometry.index) {
+                    const src = m.geometry.index.array, n = m.geometry.index.count;
+                    if (base === 0) index.set(n === src.length ? src : src.subarray(0, n), 0);
+                    else for (let i = 0; i < n; i++) index[at + i] = src[i] + base;
+                    at += n;
+                } else {
+                    for (let i = 0; i < vCount; i++) index[at + i] = base + i;
+                    at += vCount;
+                }
+                base += vCount;
             }
             geometry.setIndex(new THREE.BufferAttribute(index, 1));
         }
@@ -4813,13 +5175,40 @@ Reactor3D.MapScene.prototype.layQueuedPieces = function(budget) {
     if (!queue || !this._scene) { this._pieceQueue = null; return true; }
     const clock = () => (typeof performance !== "undefined" ? performance.now() : Date.now());
     const start = clock();
-    while (queue.chunks.length) {
-        const [key, byMaterial] = queue.chunks.shift();
-        this.layPieceChunk(key, byMaterial, queue.mapData, queue.load);
-        if (queue.chunks.length && clock() - start >= (budget || 0)) return false;
+    const limit = budget || 0;
+    let laidAny = false;
+    while (queue.active || queue.chunks.length) {
+        if (!queue.active) {
+            const [key, byMaterial] = queue.chunks.shift();
+            if (limit > 0 && byMaterial && byMaterial.size > 1) {
+                queue.active = { key, lists: Array.from(byMaterial.values()), index: 0 };
+            } else {
+                this.layPieceChunk(key, byMaterial, queue.mapData, queue.load);
+                laidAny = true;
+                if (queue.chunks.length && clock() - start >= limit) return false;
+                continue;
+            }
+        }
+        const act = queue.active;
+        while (act.index < act.lists.length) {
+            const list = act.lists[act.index++];
+            this.addPieceChunkMesh(act.key, list[0].material, Reactor3D.pieceSurface(list[0]), Reactor3D.pieceGeometry(list, queue.mapData, true), queue.load);
+            laidAny = true;
+            if ((act.index < act.lists.length || queue.chunks.length) && clock() - start >= limit) {
+                if (act.index >= act.lists.length) queue.active = null;
+                return false;
+            }
+        }
+        queue.active = null;
+        if (queue.chunks.length && clock() - start >= limit) return false;
+    }
+    if (queue.rocks.length) {
+        if (laidAny && limit > 0 && clock() - start >= limit) return false;
+        this._pieceQueue = null;
+        this.layRockChunks(queue.mapData, queue.load, queue.rocks, null);
+        return true;
     }
     this._pieceQueue = null;
-    if (queue.rocks.length) this.layRockChunks(queue.mapData, queue.load, queue.rocks, null);
     return true;
 };
 
@@ -5287,6 +5676,7 @@ Reactor3D.waterHazeMaterial = function(shared, lift, weight) {
         blending: THREE.AdditiveBlending, transparent: true, depthWrite: false, depthTest: true,
         side: THREE.DoubleSide, forceSinglePass: true, fog: false
     });
+    Reactor3D.HalfHaze.enableMapFog(material);
     material.userData.rrHaze = true;
     return material;
 };
@@ -5911,29 +6301,49 @@ Reactor3D.MapScene.prototype.runFollowUp = function() {
 };
 
 /** The water sheets: one waving translucent surface per sheet, in the world's own pass. */
-Reactor3D.MapScene.prototype.addWater = function(mapData, load) {
+Reactor3D.MapScene.prototype.addWaterRegion = function(region, mapData, load, all) {
+    const geometry = Reactor3D.waterGeometry(region, mapData, true, all);
+    // The image repeats once per tile (the sheet's UVs are in tiles), drifting.
+    const texture = this.materialTexture(region.material, load);
+    const material = Reactor3D.waterMaterial(texture, region);
+    const mesh = new THREE.Mesh(geometry, material);
+    mesh.userData.water = region;
+    mesh.renderOrder = 6;
+    this.piecesGroup().add(mesh);
+    mesh.updateMatrix();
+    mesh.matrixAutoUpdate = false;
+    this._materials.push(material);
+    this._waterMeshes.push(mesh);
+    if (Reactor3D.WaterSight) Reactor3D.WaterSight.watch(mesh);
+    this.addWaterHaze(mesh);
+    if (region.path) this.addFalls(region, load, material);
+};
+
+Reactor3D.MapScene.prototype.addWater = function(mapData, load, later) {
     this._waterMeshes = this._waterMeshes || [];
     this._waterFalls = this._waterFalls || [];
+    this._waterQueue = null;
     // The haze of sheets a cleared scene took away, and what they gave the halo, went with its light bodies.
     if (!this._waterMeshes.length) { this._waterHaze = []; this._waterHalo = []; }
     const all = Reactor3D.waterOf(mapData);
-    for (const region of all) {
-        const geometry = Reactor3D.waterGeometry(region, mapData, true, all);
-        // The image repeats once per tile (the sheet's UVs are in tiles), drifting.
-        const texture = this.materialTexture(region.material, load);
-        const material = Reactor3D.waterMaterial(texture, region);
-        const mesh = new THREE.Mesh(geometry, material);
-        mesh.userData.water = region;
-        mesh.renderOrder = 6;
-        this.piecesGroup().add(mesh);
-        mesh.updateMatrix();
-        mesh.matrixAutoUpdate = false;
-        this._materials.push(material);
-        this._waterMeshes.push(mesh);
-        if (Reactor3D.WaterSight) Reactor3D.WaterSight.watch(mesh);
-        this.addWaterHaze(mesh);
-        if (region.path) this.addFalls(region, load, material);
+    if (later && all.length > 0) {
+        this._waterQueue = { mapData, load, all, index: 0 };
+        return;
     }
+    for (const region of all) this.addWaterRegion(region, mapData, load, all);
+};
+
+Reactor3D.MapScene.prototype.layQueuedWater = function(budget) {
+    const queue = this._waterQueue;
+    if (!queue || !this._scene) { this._waterQueue = null; return true; }
+    const clock = () => (typeof performance !== "undefined" ? performance.now() : Date.now());
+    const start = clock(), limit = budget || 0;
+    while (queue.index < queue.all.length) {
+        this.addWaterRegion(queue.all[queue.index++], queue.mapData, queue.load, queue.all);
+        if (queue.index < queue.all.length && clock() - start >= limit) return false;
+    }
+    this._waterQueue = null;
+    return true;
 };
 
 /**
@@ -6408,6 +6818,15 @@ Reactor3D.MapScene.prototype.groundLayers = function(mapData) {
             const from = (side - 1 - y) * side * 4, to = base + y * side * 4;
             for (let x = 0; x < side * 4; x += 4) pixel(data, to + x, from + x);
         }
+        if (!texture.__rrTrackUpload) {
+            texture.__rrTrackUpload = true;
+            const prevOnUpdate = texture.onUpdate;
+            texture.onUpdate = function() {
+                if (this.userData) this.userData.__rrUploaded = true;
+                if (typeof prevOnUpdate === "function") prevOnUpdate.apply(this, arguments);
+            };
+        }
+        if (texture.userData && texture.userData.__rrUploaded && typeof texture.addLayerUpdate === "function") texture.addLayerUpdate(index);
         texture.needsUpdate = true;
     };
     const probe = this._materialProbe;
@@ -6417,9 +6836,29 @@ Reactor3D.MapScene.prototype.groundLayers = function(mapData) {
     };
     // (A picture that arrives after the scene that asked for it was built again is still stored: the others wear it.)
     const live = () => (sharing ? shared.refs > 0 : this._build === build && this._ground === g);
+    const nowMs = typeof performance !== "undefined" ? performance.now() : Date.now();
+    const unseen = !!(Reactor3D.ShaderWarmup && Reactor3D.ShaderWarmup.unseenUntil > nowMs);
+    const deferReady = !!(this._staged && !unseen && typeof requestAnimationFrame === "function");
+    const enqueuePack = fn => {
+        const q = Reactor3D._groundPackQueue || (Reactor3D._groundPackQueue = []);
+        q.push(fn);
+        if (q.length === 1) {
+            const pump = () => {
+                const task = q.shift();
+                if (task) task();
+                if (q.length) requestAnimationFrame(pump);
+            };
+            requestAnimationFrame(pump);
+        }
+    };
     const whenRead = (bitmap, then) => {
         if (!bitmap) return;
-        if (ready(bitmap)) then(); else if (typeof bitmap.addLoadListener === "function") bitmap.addLoadListener(() => { if (live() && ready(bitmap)) then(); });
+        if (ready(bitmap)) {
+            if (deferReady) enqueuePack(() => { if (live() && ready(bitmap)) then(); });
+            else then();
+        } else if (typeof bitmap.addLoadListener === "function") {
+            bitmap.addLoadListener(() => { if (live() && ready(bitmap)) then(); });
+        }
     };
     // Every scene wearing these pictures learns a layer has come in.
     const tell = () => { for (const user of shared.users) if (typeof user.sync === "function") user.sync(); };

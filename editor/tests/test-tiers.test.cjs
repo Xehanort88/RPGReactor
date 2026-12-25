@@ -119,3 +119,80 @@ test('the time reporter is named by a file URL, which Node loads on Windows too'
     const source = require('node:fs').readFileSync(path.join(__dirname, 'run-tier.cjs'), 'utf8');
     assert.match(source, /'--test-reporter=' \+ pathToFileURL\(path\.join\(here, 'helpers', 'file-times-reporter\.mjs'\)\)\.href/);
 });
+
+test('test:changed over its cap runs only what the uncommitted change reaches', () => {
+    // Owner, 2026-12-16: an empty pass record made `changed` run all 1,138 files for a small merge.
+    const Tier = require('./run-tier.cjs');
+    assert.ok(Tier.CHANGED_CAP > 0 && Tier.CHANGED_CAP <= 100);
+    const run = ['a.test.cjs', 'b.test.cjs', 'c.test.cjs', 'd.test.cjs'].map(file => ({ file }));
+    const recorded = {
+        'a.test.cjs': { reads: ['editor/src/MapEditor3D.js'] },
+        'b.test.cjs': { reads: ['runtime/reactor_3d.js'] },
+        // c failed last time: no record, so it is earlier work's
+    };
+    const changed = ['editor/src/MapEditor3D.js', 'editor/tests/d.test.cjs'];
+    assert.deepEqual(Tier.forChange(run, changed, recorded).map(fact => fact.file), ['a.test.cjs', 'd.test.cjs']);
+});
+
+// Owner, 2026-12-16: "it's really annoying to have to wait 30 minutes between each and every task". A change to a file
+// most tests read narrowed to hundreds of files; past the cap, `changed` now refuses instead of running them.
+test('changed refuses a run of more than the cap, unless a release asks for everything', () => {
+    const Tier = require('./run-tier.cjs');
+    assert.equal(Tier.tooBroad('changed', Tier.CHANGED_CAP + 1, [], {}), true, 'hundreds of files: not started');
+    assert.equal(Tier.tooBroad('changed', Tier.CHANGED_CAP, [], {}), false, 'up to the cap: runs');
+    assert.equal(Tier.tooBroad('changed', 900, [], { RR_RELEASE: '1' }), false, 'a release runs everything');
+    assert.equal(Tier.tooBroad('changed', 900, ['--all-owed'], {}), false);
+    assert.equal(Tier.tooBroad('all', 900, [], {}), false, 'only the changed tier is capped');
+});
+
+test('diff mode reaches doc tests, runner helpers, and resolves git refs cleanly', () => {
+    const { spawnSync } = require('node:child_process');
+    const Graph = require('./helpers/test-graph.cjs');
+    const { resolveBaseRef, gitChangedFiles } = require('./run-tier.cjs');
+    const built = { nodes: Graph.buildGraph(), salt: 's' };
+
+    assert.ok(pkg.scripts['test:diff'].includes('run-tier.cjs diff'));
+    assert.ok(reaching(['docs/REACTOR-FEATURES.md'], built).includes('docs.test.cjs'));
+    assert.ok(reaching(['docs/HANDOFF.md'], built).includes('docs-budget.test.cjs'));
+    assert.ok(reaching(['editor\\tests\\run-tier.cjs'], built).includes('test-tiers.test.cjs'), 'Windows backslashes and non-graph scripts resolve');
+    assert.equal(resolveBaseRef('no-such-branch-xyz-99999'), null);
+    assert.ok(resolveBaseRef('HEAD'));
+    assert.throws(() => gitChangedFiles('no-such-branch-xyz-99999'), /Unknown git base ref/);
+
+    // End-to-end CLI smoke of `diff --list` on current checkout.
+    const res = spawnSync(process.execPath, [path.join(__dirname, 'run-tier.cjs'), 'diff', '--base=HEAD', '--list'], {
+        cwd: path.join(__dirname, '..'), encoding: 'utf8'
+    });
+    assert.equal(res.status, 0, res.stderr);
+});
+
+test('check-syntax fast path validates CJS, shebangs, BOM, top-level return, ESM, and catches real syntax errors', () => {
+    const fs = require('node:fs');
+    const os = require('node:os');
+    const { checkFiles, stripBomAndShebang } = require('../../.github/scripts/check-syntax.cjs');
+
+    assert.equal(stripBomAndShebang('\uFEFF#!/usr/bin/env node\nconst x = 1;'), '\nconst x = 1;');
+
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rr-syntax-'));
+    try {
+        const cjs = path.join(tmp, 'ok.cjs');
+        const ret = path.join(tmp, 'top-return.cjs');
+        const esm = path.join(tmp, 'mod.mjs');
+        const bad = path.join(tmp, 'broken.js');
+        const wrapEscape = path.join(tmp, 'wrap-escape.js');
+
+        fs.writeFileSync(cjs, '\uFEFF#!/usr/bin/env node\nconst a = 1 + 2;\nmodule.exports = a;\n');
+        fs.writeFileSync(ret, 'if (false) return;\nmodule.exports = 42;\n');
+        fs.writeFileSync(esm, 'export const answer = 42;\n');
+        fs.writeFileSync(bad, 'function broken( {\n');
+        fs.writeFileSync(wrapEscape, '});(function(){\n');
+
+        const ok = checkFiles([cjs, ret, esm], tmp);
+        assert.equal(ok.checked, 3);
+        assert.equal(ok.fallbacks, 1, 'CJS + top-level return stay in-process; only ESM falls back to node --check');
+        assert.throws(() => checkFiles([bad], tmp, { stdio: 'pipe' }), 'real syntax errors still fail');
+        assert.throws(() => checkFiles([wrapEscape], tmp, { stdio: 'pipe' }), 'wrapper-escape syntax errors are rejected');
+    } finally {
+        fs.rmSync(tmp, { recursive: true, force: true });
+    }
+});

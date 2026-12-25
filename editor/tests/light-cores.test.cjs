@@ -179,3 +179,76 @@ test('a program that does not link leaves the cores to their own draws', () => {
         assert.ok(r.bodies.cores.every(c => c.visible));
     } finally { console.warn = warn; C.enabled = true; }
 });
+
+test('map fog attenuates additive light cores, haze and beams at their view-space depth', () => {
+    const r = room(LIGHTS);
+    const core = r.bodies.cores[0].material;
+    const shader = { fragmentShader: THREE.ShaderLib.sprite.fragmentShader };
+    core.onBeforeCompile(shader);
+    assert.equal(core.fog, true);
+    assert.equal(shader.fragmentShader, r.record.material.fragmentShader.replace('flat varying vec4 vRrCoreTint;\n', '')
+        .replace('vec4 diffuseColor = vRrCoreTint;', 'vec4 diffuseColor = vec4( diffuse, opacity );'));
+    assert.ok(r.record.material.uniforms.fogDensity);
+    const materials = [Reactor3D.lightBodyMaterial(), Reactor3D.beamBodyMaterial(), Reactor3D.HalfHaze.Instanced.material()];
+    for (const material of materials) {
+        assert.equal(material.fog, true);
+        assert.ok(material.uniforms.fogNear && material.uniforms.fogFar && material.uniforms.fogDensity);
+        assert.match(material.vertexShader, /vec4 mvPosition = .*;[\s\S]*#include <fog_vertex>/);
+        assert.match(material.fragmentShader, /gl_FragColor\.a \*= exp\(-fogDensity/);
+        assert.match(material.fragmentShader, /gl_FragColor\.a \*= 1\.0 - smoothstep/);
+        assert.doesNotMatch(material.fragmentShader, /mix\(.*fogColor/);
+    }
+});
+
+test('HalfLight disables pre-lighting fog on twins and applies fog post-lighting in combine', () => {
+    require(path.join(repoRoot, 'runtime', 'reactor_3d_lighting.js'));
+    const mat = new THREE.MeshBasicMaterial({ color: 0xffffff });
+    Reactor3D.litMaterial(mat);
+    const twin = Reactor3D.HalfLight.twin(mat);
+    assert.equal(twin.fog, false, 'albedo pass draws unfogged so fog is never multiplied by light');
+    const fogScene = new THREE.Scene();
+    fogScene.fog = new THREE.Fog('#445566', 4, 20);
+    assert.equal(Reactor3D.HalfLight.hasFog(fogScene), true);
+    const glsl = Reactor3D.HalfLight.finishGlsl(false, false, true);
+    assert.match(glsl, /uniform vec3 rrFogColor;/);
+    assert.match(glsl, /c = mix\(c, rrFogColor, clamp\(rrFogF, 0\.0, 1\.0\)\);/);
+    const combine = Reactor3D.HalfLight.combineQuad(false, false, true);
+    assert.ok(combine.material.uniforms.rrFogColor && combine.material.uniforms.rrFogParams && combine.material.uniforms.rrLightZ);
+    Reactor3D.HalfLight._setFogUniforms(combine.material.uniforms, fogScene);
+    assert.equal(combine.material.uniforms.rrFogParams.value.x, 1);
+    assert.equal(combine.material.uniforms.rrFogParams.value.y, 4);
+    assert.equal(combine.material.uniforms.rrFogParams.value.z, 20);
+});
+
+test('HalfHaze.draw and Halo.draw pass a genuine THREE.Scene (overrideMaterial === null) when map fog is active', () => {
+    require(path.join(repoRoot, 'runtime', 'reactor_3d_lighting.js'));
+    const mapScene = new THREE.Scene();
+    const fog = new THREE.Fog('#445566', 4, 20);
+    mapScene.fog = fog;
+    const feeders = new THREE.Group();
+    const mesh = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.MeshBasicMaterial());
+    feeders.add(mesh);
+    mapScene.add(feeders);
+    const camera = new THREE.PerspectiveCamera();
+    const seen = [];
+    const fakeRenderer = {
+        autoClear: true,
+        capabilities: { isWebGL2: true },
+        info: { render: { calls: 0 }, autoReset: false },
+        getClearColor: c => c.set(0x000000),
+        getClearAlpha: () => 0,
+        setClearColor() {},
+        clear() {},
+        setRenderTarget() {},
+        render(sceneObj) {
+            seen.push({ isScene: sceneObj.isScene, overrideMaterial: sceneObj.overrideMaterial, fog: sceneObj.fog, children: sceneObj.children.slice() });
+            this.info.render.calls++;
+        }
+    };
+    Reactor3D.Halo.draw(fakeRenderer, { width: 64, height: 64 }, camera, feeders, 16, 16, fog);
+    assert.equal(seen[0].isScene, true);
+    assert.equal(seen[0].overrideMaterial, null, 'must be null (not undefined) so Three.js does not wipe mesh materials');
+    assert.equal(seen[0].fog, fog);
+    assert.equal(seen[0].children[0], feeders);
+    assert.equal(feeders.parent, mapScene, 'feeders parent must remain unchanged');
+});

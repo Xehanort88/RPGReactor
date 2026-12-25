@@ -9,26 +9,25 @@
   "activeLayerId": null,
   "previewMode": "single",
   "previewSingle": {
-    "categoryId": "elements",
-    "animationId": "frost-crystal",
+    "categoryId": "geometric",
+    "animationId": "pentachoron",
     "params": {
-      "crystalColor": "#6bc7f1",
-      "glintColor": "#d941e9",
+      "color": "#a060ff",
+      "edgeWidth": 2,
+      "scale": 0.6,
       "centerX": 0.5,
       "centerY": 0.5,
-      "size": 0.56,
-      "armCount": 11,
-      "branchDepth": 1,
-      "shimmerCycles": 5,
-      "sparkleCount": 19,
-      "lineWidth": 2,
-      "glowIntensity": 0.05,
-      "tiltX": 45,
-      "tiltY": 100,
-      "tiltZ": 11,
-      "cycX": -2,
-      "cycY": -2,
-      "cycZ": 3
+      "glow": 0.6,
+      "tiltX": 0,
+      "tiltY": 0,
+      "tiltZ": 0,
+      "speedXW": 1,
+      "speedZW": 0,
+      "speedYZ": 0,
+      "speedXZ": 0,
+      "speedXY": 0,
+      "texture": "RPGReactor-Logo.png",
+      "textureOpacity": 1
     }
   }
 }

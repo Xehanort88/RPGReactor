@@ -682,10 +682,18 @@ Game_Interpreter.prototype.clear = function() {
 // Frames did; either case. On unless System.json explicitly disables it.
 //-----------------------------------------------------------------------------
 
+Game_CharacterBase._rrFramesCache = new Map();
 Game_CharacterBase.rrFramesOf = function(name) {
     if ($dataSystem && $dataSystem.rrMultiFrames != null && !$dataSystem.rrMultiFrames) return 0;
-    const m = /\[(?:(\d+)F|F(\d+))\]/i.exec(String(name || ""));
-    return m ? Math.max(1, Number(m[1] || m[2])) : 0;
+    if (!name || typeof name !== "string" || name.indexOf("[") < 0) return 0;
+    const cache = this._rrFramesCache || (this._rrFramesCache = new Map());
+    const hit = cache.get(name);
+    if (hit !== undefined) return hit;
+    const m = /\[(?:(\d+)F|F(\d+))\]/i.exec(name);
+    const val = m ? Math.max(1, Number(m[1] || m[2])) : 0;
+    if (cache.size >= 512) cache.clear();
+    cache.set(name, val);
+    return val;
 };
 
 const _rrMultiMaxPattern = Game_CharacterBase.prototype.maxPattern;

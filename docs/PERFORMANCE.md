@@ -2,6 +2,34 @@
 
 > **GPU level numbers changed on 2026-11-11 (runtime 20261111.4).** A full-size level was added at the top of Auto quality's GPU ladder, so every GPU level named below in notes written before that date is one number higher now ("GPU 2" then is GPU 3 now). CPU levels are unchanged.
 
+## Intel Iris Xe laptop: VSync pacing, Vulkan/DX11 startup stalls, and 3D visual/lifecycle fixes (2026-12-16, runtimes 20261216.1 to 20261216.11)
+
+HP EliteBook 840 G8 (i5-1145G7, Iris Xe 15 W TDP, 1920x1080, 60 Hz display, weak tier), measured live in NW.js across OpenGL, Vulkan, and Direct3D 11 on Reactor Room (`Map001`), Mirror Room (`Map002`), and North Haven (`Map012`). Full engineering breakdown in [editor/changelog/0.99.8.5.md](../editor/changelog/0.99.8.5.md).
+
+- **60 Hz VSync pacing & editor playtest parking (`20261216.6`):** `Graphics.GpuPace.armed()` was skipping 20–30% of ticks under 60 Hz VSync (`30–34 fps` when the GPU could sustain `50–60 fps`). Bypassing `GpuPace` when `Graphics.FrameLimit.vsync()` is active, stopping `MapEditor3D` and `ModelPreview3D` rAF immediately during playtest (parking `MapEditor3D` after 1.5 s on weak GPUs), and skipping hidden-layer `Tilemap._prepareV8Frame` syncs restored smooth 60 Hz pacing with `gpuPaceWaited: 0`:
+  - **Reactor Room (60 Hz VSync, OpenGL):** High `34.5 → 49.6` presented fps (`29.5 → 54.3` F2 fps), Medium `45.2 → 54.0` fps, Auto `57.2` fps, Low `59.9` fps.
+- **Cold-cache Vulkan / DX11 shader warmup stalls (`20261216.8`):** capped weak-GPU shader warmup bursts (`WEAK_COMPILES_PER_FRAME: 3`, `WEAK_PASS_COMPILES_PER_FRAME: 4`, `WEAK_MAX_IN_FLIGHT: 6`) and wrapped custom opening portal draws in `ShaderWarmup.passHide`/`show`:
+  - **Vulkan (High, 60 Hz VSync, cold cache):** `maxFreezeMs` `1,200 → 433 ms` (-64%), `totalFreezeMs` `5,650 → 1,432 ms` (-75%), settled **59.8 fps** (`gapP50: 16.7 ms`, `gapP95: 16.7 ms`).
+  - **Direct3D 11 (High, 60 Hz VSync, cold cache):** `maxFreezeMs` `4,833 → 3,233 ms`, `totalFreezeMs` `16,116 → 10,949 ms` (-32%), settled `gapP50` `49.9 → 33.3 ms`, `gapP95` `466.4 → 83.2 ms`.
+  - **OpenGL (High, 60 Hz VSync, cold cache):** `maxFreezeMs: 1,233 ms`, settled `gapP50: 16.7 ms`.
+- **Visual & gameplay correctness fixes verified live on Intel Iris Xe (`20261216.5–.11`):**
+  - Fixed linear GLB clip loading (`let picked = null;` outside `CUBICSPLINE` in `readGlbClips`, restoring `Elija`'s 72 clips) and removed `HalfHaze.WEAK_REUSE_EVERY` / `ClothChains.WEAK_FOLLOWER_STRIDE` / overly aggressive party-model LODs (`WEAK_SKINNED_MIN_INDICES = 30000`).
+  - Eliminated Effekseer Reactor Core white-sheet flashes (`GpuEffects.convert` emits `vec4(0.0)` outside `uvMax` instead of clamping edge pixels, removed partial scissor, `reuseTargets = false`, per-frame `batch = false`, guarded `isRenderTargetTexture` disposal; `0` white spikes across 200-frame centered scans).
+  - Fixed custom opening placement (`mesh.updateMatrix()`, unfreezing `matrixAutoUpdate`), walking wall-jitter (redraw nearby openings `<= 18` tiles every moving frame, reuse when still or far), and monitor/console video respawn after returning through a seamless custom opening (`updateTriggeredEffects` clears stale `holder.videos`/`videosAsked` when `manager.descriptor(videoId)` is absent; `14/14` Reactor Room media surfaces restored on `Map 1 → Map 2 → Map 1`).
+  - Fixed Low-preset `blob-shadows` depth occlusion (parented under `mapScene.belowGroup()`), excluded character-attached lights (`attached: !!light.attach`) from `LightVolume` voxel bakes (eliminating grey `"torch"` smudging on Fleagus's hair and unnecessary walking voxel bakes), redrew near sun dynamic cascade (`k === 0`) every dirty frame (`minGap = 1`, eliminating 30 Hz self-shadow strobing on walking characters' backs in North Haven), and fixed North Haven waterfall cliff chunk seams and black vertical strips (`WEAK_ROCK_STEP = 0`, widened chunk-neighbor padding, pre-branch `dFdx`/`dFdy` + `textureGrad` in `triplanarMaterial`).
+
+## Intel Iris Xe laptop: 3D lighting, shadows, reflections, editor, Forge, and playtest fixes (2026-12-15, runtime 20261215.1)
+
+HP EliteBook 840 G8 (i5-1145G7, Iris Xe 15 W TDP, 1920x1080, weak tier), measured across live NW.js gameplay probes, `bench.cjs --walk`, `nw-game-profile.cjs`, and `nw-3d-profile.cjs`. Full engineering list in [editor/changelog/0.99.8.5.md](../editor/changelog/0.99.8.5.md).
+
+- **3D runtime, lighting, shadows, and reflections (`20261215.1`):** stamped uniform-array uploads (`Reactor3D.sendUniformArray`), fast `LightGrid` early-out when no light reaches the grid, envelope-radius caching for pulsing/flickering lights so static shadow rows and 2D prop shadow maps clip smoothly in the shader instead of re-rendering per frame, incremental `DataArrayTexture.addLayerUpdate` piece uploads with cached layer bytes, Early-Z depth writes on uncovered `ClothChains` coats, sliced GLB clip typed arrays (releasing multi-MB raw GLB buffers), mutated-only restore in `Graphics.FramePacing.swapPoses`, static prop matrix holds in `BattleRoom`, and synced bundled templates (`sync-runtime.cjs`).
+- **Playtest animation & streaming visual fixes:** restricted `_rrPropSkip` in `syncCharacterModels` to un-animated, non-moving static props (fixing a `gcd(propEvery, animationStride) > 1` modulo deadlock at `c4`/`c5` that froze animated 3D models and delayed moving NPCs), kept `stride = 1` + pose blending for actively moving party followers in `animationDue` (capping moving near-camera NPC floor stride at `2`), marked async `Bitmap` and GLB textures with `rrPending` in `materialTexture` and `_loadGlbTexture` so streamed walls and props wait in `ShaderWarmup` instead of flashing solid white (`0xffffff`), upgraded `ShaderWarmup._sceneSig` + `DrawBatches._buildGen` to detect nested and 1-for-1 mesh replacements, and removed a vertex early `return` from `foliageBody` that left varyings uninitialized.
+- **Editor 3D & Forge builders:** added `MeshBvh` direct index reads, `QuadricDecimator` cached face normals, `PieceBuilderManager` batch piece strokes, `EventPreviewModels` async reads and background LOD attachment, `MediaSurfacePreviewManager` numeric change skip (`0.0%` inclusive profile share), `PropBuilder` geometry/box/checksum reuse, `CharacterCloth` worker `slim()` garment-index retention (stripping 14k-vertex `Body` skin index/normals), and `VehicleFinish` typed-array welded-corner accumulation.
+- **Live Intel Iris Xe verification:**
+  - Live NW.js dashing gameplay probe (`--use-angle=gl`, uncapped): **0** unready/white texture draws, **0** WebGL/console errors, and continuous pose updates across all 4 party characters and in-view animated props (**77.3 fps**, `p95Gap 18.2 ms` dashing in Reactor Room at `g3c5`; **66.7 fps**, `gpuRecent 7.43 ms` at `g3c2`; **53.9 fps** dashing through North Haven Town Square at `g3c2`).
+  - V8 CPU game profile (`nw-game-profile.cjs`, Reactor Room): `renderCpuMsPerFrame 1.98 ms`, `syncCharacterModels ~0.8 ms/frame`.
+  - Live Editor 3D profile (`nw-3d-profile.cjs`, Reactor Room, 1280x720): `p50 16.7 ms` (60 fps V-Sync), `meanMs 18.46 ms`, `MapEditor3D.renderFrame` self-time `0.16 ms/frame`.
+
 ## Intel Iris Xe laptop: freezes, load times, throughput, Low shadows and reflections (2026-12-10, runtimes 20261210.5 to 20261210.7)
 
 HP EliteBook 840 G8 (i5-1145G7, Iris Xe 15 W TDP, 1920x1080, weak tier), the Demo in one muted NW.js window, uncapped, measured with `bench.cjs --walk` (3 rounds x 4 s) and live map-load probes. Details and kill switches for each change are in [editor/changelog/0.99.8.4.md](../editor/changelog/0.99.8.4.md).
@@ -897,3 +925,47 @@ The sixteen FurnitureProp forms stay below 12,000 triangles per generated object
 Preview49 / runtime 20261029.8: all 149 wardrobe definitions build as standalone equipment. The focused run passes 85 tests. Native pop-out checks cover eight garment forms, real exported skinning on a bent arm, body fit, Undo/Redo and save/reopen; the authored samples keep 512–2048-pixel textures. Hair checks cover all 52 styles on both body types, plus native front/rear and matching-camera comparisons. Evidence, artwork review and fitting limits: [CHARACTER-QUALITY.md](CHARACTER-QUALITY.md), local `scratchpad/forge-wearables-hair-20261029/review.html`.
 
 Garment edits cache the unchanged reference body. Equipping fits the mesh once; existing character bones animate it. Each garment's parts share a skin palette, and bounds are prepared before drawing. Skin masking and headwear visibility change on equipment updates, with original skin/visibility restored on removal. Cleanup releases owned fitted buffers, materials and palettes. These are correctness and visual checks; physical frame rates were not benchmarked. Full studio captures use the documented Mesa Zink/Vulkan path on the RTX 5070.
+
+## Seamless transition & roaming micro-stutter pass — 2026-12-19
+
+Measured live on the RTX 5070 desktop (Linux X11 headless display, NW.js 0.120.0) across a 16-second Map 1 (`Reactor Room`) roam → ladder climb → Map 12 (`Forest Path`) crossing route, plus a 28-second Map 1 → Map 12 → Map 11 double-crossing verification:
+
+| Phase | Metric | Before | After |
+| --- | --- | --- | --- |
+| Map 1 roaming (301 frames) | Slow renders ≥ 8 ms (opening `linkProgram` stall) | 1 (10.9–210.6 ms) | **0** |
+| Map 1 roaming | `workMax` / `workP99` | 16.3–215.2 ms / 10.2 ms | **9.0 ms / 8.3 ms** |
+| Map 1 roaming | Frames ≥ 8 ms / `dtMax` | 10 / 17.6–215.5 ms | **4 / 17.6 ms** (0 drops) |
+| Ladder climb (559 frames) | Frames ≥ 8 ms / `workP99` | 5 / 7.6 ms | **1 (crossing only) / 6.8 ms** |
+| Ladder climb | `climbLadder` spikes (6 party members) | 6 × 3.1–6.3 ms | **0** |
+| Map 12 crossing & walk (99 frames) | `dtP95` / `dt ≥ 22 ms` | 20.6 ms / 4 | **17.5 ms / 3** |
+| Per-frame passes | `ShaderWarmup.passHide` / `Reflections.update` | 0.6–2.8 ms / 1.2–2.5 ms | **0.2–0.6 ms / 0.4–1.4 ms** |
+
+Key root causes fixed:
+
+- **`Openings.prepareViews` synchronous compiles:** ran `GeometryDetail.begin` and `FrustumCullHolders.begin` before `ShaderWarmup.passHide` and passed `scene` (instead of bare `body.group` with no fog/lights) so cross-map openings never miss the program cache on draw.
+- **Fog & environment shader churn:** kept zero-density `THREE.FogExp2(0x000000, 0)` on clear maps (`ZERO_FOG_EXP2`, `HalfLight.hasFog` requires `density > 0`), fixed `ShaderWarmup` `envMismatch` checks against Three.js's `props.environment`, capped live idle uniform reads to 1/tick, checked `__reactorGroundSlope` textures in `picturesReady`, and gated live texture uploads on `_inFlight === 0` and 2 uploads/frame.
+- **Cubemap mipmap & `passHide` overhead:** throttled `Reflections.update` `mipmapsAutoUpdate` to regenerate full cubemap mipmaps once per 6-face cycle (instead of 30×/sec), deduplicated ready materials per `passHide` pass, fast-pathed `noteSent`, and replaced `for..in` material walks with direct texture-slot checks on Three.js materials.
+- **Ladder & crossing CPU bursts:** registered departed maps before `queueLadder`, added a 12-frame cooldown on failed follower A\* retries, pre-resolved `climbLadder` library clips one per quiet frame, staged neighbor terrain floor chunks 1/frame (`makeGroundChunkGeometry`), pre-warmed level collision masks during climbs, capped dense multi-mesh collision sampling to 40k triangles, trimmed live foliage chunk budget to 1.5 ms, and deferred previous-scene 2D PIXI teardown by one tick on seamless crossings.
+- **Note on speculative background neighbor shader pre-warming:** an A/B test pre-compiling neighbor/level shaders during live walking increased GPU-process frame drops on Map 12 (`dtMax` 43.3 → 64–70 ms) and was intentionally omitted.
+
+## High-speed vehicle & multi-map 3D streaming pass — 2026-12-19
+
+Measured live on the RTX 5070 desktop (Linux X11 headless display, NW.js 0.120.0) flying the Shuttle rapidly across 6 connected Demo maps (`Map 12 → 11 → 10 → 9 → 8 → 5 / North Haven`, 14,198 pieces on Map 5):
+
+| Metric | Before | After | Delta |
+| --- | --- | --- | --- |
+| `dtMax` (worst frame) | 116.6 ms | **44.5 ms** | **−62%** |
+| `dtP99` | 49.7 ms | **27.1 ms** | **−45%** |
+| `dtP95` / `dtP50` | 17.8 ms / 16.8 ms | **17.6 ms / 16.8 ms** | Locked 60 FPS |
+| Frames ≥ 50 ms (`dt50`) | 12 | **0** | **−100%** |
+| Frames ≥ 35 ms (`dt35`) | 21 | **5** | **−76%** |
+| Frames ≥ 22 ms (`dt22`) | 40 | **32** | **−20%** |
+| `workMax` | 48.4 ms | **42.1 ms** | **−13%** |
+| Synchronous mid-flight `SYNC_LINK`s | 7 | **0** | **−100%** (5/5 seamless crossings, `0.6–1.8 ms` adopt) |
+
+Universal streaming and shader fixes applied:
+
+- **Incremental piece, tile, water & ground staging:** added `Reactor3D.stepPieceIndex(mapData, budgetMs)` to avoid ~40 ms single-frame stalls on dense maps, sliced dense multi-material piece chunks inside `layQueuedPieces(budget)`, prevented rock chunks from stacking onto full frames, sliced `_deferredTiles` under a 3 ms budget, added incremental `addWaterRegion` / `layQueuedWater(budget)` laying, and deferred staged neighbor `groundLayers` canvas readbacks via a 1-layer/frame `_groundPackQueue`.
+- **Coalesced `LayeredPieces` & `DrawBatches` budgeting:** shared one `BUILD_MS` budget across all scenes in `DrawBatches.flush`, coalesced batch/texture-array rebuilds while `_pieceQueue` is streaming, pre-registered all dirty layered batch materials up front, populated `_layerCache`/`_detailCache` incrementally via `LayeredPieces.prepareCache(mapScene, budgetMs)` on quiet frames, guarded `paramsDirty` to call `syncParams`, and deferred live `detail` texture-array rebuilds by 1 frame after `albedo`.
+- **Adaptive vehicle cadence & collision-free staging:** accelerated neighbor staging cadence (`FAST_PACE: 3`, depth-1 pace `2`) and look-ahead reach (`1.5× AHEAD`) while riding vehicles, prevented same-frame collisions between `Neighbors.stage`, `Neighbors.upkeep`, `Neighbors.strip`, and `Neighbors.removeBody` (`_pendingUnrelays`), fixed `Neighbors.mainBusy` queue checks, and added a post-crossing `ModelJoins.budget()` quiet window.
+- **Zero mid-flight synchronous shader compiles:** kept full-detail meshes visible while async-compiling un-morphed LOD variants, separated morph vs non-morph keys in `ShaderWarmup.passHide`, warmed `HalfHaze.warmList()` with `ZERO_FOG_EXP2` and `waterHazeMaterial`, pre-warmed `GpuEffects.warmColourPass` behind the initial loading fade, and tracked `ShaderWarmup` in-flight compiles per renderer (`inFlightFor(renderer)`).

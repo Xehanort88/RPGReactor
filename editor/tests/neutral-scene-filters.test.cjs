@@ -40,3 +40,28 @@ test('a blend that cuts the backdrop deep in the scene is found within SCENE_PAS
 });
 
 test('legacy oversaturation keeps the scene colour pass even with a neutral final matrix',()=>{const x=fixture(),tone=x.filters[2];tone.setLegacyTone(true);tone.setColorTone([0,0,0,-255]);assert.equal(x.draw()[2],true);tone.setColorTone([0,0,0,0]);assert.equal(x.draw()[2],false);});
+
+test('a plugin filter left on a layer costs no pass while it is switched off, and has its isolation back on the frame it is on',()=>{
+ for(const layer of ['scene','ss','base']){
+  const x=fixture(),f={blendMode:'normal',enabled:false};x[layer].filters.push(f);assert.deepEqual(x.draw(),[false,false,false],layer+': off');
+  f.enabled=true;assert.deepEqual(x.draw(),[true,true,true],layer+': on');
+  f.enabled=false;assert.deepEqual(x.draw(),[false,false,false],layer+': off again');
+  x[layer].filterArea={};assert.deepEqual(x.draw(),[true,true,true],layer+': a filterArea still keeps the passes');
+ }
+ const x=fixture(),own=new x.C();own.enabled=false;own.alpha=.5;x.base.filters.push(own);assert.deepEqual(x.draw(),[false,false,false],'a ColorFilter of a plugin, off');
+ own.enabled=true;assert.deepEqual(x.draw(),[true,true,true],'the same, on');
+});
+test('an engine colour pass that is switched off does not hold up the others',()=>{
+ const x=fixture(),tone=x.filters[2];tone.matrix[18]=.5;assert.deepEqual(x.draw(),[true,true,true]);
+ tone.enabled=false;assert.deepEqual(x.draw(),[false,false,false]);
+});
+test('on an enlarged canvas the neutral passes are skipped too, and a needed one draws at the screen\'s own pixels',()=>{
+ for(const resolution of [1,1.25,2]){
+  const x=fixture();x.renderer.resolution=resolution;
+  assert.deepEqual(x.draw(),[false,false,false],'at '+resolution);
+  assert.deepEqual(x.filters.map(f=>f.resolution),['inherit','inherit','inherit'],'never one pixel to a game pixel, stretched back');
+  x.filters[0].setBlendColor([0,0,0,125]);assert.deepEqual(x.draw(),[true,false,false]);
+ }
+ // One a plugin set to a resolution of its own changes the picture: it keeps its pass unless that is the screen's.
+ const y=fixture();y.renderer.resolution=2;y.filters[0].resolution=1;assert.equal(y.draw()[0],true);y.filters[0].resolution=2;assert.equal(y.draw()[0],false);
+});

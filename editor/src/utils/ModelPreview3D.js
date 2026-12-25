@@ -167,6 +167,7 @@ class ModelPreview3D {
             }
         };
         soft(3, 2, 3, 4, 4, 9, '#fff2e4');
+        soft(3.2, 0.9, 0.4, 4.6, 1.8, 7.5, '#fff7ee');
         soft(2, 3, -4, 2.5, 2, 3.5, '#dfe8ff');
         soft(4, 1, -1, 3, -5, 6, '#e8eeff');
         soft(8, 8, 0, -0.9, 0, balanced ? 1.0 : 0.6, balanced ? '#b4c2ce' : '#8a7a6a');
@@ -351,6 +352,9 @@ class ModelPreview3D {
         this.object.add(model);
         ModelPreview3D.isolateLighting(this.object);
         this.scene.add(this.object);
+        this.object.updateMatrixWorld?.(true);
+        this.object.traverse?.(node => { node.updateMatrix?.(); node.matrixAutoUpdate = false; });
+        Reactor3D.StillGroup?.holdStatic?.(this.object);
         this.textures = ModelPreview3D.collectTextures(template, this.object);
         this.textureVersion = -1;
         this.lastInputAt = performance.now();
@@ -368,8 +372,28 @@ class ModelPreview3D {
         // reading its rectangle forces a layout, and the loop runs at the
         // display's refresh rate whether or not anything moved.
         this.unwatchSize = ModelPreview3D.watchSize(this.canvas, () => { this.sizeDirty = true; });
+        this._wakeOnPlaytest = () => {
+            if (this.disposed || !this.renderer || this.raf) return;
+            const hidden = typeof document !== 'undefined' && document.hidden;
+            const playtest = typeof window !== 'undefined' && !!window.reactor?.playtestManager?.ownsGpu?.();
+            if (!hidden && !playtest) {
+                this.lastFrameAt = 0;
+                this.raf = requestAnimationFrame(this.tick);
+            }
+        };
+        if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+            window.addEventListener('rr-playtest-state', this._wakeOnPlaytest);
+        }
+        if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+            document.addEventListener('visibilitychange', this._wakeOnPlaytest);
+        }
         this.tick = now => {
-            if (this.disposed || !this.renderer) return;
+            if (this.disposed || !this.renderer) { this.raf = 0; return; }
+            if ((typeof document !== 'undefined' && document.hidden)
+                || (typeof window !== 'undefined' && window.reactor?.playtestManager?.ownsGpu?.())) {
+                this.raf = 0;
+                return;
+            }
             if (this.sizeDirty || !this.unwatchSize) {
                 this.sizeDirty = false;
                 const rect = this.canvas.getBoundingClientRect();
@@ -462,6 +486,15 @@ class ModelPreview3D {
         this.raf = 0;
         this.unwatchSize?.();
         this.unwatchSize = null;
+        if (this._wakeOnPlaytest) {
+            if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+                window.removeEventListener('rr-playtest-state', this._wakeOnPlaytest);
+            }
+            if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+                document.removeEventListener('visibilitychange', this._wakeOnPlaytest);
+            }
+            this._wakeOnPlaytest = null;
+        }
         this.textures = [];
         this.canvas.removeEventListener('pointerdown', this.pointerDown);
         window.removeEventListener('pointermove', this.pointerMove);

@@ -233,7 +233,8 @@ test('the scene lays pieces down per material and can lay them again alone', () 
     assert.deepEqual(asked.filter(name => /_(normal|rough)$/.test(name)).sort(), ['Stone_normal', 'Stone_rough'], 'only a material with an image is asked for its normal and roughness maps');
     const stone = scene._pieceMeshes.find(m => m.userData.pieceMaterial === 'Stone');
     assert.ok(stone.material.map && stone.material.map.wrapS === THREE.RepeatWrapping, 'a material image repeats');
-    assert.equal(stone.geometry.attributes.position.count, 2 * 10 * 3, 'two blocks side by side on the ground: five faces each (a bottom, no shared face), ten triangles');
+    assert.equal((stone.geometry.index || stone.geometry.attributes.position).count, 2 * 10 * 3, 'two blocks side by side on the ground: five faces each (a bottom, no shared face), ten triangles');
+    if (stone.geometry.index) assert.equal(stone.geometry.attributes.position.count, 2 * 5 * 4, 'indexed quads share vertices per face (4 verts per quad instead of 6)');
     assert.equal(scene._pieceMeshes.find(m => m.userData.pieceMaterial === 'Wood').material.map, null, 'a missing image draws plain');
     assert.equal(stone.matrixAutoUpdate, false, 'still, like the rest of the world');
     assert.equal(scene._meshes.length, 3);
@@ -1440,8 +1441,8 @@ test('rock tops, tints and the rock brush: rows, filled areas, each rock its own
     const shader = { uniforms: {}, vertexShader: '#include <common>\n#include <project_vertex>', fragmentShader: '#include <common>\n#include <map_fragment>' };
     shaded.onBeforeCompile(shader);
     // (Each lookup takes the view's mip bias: Reactor3D.MipBias, zero at full size.)
-    // A side turned almost away is not looked up at all (TRIPLANAR_FAST, runtime 20261209.8).
-    assert.match(shader.fragmentShader, /if \(rrTriW\.x > 0\.02\) sampledDiffuseColor \+= texture2D\(map, vRRTriPos\.zy \* rrTriScale, rrMipBias\) \* rrTriW\.x;\n\tif \(rrTriW\.y > 0\.02\) sampledDiffuseColor \+= texture2D\(map, vRRTriPos\.xz \* rrTriScale, rrMipBias\) \* rrTriW\.y;/);
+    // A side turned almost away is not looked up at all (TRIPLANAR_FAST, explicit gradients before the branch).
+    assert.match(shader.fragmentShader, /vec3 rrTriDx = dFdx\(rrTriP\) \* rrTriMip, rrTriDy = dFdy\(rrTriP\) \* rrTriMip;\n\tvec4 sampledDiffuseColor = vec4\(0\.0\);\n\tif \(rrTriW\.x > 0\.02\) sampledDiffuseColor \+= textureGrad\(map, rrTriP\.zy, rrTriDx\.zy, rrTriDy\.zy\) \* rrTriW\.x;\n\tif \(rrTriW\.y > 0\.02\) sampledDiffuseColor \+= textureGrad\(map, rrTriP\.xz, rrTriDx\.xz, rrTriDy\.xz\) \* rrTriW\.y;/);
     R.TRIPLANAR_FAST = false;
     try {
         const plain = {}; R.triplanarMaterial(plain, 5);
@@ -1585,4 +1586,21 @@ test('out of order: Ctrl+Z mid-drag takes back the drag, a turn at the map edge 
     assert.match(bar, /if \(!snapshot && \(placed \|\| s\.kind === 'many'\)\) snapshot = manager\._snapshot\(manager\.currentMap\(\)\);/);
     assert.match(bar, /RRColorPopup\.bind\(surfaceTint, hex => \{ setSurface\(\{ tint: hex \}, !recorded\); recorded = true; \}\);/);
     assert.match(view, /'move:' \+ manager\.selectedGroup \+ ':' \+ stamp\.size\.join\('x'\)/);
+});
+
+test('each fence face shows the whole assigned texture on posts and joined rails', () => {
+    loadThree();
+    const R = require('../../runtime/reactor_3d.js');
+    const fence = { id: 1, kind: 'fence', x: 2, y: 2, z: 0, rot: 0, material: 'Wood' };
+    const neighbors = [{ ...fence, id: 2, x: 3 }, { ...fence, id: 3, x: 1, y: 1 }];
+    for (const pieces of [[fence], [fence, ...neighbors]]) {
+        for (const indexed of [false, true]) {
+            const uv = R.pieceGeometry([fence], mapWith(pieces), indexed).attributes.uv.array;
+            const expected = indexed ? [0, 0, 1, 0, 1, 1, 0, 1] : [0, 0, 1, 0, 1, 1, 0, 0, 1, 1, 0, 1];
+            assert.ok(uv.length > 0 && uv.length % expected.length === 0);
+            for (let i = 0; i < uv.length; i += expected.length) {
+                assert.deepEqual(Array.from(uv.subarray(i, i + expected.length)), expected);
+            }
+        }
+    }
 });

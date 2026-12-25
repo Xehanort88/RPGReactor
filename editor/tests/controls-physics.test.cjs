@@ -530,6 +530,71 @@ test('a jump to a ladder takes hold of it as the rise ends, and holds there; und
     assert.equal(P.ladderInReach(who), null, 'under its foot there is nothing to hold');
 });
 
+test('climbing down a ladder into the map under, the followers not on it yet come down it in turn, never over the hole', () => {
+    // Owner, 2026-12-16: down from the Lake road into the Reactor room the followers "fall down the hole", and
+    // "teleport to be underneath me on the ladder instead of climbing down from above".
+    const c = sandbox();
+    class Game_Follower {}
+    c.Game_Follower = Game_Follower;
+    c.Game_Followers = { APPEAR_FRAMES: 16 };
+    const located = [];
+    c.Game_CharacterBase = { prototype: { locate(x, y) { this.x = x; this.y = y; located.push([x, y]); } } };
+    c.Reactor3D = { isMap3D: () => true, TERRAIN_SLOPE_LIMIT: 0.75, groundHeightAt: () => 0, ladderAt: (m, x, y) => (x === 2 && y === 8 ? { dir: 4, bottom: 0, top: 27 } : null) };
+    c.$dataMap = { reactor3d: {} };
+    const make = (x, y, extra) => Object.assign(new Game_Follower(), { x, y, _reactorAlt: 26.8, isVisible() { return !this._rrLadderQueue; }, setDirection() {}, setOpacity() {} }, extra);
+    const first = make(2, 8, { _reactorOnLadder: true, _reactorAlt: 26.9 });
+    const second = make(2, 9), third = make(3, 7);
+    const player = { x: 2, y: 8, _reactorAlt: 24.4, _reactorOnLadder: true, followers: () => ({ _data: [first, second, third] }) };
+    c.$gamePlayer = player;
+    const P = c.ReactorPhysics;
+    assert.equal(P.queueLadder(player, 'below'), 2, 'the two still on the floor up there wait; the one on the ladder climbs on');
+    assert.ok(second._rrLadderQueue && third._rrLadderQueue && !first._rrLadderQueue);
+    assert.equal(P.ladderQueueWaits(second), true, 'the one before it is not a body length under the top yet');
+    first._reactorAlt = 27 - P.LADDER_GAP - 0.1;
+    player._reactorAlt = first._reactorAlt - P.LADDER_GAP;
+    assert.equal(P.ladderQueueWaits(third), true, 'the third waits for the second, still queued');
+    assert.equal(P.ladderQueueWaits(second), false, 'its turn');
+    assert.deepEqual([second.x, second.y, second._reactorAlt, second._reactorOnLadder], [2, 8, 27, true], 'on the ladder at its top, holding it');
+    assert.equal(second._rrAppear, 16, 'coming into sight');
+    // A leader at the ladder's foot that has let go still holds its place: the one behind stays a body length up.
+    Object.assign(first, { _reactorOnLadder: false, _reactorAlt: 0 });
+    Object.assign(second, { _reactorAlt: 5 });
+    assert.ok(Math.abs(P.followerLadderTarget(second).target - P.LADDER_GAP) < 1e-9);
+    assert.match(read('runtime/reactor_objects_map.js'), /this\._followers\.rrShift\(-ox, -oy, level\.rise, opening \|\| null\);\n\s+\/\/ Crossed on a ladder[^\n]*\n\s+if \(typeof ReactorPhysics !== "undefined" && ReactorPhysics\.queueLadder\) ReactorPhysics\.queueLadder\(this, level\.side\);/);
+    assert.match(read('runtime/reactor_objects_followers.js'), /if \(follower\._rrLadderQueue\) return true;/, 'a queued follower is not seen');
+});
+
+test('a ladder two tiles wide is one ladder: the party takes it in turn, a body length apart, its leader first', () => {
+    // Owner, 2026-12-16: on the Reactor room's ladder (two tiles side by side, climbed west) the squad climbed at
+    // the same time, clipped through each other and passed the player: the rules judged by cell.
+    const c = sandbox();
+    class Game_Follower {}
+    c.Game_Follower = Game_Follower;
+    const ladders = { '2,7': { dir: 4, bottom: 0, top: 27 }, '2,8': { dir: 4, bottom: 0, top: 27 }, '2,10': { dir: 4, bottom: 0, top: 27 }, '3,8': { dir: 8, bottom: 0, top: 5 } };
+    c.Reactor3D = { isMap3D: () => true, TERRAIN_SLOPE_LIMIT: 0.75, groundHeightAt: () => 0, ladderAt: (m, x, y) => ladders[x + ',' + y] || null };
+    c.$dataMap = { reactor3d: {} };
+    const first = Object.assign(new Game_Follower(), { x: 3, y: 7, _reactorAlt: 0, isVisible: () => true });
+    const second = Object.assign(new Game_Follower(), { x: 4, y: 7, _reactorAlt: 0, isVisible: () => true });
+    const player = { x: 2, y: 8, _reactorAlt: 1, _reactorOnLadder: true, followers: () => ({ _data: [first, second] }) };
+    c.$gamePlayer = player;
+    const P = c.ReactorPhysics;
+    assert.equal(P.sameLadder(2, 7, 2, 8), true, 'side by side across its width');
+    assert.equal(P.sameLadder(2, 8, 2, 10), false, 'a gap between them: two ladders');
+    assert.equal(P.sameLadder(2, 8, 3, 8), false, 'climbed another way');
+    assert.equal(P.ladderStepWaits(first, 2, 7), true, 'the player holds the tile beside it a tile up: it would climb in the player');
+    player._reactorAlt = P.LADDER_GAP + 0.1;
+    assert.equal(P.ladderStepWaits(first, 2, 7), false, 'a body length up: its turn');
+    // The second waits for the first, standing by the foot and not yet on the ladder, though there is room.
+    Object.assign(first, { x: 3, y: 8 });
+    assert.equal(P.ladderStepWaits(second, 2, 7), true, 'its leader goes first');
+    Object.assign(first, { x: 2, y: 7, _reactorOnLadder: true, _reactorAlt: P.LADDER_GAP + 0.2 });
+    Object.assign(second, { x: 3, y: 7 });
+    assert.equal(P.ladderStepWaits(second, 2, 8), false, 'its leader is a body length up the other tile');
+    // On the other tile from its leader, it climbs to a body length under it, not to it.
+    Object.assign(second, { x: 2, y: 8, _reactorOnLadder: true, _reactorAlt: 0 });
+    assert.ok(Math.abs(P.followerLadderTarget(second).target - 0.2) < 1e-9, 'a body length under its leader on the tile beside it');
+});
+
 test('a follower steps onto a ladder only a body length from whoever of the party holds it, and climbs at the player\'s pace', () => {
     const c = sandbox();
     class Game_Follower {}
@@ -583,4 +648,136 @@ test('a falling body can steer within a multi-tile level opening or onto a ladde
     P.FALL_STEER_LADDER = false;
     faller._reactorAlt = 15;
     assert.equal(P.canSteerFall(faller, 25, 23, 25, 24), false, 'kill switch disables fall steering');
+});
+
+test('trailing followers on a through-level ladder keep climbing to the rim and never step off mid-shaft', () => {
+    const c = sandbox();
+    class Game_Follower {}
+    c.Game_Follower = Game_Follower;
+    const throughLadder = { dir: 4, bottom: -5, top: 22, through: 1 };
+    c.Reactor3D = {
+        isMap3D: () => true,
+        TERRAIN_SLOPE_LIMIT: 0.75,
+        groundHeightAt: (m, x, y) => (x < 97 ? 21.8 : -5),
+        ladderAt: (m, x, y) => (x === 97 && y === 54 ? throughLadder : null)
+    };
+    c.$dataMap = { reactor3d: {} };
+    const f0 = Object.assign(new Game_Follower(), { x: 97, y: 54, _reactorAlt: 13.8, _reactorOnLadder: true, isVisible: () => true });
+    const f1 = Object.assign(new Game_Follower(), { x: 97, y: 54, _reactorAlt: 10.8, _reactorOnLadder: true, isVisible: () => true });
+    // Leader stepped off the rim and walked downhill below ladder.top (alt = 15.5 < 22).
+    const player = { x: 90, y: 50, _reactorAlt: 15.5, _reactorOnLadder: false, followers: () => ({ _data: [f0, f1] }) };
+    c.$gamePlayer = player;
+    const P = c.ReactorPhysics;
+    assert.equal(P.followerLadderTarget(f0).target, 22, 'climbs all the way to the rim even when leader walked downhill');
+    assert.equal(P.followerClimbing(f0), true);
+    // f1 is holding exactly LADDER_GAP below f0 on the same ladder mid-shaft: still climbing, must not step off.
+    assert.ok(Math.abs(f1._reactorAlt - P.followerLadderTarget(f1).target) < 0.05);
+    assert.equal(P.followerClimbing(f1), true, 'mid-shaft follower spacing behind another climber stays climbing');
+});
+
+test('a follower approaching a climbing leader routes around solid walls instead of walking through them', () => {
+    const c = gameSandbox();
+    // Alcove walls like Map 1: south wall at y=10 (x=0..4), west wall at x=0..1 (y=6..10), north wall at y=6 (x=0..4).
+    const isWall = (x, y) => (x < 0 || y < 0 || x >= 12 || y >= 14)
+        || (x <= 1 && y >= 6 && y <= 10)
+        || (x <= 4 && (y === 6 || y === 10));
+    const stepXY = (x, y, d) => [x + (d === 6 ? 1 : d === 4 ? -1 : 0), y + (d === 2 ? 1 : d === 8 ? -1 : 0)];
+    c.$dataMap = { width: 12, height: 14, reactor3d: {} };
+    c.$gameMap = {
+        roundXWithDirection: (x, d) => stepXY(x, 0, d)[0],
+        roundYWithDirection: (y, d) => stepXY(0, y, d)[1]
+    };
+    c.Reactor3D = {
+        isMap3D: () => true,
+        hasPieces: () => false,
+        TERRAIN_SLOPE_LIMIT: 0.75,
+        groundHeightAt: () => 0,
+        ladderAt: (m, x, y) => (x === 2 && y === 8 ? { dir: 4, bottom: 0, top: 26 } : null)
+    };
+    const bfsDir = (sx, sy, gx, gy, canPass) => {
+        const seen = new Set([`${sx},${sy}`]);
+        const q = [];
+        for (const d of [2, 4, 6, 8]) {
+            if (!canPass(sx, sy, d)) continue;
+            const [nx, ny] = stepXY(sx, sy, d);
+            if (nx === gx && ny === gy) return d;
+            seen.add(`${nx},${ny}`);
+            q.push([nx, ny, d]);
+        }
+        while (q.length) {
+            const [cx, cy, first] = q.shift();
+            for (const d of [2, 4, 6, 8]) {
+                if (!canPass(cx, cy, d)) continue;
+                const [nx, ny] = stepXY(cx, cy, d);
+                const k = `${nx},${ny}`;
+                if (seen.has(k)) continue;
+                if (nx === gx && ny === gy) return first;
+                seen.add(k);
+                q.push([nx, ny, first]);
+            }
+        }
+        return 0;
+    };
+    const follower = Object.assign(new c.Game_Follower(), {
+        x: 3, y: 11, _realX: 3, _realY: 11, _through: true, _reactorGround: 0, _reactorAlt: 0, _moved: false,
+        isVisible: () => true,
+        deltaXFrom(tx) { return this.x - tx; },
+        deltaYFrom(ty) { return this.y - ty; },
+        canPass(x, y, d) {
+            if (this._through) return true;
+            const [nx, ny] = stepXY(x, y, d);
+            return !isWall(nx, ny);
+        },
+        findDirectionTo(gx, gy) { return bfsDir(this.x, this.y, gx, gy, (x, y, d) => this.canPass(x, y, d)); },
+        setMovementSuccess(ok) { this._moved = !!ok; },
+        isMovementSucceeded() { return this._moved; },
+        moveStraight(d) {
+            const [nx, ny] = stepXY(this.x, this.y, d);
+            this.x = nx; this.y = ny; this._realX = nx; this._realY = ny; this._moved = true;
+        }
+    });
+    const player = Object.assign(new c.Game_Player(), {
+        x: 2, y: 8, _realX: 2, _realY: 8, _reactorAlt: 10, _reactorOnLadder: true,
+        followers: () => ({ _data: [follower] })
+    });
+    c.$gamePlayer = player;
+    const visited = [];
+    for (let i = 0; i < 16 && (follower.x !== 2 || follower.y !== 8); i++) {
+        follower.update();
+        visited.push([follower.x, follower.y]);
+        assert.equal(isWall(follower.x, follower.y), false, `step ${i} must never enter wall tile (${follower.x},${follower.y})`);
+    }
+    assert.deepEqual([follower.x, follower.y], [2, 8], `reached ladder cleanly around wall via ${JSON.stringify(visited)}`);
+    assert.equal(follower._through, true, 'restores _through after checking passability');
+});
+
+test('a blocked follower approaching a climbing leader throttles failed findDirectionTo retries', () => {
+    const c = gameSandbox();
+    c.$dataMap = { width: 12, height: 14, reactor3d: {} };
+    c.$gameMap = { roundXWithDirection: x => x, roundYWithDirection: y => y };
+    c.Reactor3D = {
+        isMap3D: () => true,
+        hasPieces: () => false,
+        TERRAIN_SLOPE_LIMIT: 0.75,
+        groundHeightAt: () => 0,
+        ladderAt: (m, x, y) => (x === 2 && y === 8 ? { dir: 4, bottom: 0, top: 26 } : null)
+    };
+    let searches = 0;
+    const follower = Object.assign(new c.Game_Follower(), {
+        x: 5, y: 11, _realX: 5, _realY: 11, _through: true, _reactorGround: 0, _reactorAlt: 0,
+        isVisible: () => true,
+        deltaXFrom(tx) { return this.x - tx; },
+        deltaYFrom(ty) { return this.y - ty; },
+        canPass() { return false; },
+        findDirectionTo() { searches++; return 0; },
+        setMovementSuccess() {},
+        isMovementSucceeded() { return false; },
+        moveStraight() {}
+    });
+    c.$gamePlayer = Object.assign(new c.Game_Player(), {
+        x: 2, y: 8, _realX: 2, _realY: 8, _reactorAlt: 10, _reactorOnLadder: true,
+        followers: () => ({ _data: [follower] })
+    });
+    for (let i = 0; i < 24; i++) follower.update();
+    assert.equal(searches, 2, 'throttles unreachable ladder pathfinding instead of running every frame');
 });

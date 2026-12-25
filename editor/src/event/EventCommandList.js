@@ -863,6 +863,38 @@ class EventCommandList {
         EventCommandList.ensureTerminator(page.list);
         EventCommandList.trackHistory(page.list);
 
+        // Optional List / Nodes view switcher when the visual node editor is loaded.
+        if (typeof globalThis.RREventNodeEditorView !== 'undefined') {
+            if (!this._viewMode) {
+                this._viewMode = globalThis.RREventNodeEditorView.loadViewMode();
+            }
+            const doc = container.ownerDocument || document;
+            const tt = text => (typeof window !== 'undefined' && window.I18n) ? window.I18n.tText(text) : text;
+            const modeBar = doc.createElement('div');
+            modeBar.className = 'rr-event-view-toggle';
+            modeBar.style.cssText = 'display:flex;align-items:center;gap:4px;padding:4px 6px;border-bottom:1px solid var(--color-border);background:var(--color-bg-menubar);';
+            for (const [id, label] of [['list', 'List View'], ['nodes', 'Node Editor']]) {
+                const btn = doc.createElement('button');
+                btn.type = 'button';
+                btn.className = `rr-btn-secondary rr-event-view-btn${this._viewMode === id ? ' active' : ''}`;
+                btn.dataset.viewMode = id;
+                btn.textContent = tt(label);
+                btn.style.cssText = `padding:2px 10px;font-size:11px;${this._viewMode === id ? 'border-color:var(--color-accent-bright);font-weight:600;' : ''}`;
+                btn.addEventListener('click', () => {
+                    if (this._viewMode === id) return;
+                    this._viewMode = globalThis.RREventNodeEditorView.saveViewMode(id);
+                    this.refreshCommandList(page, pageIndex);
+                });
+                modeBar.appendChild(btn);
+            }
+            container.appendChild(modeBar);
+
+            if (this._viewMode === 'nodes') {
+                globalThis.RREventNodeEditorView.render(container, this, page, pageIndex, { doc });
+                return;
+            }
+        }
+
         // Create command list container
         const listContainer = document.createElement('div');
         listContainer.className = 'command-list-container';
@@ -1226,13 +1258,22 @@ class EventCommandList {
      * Restyle the selection highlight on the existing rows.
      */
     updateSelectionStyles(page) {
-        const rows = document.querySelectorAll('.command-list-container .command-item');
+        const root = this._commandListRoot || document;
+        const rows = root.querySelectorAll('.command-list-container .command-item');
         rows.forEach(div => {
             const index = parseInt(div.dataset.index, 10);
             const selected = this._isIndexSelected(page, index);
             div.style.backgroundColor = selected ? 'var(--color-bg-selected)' : 'var(--color-bg-list-item)';
             if (selected) div.style.setProperty('--rr-command-ink', 'var(--color-text-strong)');
             else div.style.removeProperty('--rr-command-ink');
+        });
+        const cards = root.querySelectorAll('.rr-event-node');
+        cards.forEach(card => {
+            if (card.dataset.nodeId === 'start' || card.dataset.nodeId === 'end') return;
+            const index = parseInt(card.dataset.index, 10);
+            const selected = this._isIndexSelected(page, index);
+            card.classList.toggle('is-selected', selected);
+            card.style.border = selected ? '2px solid var(--color-accent-bright)' : '1px solid var(--color-border)';
         });
     }
 
@@ -1715,6 +1756,8 @@ class EventCommandList {
                 } else if (condType === 12) { // Script
                     const generated = EventCommandList.generatedCommand(command, 'inputCondition');
                     let capacity = null;
+                    let varText = null;
+                    let once = null;
                     // The row that ends a made loop (a number of times, while a variable, a range) reads as what the loop does.
                     const LoopClass = EventCommandList.loopEditorClass();
                     const i18n = typeof window !== 'undefined' ? window.I18n : null;
@@ -1746,6 +1789,21 @@ class EventCommandList {
                         const typeName = data.type === 'weapon' ? tt('Weapon')
                             : data.type === 'armor' ? tt('Armor') : tt('Item');
                         description = `${label}: ${this._fmtDatabaseEntry(getter, data.id, typeName)} × ${data.amount}`;
+                    } else if ((varText = EventCommandList.generatedCommand(command, 'variableTextCondition'))) {
+                        const data = varText.data;
+                        const opLabels = {
+                            equal: '==',
+                            notEqual: '!=',
+                            contains: tt('Contains'),
+                            startsWith: tt('Starts With'),
+                            endsWith: tt('Ends With')
+                        };
+                        const suffix = data.ignoreCase ? ` (${tt('Ignore Case')})` : '';
+                        description = `${tt('Variable')} ${this._fmtVar(data.variableId)} ${opLabels[data.operator] || data.operator} ${JSON.stringify(data.value)}${suffix}`;
+                    } else if ((once = EventCommandList.generatedCommand(command, 'onceCondition'))) {
+                        info.name = this._commandName('Once');
+                        const scopeLabel = once.data.scope === 'global' ? tt('Global') : tt('This Event');
+                        description = `${scopeLabel}: ${once.data.key}`;
                     } else {
                         const s = String(params[1] ?? '');
                         description = `${tt('Script:')} ${s.substring(0, 150)}${s.length > 150 ? '...' : ''}`;
@@ -1787,8 +1845,13 @@ class EventCommandList {
             case 230: {
                 // Wait
                 const frames = params[0] ?? 60;
-                const seconds = (frames / 60).toFixed(2);
-                description = `${frames} ${tt('frames')} (${seconds}s)`;
+                if (params[1] != null) {
+                    const maxFrames = params[1];
+                    description = `${frames}–${maxFrames} ${tt('frames')} (${(frames / 60).toFixed(2)}–${(maxFrames / 60).toFixed(2)}s)`;
+                } else {
+                    const seconds = (frames / 60).toFixed(2);
+                    description = `${frames} ${tt('frames')} (${seconds}s)`;
+                }
                 break;
             }
             case 121: {
@@ -1831,6 +1894,7 @@ class EventCommandList {
                 } else if (operandType === 4) {
                     // Script: params[4]=script string
                     const generated = EventCommandList.generatedCommand(command, 'control-variables-expression');
+                    const textOperand = generated ? null : EventCommandList.generatedCommand(command, 'control-variables-text');
                     if (generated) {
                         const source = value => value.type === 'variable'
                             ? this._fmtVarBracket(value.id) : String(value.value);
@@ -1850,6 +1914,8 @@ class EventCommandList {
                         if (typeof data.scale === 'number' && data.scale !== 1) {
                             valueStr = `${unary ? valueStr : `(${valueStr})`} × ${data.scale}`;
                         }
+                    } else if (textOperand) {
+                        valueStr = JSON.stringify(textOperand.data.text);
                     } else {
                         const scriptText = String(params[4] || '');
                         const trimmed = scriptText.substring(0, 150);
@@ -2571,7 +2637,12 @@ class EventCommandList {
                 const op = params[2] === 0 ? '+' : '-';
                 const opType = params[3] || 0;
                 const val = params[4] || 0;
-                const valStr = opType === 1 ? this._fmtVarBracket(val) : val;
+                const maxSlot = command.code === 311 ? 6 : 5;
+                const valStr = opType === 1
+                    ? this._fmtVarBracket(val)
+                    : opType === 2
+                        ? `${val}–${params[maxSlot] || 0}`
+                        : val;
                 description = `${this._fmtActorTarget(params[0], params[1])}, ${op}${valStr}`;
                 if (command.code === 311 && params[5]) description += ` (${tt('Allow Death')})`;
                 break;
@@ -2594,7 +2665,11 @@ class EventCommandList {
                 const op = params[2] === 0 ? '+' : '-';
                 const opType = params[3] || 0;
                 const val = params[4] || 0;
-                const valStr = opType === 1 ? this._fmtVarBracket(val) : val;
+                const valStr = opType === 1
+                    ? this._fmtVarBracket(val)
+                    : opType === 2
+                        ? `${val}–${params[6] || 0}`
+                        : val;
                 description = `${this._fmtActorTarget(params[0], params[1])}, ${op}${valStr}`;
                 if (params[5]) description += ` (${tt('Show')})`;
                 break;
@@ -2660,7 +2735,12 @@ class EventCommandList {
             case 331: case 332: case 342: {
                 const idx = params[0] || 0;
                 const op = params[1] === 0 ? '+' : '-';
-                const val = params[2] === 1 ? this._fmtVarBracket(params[3] || 0) : (params[3] || 0);
+                const maxSlot = command.code === 331 ? 5 : 4;
+                const val = params[2] === 1
+                    ? this._fmtVarBracket(params[3] || 0)
+                    : params[2] === 2
+                        ? `${params[3] || 0}–${params[maxSlot] || 0}`
+                        : (params[3] || 0);
                 description = `${idx === -1 ? tt('Entire Troop') : `#${idx + 1}`} ${op}${val}`;
                 break;
             }
@@ -3204,7 +3284,8 @@ class EventCommandList {
             case 'SpeakModel3D': {
                 if (a.operation === 'stop') return `${who(a.target)} → ${tt('Stop')}`;
                 const clip = String(a.audio || '').split('/').pop();
-                return `${who(a.target)} → ${clip || '?'}${waits(a.wait)}`;
+                const line = has(a.subtitle) ? '"' + String(a.subtitle).trim().replace(/\s*\n\s*/g, ' / ') + '"' : '';
+                return `${who(a.target)} → ${[clip, line].filter(Boolean).join(' ') || '?'}${waits(a.wait)}`;
             }
             case 'ChangeCamera3D': {
                 const modes = ['fixed', 'topDown', 'isometric', 'thirdPerson', 'firstPerson'];
@@ -4051,6 +4132,11 @@ class EventCommandList {
                 ? ControlVariablesEditor : require('./commands/ControlVariablesEditor.js');
             return parsed.body === Editor.compileAdvancedExpressionBody(parsed.data);
         }
+        if (kind === 'control-variables-text') {
+            const Editor = typeof ControlVariablesEditor !== 'undefined'
+                ? ControlVariablesEditor : require('./commands/ControlVariablesEditor.js');
+            return parsed.body === Editor.compileTextBody(parsed.data.text);
+        }
         if (kind === 'eventCall') {
             const Editor = typeof CommonEventEditor !== 'undefined'
                 ? CommonEventEditor : require('./commands/CommonEventEditor.js');
@@ -4066,6 +4152,16 @@ class EventCommandList {
             const Editor = typeof ConditionalBranchEditor !== 'undefined'
                 ? ConditionalBranchEditor : require('./commands/ConditionalBranchEditor.js');
             return parsed.body === Editor.itemCapacityExpression(parsed.data);
+        }
+        if (kind === 'variableTextCondition') {
+            const Editor = typeof ConditionalBranchEditor !== 'undefined'
+                ? ConditionalBranchEditor : require('./commands/ConditionalBranchEditor.js');
+            return parsed.body === Editor.variableTextExpression(parsed.data);
+        }
+        if (kind === 'onceCondition') {
+            const Editor = typeof ConditionalBranchEditor !== 'undefined'
+                ? ConditionalBranchEditor : require('./commands/ConditionalBranchEditor.js');
+            return parsed.body === Editor.onceExpression(parsed.data);
         }
         return true;
     }
@@ -4109,6 +4205,23 @@ class EventCommandList {
         if (kind === 'itemCapacityCondition') {
             return hasKeys(['type', 'id', 'amount']) && ['item', 'weapon', 'armor'].includes(data.type) &&
                 positiveInteger(data.id) && positiveInteger(data.amount);
+        }
+
+        if (kind === 'variableTextCondition') {
+            return hasKeys(['variableId', 'operator', 'value', 'ignoreCase']) &&
+                positiveInteger(data.variableId) &&
+                ['equal', 'notEqual', 'contains', 'startsWith', 'endsWith'].includes(data.operator) &&
+                typeof data.value === 'string' && typeof data.ignoreCase === 'boolean';
+        }
+
+        if (kind === 'control-variables-text') {
+            return hasKeys(['text']) && typeof data.text === 'string';
+        }
+
+        if (kind === 'onceCondition') {
+            return hasKeys(['scope', 'key']) && ['event', 'global'].includes(data.scope) &&
+                typeof data.key === 'string' && data.key.length >= 1 && data.key.length <= 64 &&
+                data.key.trim() === data.key && !/[\x00-\x1f\x7f]/.test(data.key);
         }
 
         if (kind === 'control-variables-expression') {
@@ -4373,6 +4486,13 @@ class EventCommandList {
 
             // For conditional branch commands, open the editor immediately
             if (code === 111) {
+                const pages = this.eventEditor?.currentEvent?.pages;
+                const existingCommands = Array.isArray(pages)
+                    ? pages.flatMap(p => (p && Array.isArray(p.list) ? p.list : []))
+                    : page.list;
+                const branchOptions = command.reactor === 'Once'
+                    ? { initialConditionType: 19, defaultOnceScope: 'event', existingCommands, createElse: false }
+                    : { existingCommands };
                 this.conditionalBranchEditor.show(null, (commands) => {
                     if (commands && commands.length > 0) {
                         // Insert all branch commands (111 + 411 + 412)
@@ -4383,7 +4503,7 @@ class EventCommandList {
                         this.selectedIndices = keepSelection();
                         this.refreshCommandList(page, pageIndex);
                     }
-                });
+                }, branchOptions);
                 return;
             }
 

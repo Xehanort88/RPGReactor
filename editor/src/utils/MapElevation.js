@@ -383,6 +383,8 @@
             && Object.keys(sidecar3d.objects).some(layer =>
                 Array.isArray(sidecar3d.objects[layer])
                 && sidecar3d.objects[layer].some(value => value)));
+        const walled = !!(sidecar3d && Array.isArray(sidecar3d.wallHeights)
+            && sidecar3d.wallHeights.some(value => value > 0));
         const modeled = !!(sidecar3d && sidecar3d.events
             && Object.keys(sidecar3d.events).some(id => {
                 const pages = sidecar3d.events[id];
@@ -411,9 +413,14 @@
         // cut-outs lean, and a sidecar that holds a noted map flat ("mode": "2d").
         const said = !!(sidecar3d && (sidecar3d.space === true || sidecar3d.noGround === true || Number.isFinite(sidecar3d.billboardTilt)
             || (typeof sidecar3d.mode === 'string' && sidecar3d.mode !== MODE_3D)));
-        if (isFlat(mapData) && !said && !grouped && !media && !modeled && !lifted && !previewed && !roomed && !propped && !built && !lit && !sized && !physical && !planted
+        const previousOpenings = options.linkBack && root.RRMapEdges && root.RRMapEdges.readSavedOpenings
+            ? root.RRMapEdges.readSavedOpenings(fs, filePath) : [];
+        if (isFlat(mapData) && !said && !grouped && !walled && !media && !modeled && !lifted && !previewed && !roomed && !propped && !built && !lit && !sized && !physical && !planted
             && !grounded && !bordered && !fought && !(sidecar3d && sidecar3d.camera)) {
             if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+            if (options.linkBack && previousOpenings.length && root.RRMapEdges && root.RRMapEdges.linkBack) {
+                root.RRMapEdges.linkBack(fs, path, projectPath, mapData, writeAtomic ? (file, text) => writeAtomic(fs, file, text, 'utf8') : null, previousOpenings);
+            }
             return true;
         }
         const sidecar = ensure(mapData);
@@ -423,8 +430,8 @@
         else fs.writeFileSync(filePath, json, 'utf8');
         // `linkBack` (a map saved while it is not the open one; the open map's save does this itself): the maps
         // this one names past its border, over and under it are given, or kept in step with, their way back.
-        if (options.linkBack && sidecar.surround && root.RRMapEdges && root.RRMapEdges.linkBack) {
-            root.RRMapEdges.linkBack(fs, path, projectPath, mapData, writeAtomic ? (file, text) => writeAtomic(fs, file, text, 'utf8') : null);
+        if (options.linkBack && (sidecar.surround || previousOpenings.length) && root.RRMapEdges && root.RRMapEdges.linkBack) {
+            root.RRMapEdges.linkBack(fs, path, projectPath, mapData, writeAtomic ? (file, text) => writeAtomic(fs, file, text, 'utf8') : null, previousOpenings);
         }
         return true;
     };
@@ -1855,6 +1862,10 @@
         };
         if (Array.isArray(sidecar.elevation) && sidecar.elevation.length === oldWidth * oldHeight) {
             sidecar.elevation = shiftGrid(sidecar.elevation, oldWidth, oldHeight, W, H, MIN);
+        }
+        if (Array.isArray(sidecar.wallHeights) && sidecar.wallHeights.length === oldWidth * oldHeight) {
+            sidecar.wallHeights = shiftGrid(sidecar.wallHeights, oldWidth, oldHeight, W, H, 0);
+            if (!sidecar.wallHeights.some(v => v > 0)) delete sidecar.wallHeights;
         }
         if (Array.isArray(sidecar.terrain)) {
             const tw = Number(sidecar.terrainWidth) > 0 ? Number(sidecar.terrainWidth) : oldWidth;

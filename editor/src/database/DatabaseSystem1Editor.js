@@ -541,6 +541,10 @@ class DatabaseSystem1Editor {
         const optionsSection = this.keyedSection('options', tt('Options'), options);
         column.appendChild(optionsSection);
         for (const section of this.poolsAndTraitsSections(system, tt, optionsSection)) column.appendChild(section);
+        const hooksSection = this.commonEventHooksSection(system, tt);
+        if (hooksSection) column.appendChild(hooksSection);
+        const hitAnimationsSection = globalThis.RRHitAnimations?.createSection({ kind: 'system', record: system, databaseManager: this.databaseManager, projectManager: this.projectManager });
+        if (hitAnimationsSection) column.appendChild(hitAnimationsSection);
 
         return column;
     }
@@ -1024,6 +1028,8 @@ class DatabaseSystem1Editor {
                 <select id="system-battle-transition" class="database-field-value system-battle-transition">
                     ${options([['zoom', 'Zoom (RPG Maker)'], ['shatter', 'Shattered glass'], ['fade', 'Fade to black']], ['shatter', 'fade'].includes(system.rrBattleTransition) ? system.rrBattleTransition : 'zoom')}
                 </select>
+                <span${lit('Enemy about to act')}</span>
+                <span class="system-battle-act-flash"></span>
                 <div class="system-battle-group" data-tactical${tactical}${lit('Tactical Battles')}</div>
                 <div class="system-battle-mode-hint" data-tactical-elsewhere${used.has('tactical') && mode !== 'tactical' ? '' : ' hidden'}${keyed('db.battles.tacticalElsewhere')}</div>
                 <label for="system-battle-turns" data-tactical${tactical}${lit('Turn order')}</label>
@@ -1112,6 +1118,14 @@ class DatabaseSystem1Editor {
         find('.system-battle-screen')?.addEventListener('change', event => { system.optSideView = event.target.value === 'side'; touched(); });
         // How the map gives way to the battle screen (Scene_Map's encounter effect): RPG Maker's zoom is the absence of the key.
         find('.system-battle-transition')?.addEventListener('change', event => { if (event.target.value === 'zoom') delete system.rrBattleTransition; else system.rrBattleTransition = event.target.value; touched(); });
+        // What an enemy about to act flashes on the battle screen: the stock white is the absence of the key.
+        const act = typeof window !== 'undefined' && window.TargetFlashDialog ? find('.system-battle-act-flash') : null;
+        act?.append(window.TargetFlashDialog.button({
+            title: 'Enemy about to act', none: 'White Flash (RPG Maker)', preset: 'aboutToAct', prefix: 'act-flash',
+            help: 'The flash an enemy gives just before it acts on the battle screen.',
+            get: () => system.rrEnemyActFlash || null,
+            set: record => { if (record) system.rrEnemyActFlash = record; else delete system.rrEnemyActFlash; touched(); }
+        }));
         find('.system-battle-system')?.addEventListener('change', event => {
             system.battleSystem = Math.max(0, Math.min(2, Math.floor(Number(event.target.value)) || 0));
             touched();
@@ -1401,7 +1415,8 @@ class DatabaseSystem1Editor {
         }).join('');
         const poolSection = this.keyedSection('resource-pools', tt('Resource Pools'), `
             <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 8px;">${poolRows}</div>
-            <div style="color: var(--color-text-muted); font-size: 11px; margin-top: 8px;">${rrEscapeHtml(tt('A pool that is off is hidden in menus and battles, and skills priced in it cost nothing. HP is always on; rename any pool in Terms.'))}</div>`);
+            <div style="color: var(--color-text-muted); font-size: 11px; margin-top: 8px;">${rrEscapeHtml(tt('A pool that is off is hidden in menus and battles, and skills priced in it cost nothing. HP is always on; rename any pool in Terms.'))}</div>
+            <div class="rr-extra-pools-host" style="margin-top: 12px;"></div>`);
         const displayTp = () => optionsSection?.querySelector('[data-field="optDisplayTp"]');
         const syncDisplayTp = () => {
             const box = displayTp();
@@ -1413,6 +1428,7 @@ class DatabaseSystem1Editor {
             syncDisplayTp();
             this.databaseManager.mutationGeneration = (this.databaseManager.mutationGeneration || 0) + 1;
         }));
+        this.wireExtraResourcePools(poolSection.querySelector('.rr-extra-pools-host'), system, tt);
 
         const hidden = pools.hiddenTraits(system);
         const groups = pools.TRAIT_TABS.map(tab => {
@@ -1446,6 +1462,165 @@ class DatabaseSystem1Editor {
             syncTabs(); touched();
         }));
         return [poolSection, traitSection];
+    }
+
+    wireExtraResourcePools(host, system, tt) {
+        const pools = globalThis.ResourcePools;
+        if (!host || !pools) return;
+        if (typeof globalThis.ReactorFeatures !== 'undefined' &&
+            !globalThis.ReactorFeatures.on('customResourcePools', system)) {
+            host.style.display = 'none';
+            return;
+        }
+        const touch = () => { this.databaseManager.mutationGeneration = (this.databaseManager.mutationGeneration || 0) + 1; };
+        const render = () => {
+            const list = pools.customPools(system);
+            const rows = list.map((p, idx) => {
+                const startVal = p.start === 'full' ? 'full' : (p.start === 'empty' ? 'empty' : String(p.start));
+                const customPercentOpt = typeof p.start === 'number' && p.start !== 50
+                    ? `<option value="${p.start}" selected>${p.start}%</option>` : '';
+                const maxVal = p.max.kind === 'fixed' ? p.max.value : (p.max.kind === 'param' ? p.max.rate : p.max.expr);
+                return `<div class="rr-extra-pool-row" data-index="${idx}" style="border: 1px solid var(--color-border); border-radius: 4px; padding: 8px; display: flex; flex-direction: column; gap: 6px; background: var(--color-bg-panel);">
+                    <div style="display: grid; grid-template-columns: 1fr 1fr 64px auto; gap: 6px; align-items: center;">
+                        <input type="text" class="rr-ep-name" value="${rrEscapeHtml(p.name)}" placeholder="${rrEscapeHtml(tt('Name'))}" title="${rrEscapeHtml(tt('Pool Name'))}" style="padding: 4px 6px; font-size: 12px;">
+                        <input type="text" class="rr-ep-id" value="${rrEscapeHtml(p.id)}" placeholder="id" title="${rrEscapeHtml(tt('Pool ID (used in a.pool(id))'))}" style="padding: 4px 6px; font-size: 12px; font-family: monospace;">
+                        <input type="text" class="rr-ep-abbr" value="${rrEscapeHtml(p.abbr)}" maxlength="8" placeholder="RG" title="${rrEscapeHtml(tt('Abbreviation'))}" style="padding: 4px 6px; font-size: 12px;">
+                        <button type="button" class="rr-btn-secondary rr-ep-remove" style="padding: 3px 8px; font-size: 11px;">${rrEscapeHtml(tt('Remove'))}</button>
+                    </div>
+                    <div style="display: grid; grid-template-columns: auto 76px auto 86px auto auto; gap: 6px; align-items: center; font-size: 11px;">
+                        <span>${rrEscapeHtml(tt('Max:'))}</span>
+                        <input type="number" class="rr-ep-max" min="1" value="${rrEscapeHtml(p.max.kind === 'fixed' ? maxVal : 100)}"${p.max.kind === 'fixed' ? '' : ' disabled'} style="padding: 3px 6px; font-size: 12px;">
+                        <span>${rrEscapeHtml(tt('Start:'))}</span>
+                        <select class="rr-ep-start" style="padding: 3px 4px; font-size: 12px;">
+                            <option value="empty"${startVal === 'empty' ? ' selected' : ''}>${rrEscapeHtml(tt('Empty'))}</option>
+                            <option value="50"${startVal === '50' ? ' selected' : ''}>50%</option>
+                            <option value="full"${startVal === 'full' ? ' selected' : ''}>${rrEscapeHtml(tt('Full'))}</option>
+                            ${customPercentOpt}
+                        </select>
+                        <input type="color" class="rr-ep-c1" value="${rrEscapeHtml(p.color[0])}" title="${rrEscapeHtml(tt('Gauge Color 1'))}" style="width: 26px; height: 22px; padding: 0; border: 1px solid var(--color-border);">
+                        <input type="color" class="rr-ep-c2" value="${rrEscapeHtml(p.color[1])}" title="${rrEscapeHtml(tt('Gauge Color 2'))}" style="width: 26px; height: 22px; padding: 0; border: 1px solid var(--color-border);">
+                    </div>
+                    <div style="display: flex; flex-wrap: wrap; gap: 10px; align-items: center; font-size: 11px; color: var(--color-text);">
+                        <label style="display: inline-flex; align-items: center; gap: 4px;">${rrEscapeHtml(tt('Regen/Turn:'))}<input type="number" class="rr-ep-regen" value="${rrEscapeHtml(p.regen.perTurn)}" style="width: 58px; padding: 2px 5px; font-size: 12px;"></label>
+                        <label style="display: inline-flex; align-items: center; gap: 4px;">${rrEscapeHtml(tt('On Damage:'))}<input type="number" class="rr-ep-ondmg" value="${rrEscapeHtml(p.onDamage)}" style="width: 58px; padding: 2px 5px; font-size: 12px;"></label>
+                        <label style="display: inline-flex; align-items: center; gap: 4px; cursor: pointer;"><input type="checkbox" class="rr-ep-keep"${p.keepAfterBattle ? ' checked' : ''}>${rrEscapeHtml(tt('Keep After Battle'))}</label>
+                        <label style="display: inline-flex; align-items: center; gap: 4px; cursor: pointer;"><input type="checkbox" class="rr-ep-battle"${p.show.battle ? ' checked' : ''}>${rrEscapeHtml(tt('Battle'))}</label>
+                        <label style="display: inline-flex; align-items: center; gap: 4px; cursor: pointer;"><input type="checkbox" class="rr-ep-menu"${p.show.menu ? ' checked' : ''}>${rrEscapeHtml(tt('Menu'))}</label>
+                    </div>
+                </div>`;
+            }).join('');
+            host.innerHTML = `
+                <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px; padding-top: 8px; border-top: 1px solid var(--color-border);">
+                    <span style="font-size: 12px; font-weight: 600; color: var(--color-text);">${rrEscapeHtml(tt('Extra Resource Pools'))}</span>
+                    <button type="button" class="rr-btn-secondary rr-ep-add" style="padding: 3px 10px; font-size: 11px;">${rrEscapeHtml(tt('Add Pool'))}</button>
+                </div>
+                <div style="display: flex; flex-direction: column; gap: 8px;">${rows || `<div style="font-size: 11px; color: var(--color-text-muted);">${rrEscapeHtml(tt('Add custom pools such as Stamina or Rage. Use a.pool(id) in formulas and set costs on Skills.'))}</div>`}</div>`;
+
+            host.querySelector('.rr-ep-add')?.addEventListener('click', () => {
+                pools.addCustomPool(system, {});
+                touch();
+                render();
+            });
+            host.querySelectorAll('.rr-extra-pool-row').forEach(rowEl => {
+                const idx = Number(rowEl.dataset.index);
+                const commit = () => {
+                    const current = pools.customPools(system)[idx];
+                    if (!current) return;
+                    const rawMaxVal = parseInt(rowEl.querySelector('.rr-ep-max').value, 10);
+                    const maxKind = current.max.kind === 'fixed'
+                        ? { kind: 'fixed', value: Number.isFinite(rawMaxVal) ? Math.max(1, rawMaxVal) : 100 }
+                        : current.max;
+                    const rawStart = rowEl.querySelector('.rr-ep-start').value;
+                    const start = (rawStart === 'empty' || rawStart === 'full') ? rawStart : Number(rawStart);
+                    const updated = pools.updateCustomPool(system, idx, {
+                        name: rowEl.querySelector('.rr-ep-name').value,
+                        id: rowEl.querySelector('.rr-ep-id').value,
+                        abbr: rowEl.querySelector('.rr-ep-abbr').value,
+                        max: maxKind,
+                        start,
+                        color: [rowEl.querySelector('.rr-ep-c1').value, rowEl.querySelector('.rr-ep-c2').value],
+                        regen: { perTurn: parseInt(rowEl.querySelector('.rr-ep-regen').value, 10) || 0, percent: current.regen.percent },
+                        onDamage: parseInt(rowEl.querySelector('.rr-ep-ondmg').value, 10) || 0,
+                        keepAfterBattle: rowEl.querySelector('.rr-ep-keep').checked,
+                        show: {
+                            battle: rowEl.querySelector('.rr-ep-battle').checked,
+                            menu: rowEl.querySelector('.rr-ep-menu').checked
+                        }
+                    });
+                    const shown = updated || current;
+                    const sync = (sel, val) => { const el = rowEl.querySelector(sel); if (el) el.value = val; };
+                    sync('.rr-ep-name', shown.name);
+                    sync('.rr-ep-id', shown.id);
+                    sync('.rr-ep-abbr', shown.abbr);
+                    if (shown.max.kind === 'fixed') sync('.rr-ep-max', shown.max.value);
+                    sync('.rr-ep-regen', shown.regen.perTurn);
+                    sync('.rr-ep-ondmg', shown.onDamage);
+                    if (updated) touch();
+                };
+                rowEl.querySelectorAll('input, select').forEach(el => el.addEventListener('change', commit));
+                rowEl.querySelector('.rr-ep-remove')?.addEventListener('click', () => {
+                    pools.removeCustomPool(system, idx);
+                    touch();
+                    render();
+                });
+            });
+        };
+        render();
+    }
+
+    /**
+     * Common Event Hooks (System.json rrCommonEventHooks): run chosen Common Events
+     * on battle, combat, death, menu, save and shop moments.
+     */
+    commonEventHooksSection(system, tt) {
+        const hooksApi = globalThis.RRCommonEventHooks;
+        if (!hooksApi) return null;
+        if (typeof globalThis.ReactorFeatures !== 'undefined' &&
+            !globalThis.ReactorFeatures.on('commonEventHooks', system)) {
+            return null;
+        }
+        const commonEvents = this.databaseManager?.data?.commonEvents || [];
+        const optionsHtml = (selectedId) => {
+            const rows = [`<option value="0"${selectedId === 0 ? ' selected' : ''}>${rrEscapeHtml(tt('(None)'))}</option>`];
+            let hasSelected = selectedId === 0;
+            for (let i = 1; i < commonEvents.length; i++) {
+                const ce = commonEvents[i];
+                if (!ce) continue;
+                const sel = selectedId === i ? ' selected' : '';
+                if (sel) hasSelected = true;
+                rows.push(`<option value="${i}"${sel}>${String(i).padStart(4, '0')}: ${rrEscapeHtml(ce.name || tt('Unnamed'))}</option>`);
+            }
+            if (!hasSelected && selectedId > 0) {
+                rows.push(`<option value="${selectedId}" selected>${String(selectedId).padStart(4, '0')}: ${rrEscapeHtml(tt('Missing'))}</option>`);
+            }
+            return rows.join('');
+        };
+
+        const groupBlocks = hooksApi.GROUPS.map(group => {
+            const rows = group.hooks.map(hook => {
+                const current = hooksApi.get(system, hook.key);
+                return `<label style="display: grid; grid-template-columns: minmax(120px, 1fr) minmax(150px, 1.3fr); align-items: center; gap: 8px; font-size: 12px; color: var(--color-text);">
+                    <span>${rrEscapeHtml(tt(hook.label))}</span>
+                    <select class="rr-ce-hook-select" data-hook="${hook.key}" style="padding: 4px 8px; background: var(--color-bg-input); color: var(--color-text); border: 1px solid var(--color-border-input); border-radius: 3px; font-size: 12px; min-width: 0;">${optionsHtml(current)}</select>
+                </label>`;
+            }).join('');
+            return `<div style="display: flex; flex-direction: column; gap: 6px;">
+                <div style="font-size: 11px; font-weight: 600; color: var(--color-text-muted); text-transform: uppercase; letter-spacing: 0.04em;">${rrEscapeHtml(tt(group.label))}</div>
+                ${rows}
+            </div>`;
+        }).join('');
+
+        const section = this.keyedSection('common-event-hooks', tt('Common Event Hooks'), `
+            <div style="color: var(--color-text-muted); font-size: 11px; margin-bottom: 10px;">${rrEscapeHtml(tt('Run a Common Event automatically when these moments happen. Leave as (None) to do nothing.'))}</div>
+            <div style="display: flex; flex-direction: column; gap: 12px;">${groupBlocks}</div>`);
+
+        section.querySelectorAll('.rr-ce-hook-select').forEach(select => {
+            select.addEventListener('change', () => {
+                hooksApi.set(system, select.dataset.hook, parseInt(select.value, 10) || 0);
+                this.databaseManager.mutationGeneration = (this.databaseManager.mutationGeneration || 0) + 1;
+            });
+        });
+        return section;
     }
 
     keyedSection(key, title, content) {

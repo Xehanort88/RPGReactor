@@ -10,7 +10,10 @@
         }
         async build() {
             const R = root.Reactor3D, T = root.THREE;
-            const sheets = await Promise.all(this.tileset.tilesetNames.map(name => name ? this.assets.image('tilesets', name) : null));
+            const mapData = this.map.data;
+            let hasTiles = false;
+            if (mapData) { for (let i = 0; i < mapData.length; i++) if (mapData[i]) { hasTiles = true; break; } }
+            const sheets = hasTiles ? await Promise.all(this.tileset.tilesetNames.map(name => name ? this.assets.image('tilesets', name) : null)) : this.tileset.tilesetNames.map(() => null);
             const parallaxes = new Map();
             const names = new Set([this.map.parallaxName, ...R.parallaxGroundLayers(this.map).map(p => p.name)]);
             const room = R.roomFor(this.map);
@@ -45,9 +48,16 @@
             const viewport = R.battleRoomShared !== false && R.sharedContextAvailable?.() ? R.acquireViewport?.() : null;
             this.view = viewport && viewport.isShared?.() ? viewport : null;
             if (this.view) this.renderer = this.view.renderer();
-            else { this.renderer = new T.WebGLRenderer({ antialias: false, alpha: false, preserveDrawingBuffer: true }); this.renderer.setPixelRatio(1); }
+            else {
+                this.renderer = new T.WebGLRenderer({ antialias: false, alpha: false, preserveDrawingBuffer: true });
+                this.renderer.setPixelRatio(1);
+                R.setShaderErrorChecks?.(this.renderer);
+                R.IntegerSort?.install?.(this.renderer);
+            }
             this.resize(960, 540);
-            this.uniforms = {
+            // On the game's shared WebGL context, pack into the shared light uniforms so materials keep
+            // SceneUniformBlock (UBO) and get a 100% shader program cache hit with the exploration map.
+            this.uniforms = (this.view && R.lightUniforms) ? R.lightUniforms() : {
                 rrLightCount: {value:0}, rrAmbient:{value:new Float32Array([1,1,1])},
                 rrLightPos:{value:new Float32Array(R.SHADER_LIGHTS*4)}, rrLightColor:{value:new Float32Array(R.SHADER_LIGHTS*4)},
                 rrLightAim:{value:new Float32Array(R.SHADER_LIGHTS*4)}, rrLightShadow:{value:new Float32Array(R.SHADER_LIGHTS).fill(-1)},
@@ -62,6 +72,14 @@
         }
         light(object) {
             const R = root.Reactor3D, uniforms = this.uniforms, view = this;
+            if (this.view && R.lightUniforms) {
+                object.traverse(node => {
+                    for (const material of [node.material].flat().filter(Boolean)) {
+                        R.litMaterial(material);
+                    }
+                });
+                return;
+            }
             object.traverse(node => {
                 for (const material of [node.material].flat().filter(Boolean)) {
                     if (material.__battleRoomLight) continue;
@@ -141,9 +159,11 @@
             try {
                 const {template, sidecar} = await this.assets.model(spec);
                 if (this.disposed || this.models.get(key) !== record || !template) return;
-                const object = R.cloneModelTemplate(template);
+                const joinTransform = R.readModelTransform(sidecar, spec);
+                const shareKey = key.startsWith('prop:') ? JSON.stringify([joinTransform && 'surface' in joinTransform ? joinTransform.surface : null, joinTransform && 'look' in joinTransform ? joinTransform.look : null, spec.variant || '']) : undefined;
+                const object = shareKey ? R.cloneModelTemplate(template, { shareKey }) : R.cloneModelTemplate(template);
                 record.template = template;
-                R.applyModelTransform(object, R.readModelTransform(sidecar, spec));
+                R.applyModelTransform(object, joinTransform);
                 const rig = R.readModelRig(sidecar);
                 if (rig) R.applyModelRig(object, rig);
                 else { R.carveModelParts(object, R.readModelParts(sidecar)); R.applyPivotOverrides(object, R.readModelPivots(sidecar)); }
@@ -161,8 +181,19 @@
                 if(key.startsWith('prop:')){record.sequence=R.propAnimationList(spec);record.sequenceIndex=0;record.animationStart=this.frame;record.animationFrame=this.frame;}
                 if (!key.startsWith('prop:') && !key.startsWith('event:')) BattleRoomView.prepareMotions(record);
                 record.shadowSize = Math.max(e.x, e.z, .001) * record.scale * .85;
-                this.light(object); this.scene.add(object); this.ensureShadow(key, record); this.place(key, position);
+                this.light(object);
+                if (!key.startsWith('prop:') && !key.startsWith('event:') && R.cutawayMarkMaterials) { object.__rrCutBody = true; R.cutawayMarkMaterials(object); }
+                const hostGroup = this.world?.modelsGroup ? this.world.modelsGroup() : this.scene;
+                hostGroup.add(object); this.ensureShadow(key, record); this.place(key, position);
+                if (R.BareBones) R.BareBones.apply(object);
+                if (R.FarParts && R.Quality?.trimParts) R.FarParts.apply(object, R.Quality.trimParts());
                 // Models cast in the shared shadow rows: props hold still, battlers move.
+                const isStaticProp = key.startsWith('prop:') && !(record.rules && record.rules.length) && !(record.sequence && record.sequence.length);
+                record.isStaticProp = isStaticProp;
+                if (isStaticProp) {
+                    object.updateMatrixWorld(true);
+                    record.matricesHeld = true;
+                }
                 if (R.Shadows && this.settings.projection !== '2d') R.Shadows.markCaster(object, !key.startsWith('prop:') || R.modelCasterMoves?.({ eventId: () => R.PROP_EVENT_BASE }, record.rules) || record.sequence?.length > 0);
             } catch (error) { record.error = String(error); this.assets.warn?.(error); }
         }
@@ -178,6 +209,7 @@
                 record.shadowLift = lift;
             }
             if (record.object) {
+                record.matricesHeld = false;
                 const p = record.position;
                 // Seen from above, a picture's height and its lift both read as
                 // depth up the screen: a battler stands with its feet on its pose
@@ -436,10 +468,14 @@
         }
         updateShadow(record) {
             const shadow = record.shadow, object = record.object; if (!shadow) return;
+            if (!object || object.visible === false || (this._shadowed && !record.billboard)) {
+                shadow.visible = false;
+                return;
+            }
             let opacity = 1;
             if (object) object.traverse(node => { const m = node.material; if (opacity === 1 && m && !Array.isArray(m) && m.transparent) opacity = m.opacity; });
             if (record.dissolve) opacity = Math.min(opacity, record.dissolveShadow ?? 1);
-            shadow.visible = !!object && object.visible !== false && opacity > .02 && !(this._shadowed && !record.billboard);
+            shadow.visible = opacity > .02;
             shadow.material.opacity = .55 * Math.min(1, opacity) / (1 + (record.shadowLift || 0) * .6);
         }
         /**
@@ -523,7 +559,7 @@
             const t = this.frame - d.start, preset = d.preset;
             // The front leads the shards a little so a shard is never seen leaving a surface that still stands.
             const front = d.minY + (d.maxY - d.minY) * Math.min(1.05, (t + 2) / preset.waveSpread);
-            record.object?.traverse(node => { for (const m of [node.material].flat().filter(Boolean)) { const u = m.userData?.rrDissolve || (m.userData = m.userData || {}, m.userData.rrDissolve = { value: -1e9 }); if (u.value !== front) { u.value = front; root.Reactor3D?.touchMaterial?.(m); } } });
+            record.object?.traverse(node => { for (const m of [node.material].flat().filter(Boolean)) { const u = m.userData?.rrDissolve || (m.userData = m.userData || {}, m.userData.rrDissolve = { value: -1e9 }); if (!m.__rrDissolving) { m.__rrDissolving = true; m.needsUpdate = true; } if (u.value !== front) { u.value = front; root.Reactor3D?.touchMaterial?.(m); } } });
             record.dissolveShadow = Math.max(0, 1 - t / preset.waveSpread);
             const tall = this.passSize().height || 624;
             const scale = this.camera?.isOrthographicCamera ? tall / Math.max(.001, (this.camera.top - this.camera.bottom)) : tall / (2 * Math.tan(((this.camera?.fov || 40) * Math.PI) / 360));
@@ -1005,13 +1041,14 @@
         static shownInScene(object){for(let o=object;o;o=o.parent)if(o.visible===false)return false;return true;}
         /** World boxes of everything a cut must not look through, cached for the shot; each knows its object (`rrObject`), whose shapes the eye's ray is cast at. */
         eyeBlockers(){
-            if(this._eyeBoxes&&this._eyeBoxesShot===this.cinematicShot)return this._eyeBoxes;
+            const propSig=this.models.size+':'+this.billboards.size;
+            if(this._eyeBoxes&&this._eyeBoxesSig===propSig)return this._eyeBoxes;
             const T=root.THREE,skip=new Set();for(const [key,r] of [...this.models,...this.billboards])if(!(key.startsWith('prop:')||key.startsWith('event:'))){if(r.object)skip.add(r.object);if(r.shadow)skip.add(r.shadow);}
             // Nor the shadow casters that stand in for the cast (Reactor3D.Shadows' caster group): battlers too, and
             // measuring their posed shapes held the first close shot 51 ms (troop 9 on Open Road: Forest, 2026-12-13).
             const boxes=[];const add=o=>{if(!o||skip.has(o)||o.visible===false||o.isLight||o.isCamera||o.userData?.rrCasterGroup)return;const box=new T.Box3().setFromObject(o);if(!box.isEmpty()){box.rrObject=o;boxes.push(box);}};
             for(const o of this.scene?.children||[]){if(o.userData?.rrCasterGroup)continue;if(o.isGroup&&o.children.length>4&&!this.models.has(o.name)){for(const child of o.children)add(child);}else add(o);}
-            this._eyeBoxes=boxes;this._eyeBoxesShot=this.cinematicShot;return boxes;
+            this._eyeBoxes=boxes;this._eyeBoxesSig=propSig;return boxes;
         }
         /**
          * Degrees a carved part must turn about its up axis to point at a
@@ -1383,20 +1420,36 @@
             const T=root.THREE,R=root.Reactor3D,object=record.object;
             if(!R?.measureSkinnedBox)return new T.Box3().setFromObject(object);
             let kept=record.poseBox;
-            if(!kept||this.frame-kept.frame>=20||this.frame<kept.frame){
-                let skinned=false;object.traverse(node=>{if(node.isSkinnedMesh)skinned=true;});
-                const posed=skinned?R.measureSkinnedBox(object):null;
-                kept=record.poseBox={frame:this.frame,box:posed&&!posed.isEmpty()?posed.applyMatrix4(new T.Matrix4().copy(object.matrixWorld).invert()):null};
+            if(record._boxPhase===undefined)record._boxPhase=(this._boxPhaseSeed=((this._boxPhaseSeed||0)+3)%20);
+            const due=!kept||this.frame<kept.frame||(this.frame-kept.frame>=20&&((this.frame+record._boxPhase)%20===0||this.frame-kept.frame>=40));
+            if(due){
+                let skinned=false,bones=null;
+                object.traverse(node=>{if(node.isSkinnedMesh){skinned=true;if(!bones&&node.skeleton?.bones?.length)bones=node.skeleton.bones;}});
+                let posed=null;
+                if(skinned&&bones&&bones.length){
+                    // Fast bone-world AABB avoids CPU-skinning 2,000 vertices per SkinnedMesh (up to 76k verts across a 7-actor party).
+                    const bBox=this._scratchBoneBox||(this._scratchBoneBox=new T.Box3());
+                    const bPt=this._scratchBonePt||(this._scratchBonePt=new T.Vector3());
+                    bBox.makeEmpty();
+                    for(let i=0;i<bones.length;i++){const e=bones[i].matrixWorld?.elements;if(e){bPt.set(e[12],e[13],e[14]);bBox.expandByPoint(bPt);}}
+                    if(!bBox.isEmpty()){const pad=Math.max(0.18,(record.extent?.x||1)*(record.scale||1)*0.18);bBox.expandByScalar(pad);posed=bBox.clone();}
+                }
+                if(!posed&&skinned)posed=R.measureSkinnedBox(object);
+                const inv=this._scratchInvMat||(this._scratchInvMat=new T.Matrix4());
+                kept=record.poseBox={frame:this.frame,box:posed&&!posed.isEmpty()?posed.applyMatrix4(inv.copy(object.matrixWorld).invert()):null};
             }
-            return kept.box?kept.box.clone().applyMatrix4(object.matrixWorld):new T.Box3().setFromObject(object);
+            if(kept.box){const out=this._scratchOutBox||(this._scratchOutBox=new T.Box3());return out.copy(kept.box).applyMatrix4(object.matrixWorld);}
+            return new T.Box3().setFromObject(object);
         }
         bounds(key) {
             const record=this.models.get(key)||this.billboards.get(key),object=record?.object,T=root.THREE;if(!object)return null;
             const box=this.boxOf(record);if(box.isEmpty())return null;
+            const p=this._scratchProj||(this._scratchProj=new T.Vector3());
+            const xs=[box.min.x,box.max.x],ys=[box.min.y,box.max.y],zs=[box.min.z,box.max.z];
             let left=Infinity,top=Infinity,right=-Infinity,bottom=-Infinity;
-            for(const x of [box.min.x,box.max.x])for(const y of [box.min.y,box.max.y])for(const z of [box.min.z,box.max.z]){
-                const p=new T.Vector3(x,y,z).project(this.camera);if(p.z< -1||p.z>1)return null;
-                const sx=(p.x+1)*this.width/2,sy=(1-p.y)*this.height/2;left=Math.min(left,sx);right=Math.max(right,sx);top=Math.min(top,sy);bottom=Math.max(bottom,sy);
+            for(let ix=0;ix<2;ix++)for(let iy=0;iy<2;iy++)for(let iz=0;iz<2;iz++){
+                p.set(xs[ix],ys[iy],zs[iz]).project(this.camera);if(p.z< -1||p.z>1)return null;
+                const sx=(p.x+1)*this.width/2,sy=(1-p.y)*this.height/2;if(sx<left)left=sx;if(sx>right)right=sx;if(sy<top)top=sy;if(sy>bottom)bottom=sy;
             }
             return {x:left,y:top,width:right-left,height:bottom-top};
         }
@@ -1429,17 +1482,23 @@
             this.world.setAnimationFrame(Math.floor(this.frame/30));
             for(const r of this.billboards.values())this.applyRecoil(r);
             for(const r of this.models.values())if(r.dissolve)this.updateDissolve(r);
-            for(const r of [...this.models.values(),...this.billboards.values()])if(r.shadow)this.updateShadow(r);
+            for(const r of this.models.values())if(r.shadow)this.updateShadow(r);
+            for(const r of this.billboards.values())if(r.shadow)this.updateShadow(r);
             const lights=this.roomLights();let lightSeed=1000;
             for(const r of this.models.values())if(r.object){
                 if(r.action?.name)BattleRoomView.libraryRule(r,r.action.name);
                 const motion=r.action?.name,rule=r.rules.find(rule=>rule.trigger==='action'&&rule.name.toLowerCase()===motion?.toLowerCase());
                 const action=r.sequence?.length?this.propAction(r):r.action?{name:rule?.name||motion,frame:r.action.start}:null;
-                if(r.binding&&r.rules.length)R.applyModelAnimation(r.binding,r.rules,{frame:r.sequence?.length?r.animationFrame:this.frame,moving:!!r.moving,dashing:motion==='run',distance:0,scale:r.scale,action,seek:!!this.seekAnimations});
-                this.fireRuleEffects(r,action);this.applyRecoil(r);
-                r.object.updateMatrixWorld(true);
+                if(r.binding&&r.rules.length){R.applyModelAnimation(r.binding,r.rules,{frame:r.sequence?.length?r.animationFrame:this.frame,moving:!!r.moving,dashing:motion==='run',distance:0,scale:r.scale,action,seek:!!this.seekAnimations});r.matricesHeld=false;}
+                if(R.ClosedMouth)R.ClosedMouth.update(r.object);
+                this.fireRuleEffects(r,action);
+                if(r.recoil){this.applyRecoil(r);r.matricesHeld=false;}else this.applyRecoil(r);
+                if(!r.matricesHeld){
+                    r.object.updateMatrixWorld(true);
+                    if(r.isStaticProp&&!r.recoil&&!r.dissolve)r.matricesHeld=true;
+                }
                 for(const e of r.effects||[])if(e.type==='light' && this.effectActive(r,e)){
-                    const light=R.effectLight(r.object,e);if(light){Object.assign(light,R.animateLight(e.light,this.frame,++lightSeed,light.radius,light.intensity),{id:e.__roomLightId||(e.__roomLightId='fx:'+(++BattleRoomView.lightIds))});lights.push(light);}
+                    const light=R.effectLight(r.object,e);if(light){const baseRad=light.radius,baseInt=light.intensity,animL=R.animateLight(e.light,this.frame,++lightSeed,baseRad,baseInt);Object.assign(light,animL,{id:e.__roomLightId||(e.__roomLightId='fx:'+(++BattleRoomView.lightIds)),priorityIntensity:baseInt});if(animL.radius!==baseRad)light.baseRadius=baseRad;lights.push(light);}
                 }
                 this.updateMedia(r);
             }
@@ -1447,23 +1506,36 @@
             const a=this.map.reactor3d?.lighting||{};
             const shadowed=this.claimShadows(),T=root.THREE;
             const lead=this.models.get('actor:0')||this.billboards.get('actor:0');
-            const focus=lead?.object?lead.object.getWorldPosition(new T.Vector3()):null;
-            const cast=shadowed?{candidates:[],focus}:null;
+            const focus=lead?.object?lead.object.getWorldPosition(this._focusVec||(this._focusVec=new T.Vector3())):null;
+            const gridFocus={x:focus?focus.x:this.camera.position.x,y:focus?focus.z:this.camera.position.z,groundY:focus?focus.y:0};
+            const seen=this.view&&R.LightVolume?[]:null;
+            const cast=shadowed?{candidates:[],focus,seen}:(seen?{seen}:null);
             R.packLightUniforms(lights,this.roomAmbient(),this.uniforms,cast);
-            if(cast)R.Shadows.setCandidates(cast.candidates);
+            if(this.view&&R.LightGrid&&R.LightGrid.update){
+                R.LightGrid.update(this.uniforms,gridFocus);
+            }
+            if(this.view&&R.LightVolume&&seen){
+                R.LightVolume.observe(lights,seen,gridFocus);
+            }
+            if(shadowed)R.Shadows.setCandidates(cast.candidates);
             this.updateEffects();
             for(const update of this.sequenceVisualUpdates||[])update();
             // Hands close on, and let go of, what they hold (Reactor3D.HandGrip), once the held things are placed for this frame.
             R.HandGrip?.update();
+            if(this.scene){
+                if(!this._staticWorldUpdated){this.scene.updateMatrixWorld();this._staticWorldUpdated=true;}
+                else{for(const r of this.models.values())if(r.object&&!r.matricesHeld)r.object.updateMatrixWorld(true);for(const r of this.billboards.values())if(r.object)r.object.updateMatrixWorld(true);for(const r of this.models.values())if(r.shadow)r.shadow.updateMatrixWorld(true);}
+                this.scene.matrixWorldAutoUpdate=false;
+            }
             if(this.view){
                 // PIXI has drawn since: three forgets what it thought was bound before it draws anything.
                 this.renderer.resetState();
-                const cuts=this.ownLevelCuts();
+                const cuts=this.ownLevelCuts(true);
                 // The room's own shadow rows and reflections, then its picture as the view's guest: the map's work
                 // target and scale, the sharpening enlargement, the colour draw's culling, detail levels and
                 // shader warm-up, and the frame counted for Auto quality (Viewport.renderGuest).
                 this.capturePace();
-                try{R.prepareWorldFrame(this.renderer,this.world,this.scene,this.camera,shadowed?{mapData:this.map,lights:this.uniforms,focus}:false,this.view.upscaled()?this.view.scale():1);}
+                try{R.prepareWorldFrame(this.renderer,this.world,this.scene,this.camera,shadowed?{mapData:this.map,lights:this.uniforms,focus}:false,this.view.upscaled()?this.view.scale():1);if(R.LightVolume){const prevCull=R.cullCamera;R.cullCamera=this.camera;try{R.LightVolume.frame(this.renderer,this.world,this.map,gridFocus);}finally{R.cullCamera=prevCull;}}}
                 finally{this.renderer.setRenderTarget(null);this.view._resetPixi();cuts();}
                 this.drawPaced();
                 return;
@@ -1476,18 +1548,43 @@
             }finally{cuts();}
         }
         /**
-         * The cuts between stacked maps (Reactor3D.Levels), which every lit material shares, as this room's own map
-         * would have them alone: no openings and no crop, and a closed room's rock past its walls (Levels.rock). They
-         * were whatever the map last drawn had written: the editor's view of the map over the one being edited drew
-         * only the ground round its opening, so a forest map's room showed a patch of itself. Gives back what puts
-         * the shared values back.
+         * The cuts between stacked maps (Reactor3D.Levels) and the map's cutaway (Reactor3D._cutawayUniforms), which
+         * every lit material shares, as this room's own map would have them alone: no openings, no crop, no stale
+         * sight-line or roof cutaway from the map the battle was entered from (which otherwise dithered battlers and
+         * props out whenever they crossed the map's last camera-to-player line), and a closed room's rock past its
+         * walls (Levels.rock). Gives back what puts the shared values back.
          */
-        ownLevelCuts(){
-            const L=root.Reactor3D?.Levels,c=L&&L.cut;if(!c)return()=>{};
-            const saved={count:c.rrLvlCount.value,over:Float32Array.from(c.rrLvlOver.value),top:c.rrLvlTop.value,room:Float32Array.from(c.rrLvlRoom.value),rock:Float32Array.from(c.rrLvlRock.value)};
-            c.rrLvlCount.value=0;c.rrLvlOver.value[0]=L.NO_CROP??1e9;c.rrLvlTop.value=-1e9;c.rrLvlRoom.value.fill(0);c.rrLvlRock.value.fill(0);
-            try{L.rock?.(c,this.map);}catch(error){c.rrLvlRock.value.fill(0);}
-            return()=>{c.rrLvlCount.value=saved.count;c.rrLvlOver.value.set(saved.over);c.rrLvlTop.value=saved.top;c.rrLvlRoom.value.set(saved.room);c.rrLvlRock.value.set(saved.rock);};
+        ownLevelCuts(hideQuads=false){
+            const R=root.Reactor3D,L=R?.Levels,c=L&&L.cut,cut=R?._cutawayUniforms;
+            const hiddenQuads=hideQuads?[]:null;
+            if(hiddenQuads)for(const play of this.effectPlays.values())if(play.quad?.mesh?.visible){play.quad.mesh.visible=false;hiddenQuads.push(play.quad.mesh);}
+            if(!c&&!cut)return()=>{if(hiddenQuads)for(let i=0;i<hiddenQuads.length;i++)hiddenQuads[i].visible=true;};
+            const saved=c?{count:c.rrLvlCount.value,over:Float32Array.from(c.rrLvlOver.value),top:c.rrLvlTop.value,room:Float32Array.from(c.rrLvlRoom.value),rock:Float32Array.from(c.rrLvlRock.value)}:null;
+            if(c){
+                c.rrLvlCount.value=0;c.rrLvlOver.value[0]=L.NO_CROP??1e9;c.rrLvlTop.value=-1e9;c.rrLvlRoom.value.fill(0);c.rrLvlRock.value.fill(0);
+                try{L.rock?.(c,this.map);}catch(error){c.rrLvlRock.value.fill(0);}
+            }
+            const savedCut=cut?{top:cut.rrCutTop?.value,radius:cut.rrCutRadius?.value,focusCount:cut.rrCutFocusCount?.value,battle:cut.rrCutBattle?.value,openCount:cut.rrOpenCount?.value,openFeet:cut.rrOpenFeet?.value}:null;
+            if(cut){
+                if(cut.rrCutTop)cut.rrCutTop.value=1e9;
+                if(cut.rrCutRadius)cut.rrCutRadius.value=0;
+                if(cut.rrCutFocusCount)cut.rrCutFocusCount.value=0;
+                if(cut.rrCutBattle)cut.rrCutBattle.value=0;
+                if(cut.rrOpenCount)cut.rrOpenCount.value=0;
+                if(cut.rrOpenFeet)cut.rrOpenFeet.value=0;
+            }
+            return()=>{
+                if(hiddenQuads)for(let i=0;i<hiddenQuads.length;i++)hiddenQuads[i].visible=true;
+                if(c&&saved){c.rrLvlCount.value=saved.count;c.rrLvlOver.value.set(saved.over);c.rrLvlTop.value=saved.top;c.rrLvlRoom.value.set(saved.room);c.rrLvlRock.value.set(saved.rock);}
+                if(cut&&savedCut){
+                    if(cut.rrCutTop)cut.rrCutTop.value=savedCut.top;
+                    if(cut.rrCutRadius)cut.rrCutRadius.value=savedCut.radius;
+                    if(cut.rrCutFocusCount)cut.rrCutFocusCount.value=savedCut.focusCount;
+                    if(cut.rrCutBattle)cut.rrCutBattle.value=savedCut.battle;
+                    if(cut.rrOpenCount)cut.rrOpenCount.value=savedCut.openCount;
+                    if(cut.rrOpenFeet)cut.rrOpenFeet.value=savedCut.openFeet;
+                }
+            };
         }
         /**
          * The room's picture on the game's context, at this refresh's moment. Where the screen refreshes faster than
@@ -1534,7 +1631,8 @@
             const list=this.paceList||(this.paceList=[]);let count=0;
             const take=(holder,object,extra)=>{
                 if(!object||!object.position)return;
-                let p=holder._pace;if(!p||p.object!==object)p=holder._pace={object,nodes:[],prev:new Float64Array(0),live:new Float64Array(0),stamp:0,moved:false,applied:false};
+                let p=holder._pace;if(!p||p.object!==object)p=holder._pace={object,extra:extra||null,nodes:[],prev:new Float64Array(0),live:new Float64Array(0),stamp:0,moved:false,applied:false};
+                p.extra=extra||null;
                 const nodes=p.nodes;let n=0,same=true;
                 const add=node=>{if(nodes[n]!==node){nodes[n]=node;same=false;}n++;};
                 object.traverse?object.traverse(add):add(object);if(extra)add(extra);
@@ -1550,7 +1648,7 @@
                 p.moved=moved&&same&&p.stamp===stamp-1;p.stamp=stamp;
                 list[count++]=p;
             };
-            for(const r of this.models.values())take(r,r.object,r.shadow);
+            for(const r of this.models.values()){if(r.isStaticProp&&r.matricesHeld&&!r.recoil&&!r.dissolve)continue;take(r,r.object,r.shadow);}
             for(const r of this.billboards.values())take(r,r.object,r.shadow);
             list.length=count;
             const c=this.paceCamera||(this.paceCamera={});take(c,this.camera,null);list.length=count-1;
@@ -1571,6 +1669,8 @@
                     if(same)continue;
                     BattleRoomView.paceSet(node,prev,live,k,alpha);
                 }
+                p.object.updateMatrixWorld?.(true);
+                if(p.extra)p.extra.updateMatrixWorld?.(true);
                 p.applied=true;any=true;
             }
             const c=this.paceCamera?._pace,camera=this.camera;
@@ -1601,7 +1701,7 @@
                 for(let i=0,k=0;i<nodes.length;i++,k+=10){const node=nodes[i];if(node.matrixAutoUpdate===false)continue;
                     node.position.set(live[k],live[k+1],live[k+2]);node.quaternion.set(live[k+3],live[k+4],live[k+5],live[k+6]);node.scale.set(live[k+7],live[k+8],live[k+9]);}
             };
-            for(const p of this.paceList||[])if(p.applied){put(p);p.object.updateMatrixWorld?.(true);}
+            for(const p of this.paceList||[])if(p.applied){put(p);p.object.updateMatrixWorld?.(true);if(p.extra)p.extra.updateMatrixWorld?.(true);}
             const c=this.paceCamera?._pace;
             if(c&&c.applied){put(c);const fov=this.paceCamera.fovLive;if(fov>0&&this.camera.fov!==fov){this.camera.fov=fov;this.camera.updateProjectionMatrix();}this.camera.updateMatrixWorld();}
         }
@@ -1648,7 +1748,10 @@
             const shadowed=!!(this.settings.projection!=='2d'&&R.Shadows&&R.claimShadows(this.renderer)&&R.shadowsWanted(this.map));
             if(shadowed!==!!this._shadowed){
                 this._shadowed=shadowed;
-                this.scene.traverse(node=>{for(const m of [node.material].flat().filter(Boolean))if(m.__battleRoomLight){m.dispose();m.needsUpdate=true;root.Reactor3D?.touchMaterial?.(m);}});
+                // Keep each material's live program (no m.dispose()): customProgramCacheKey already separates
+                // `|room-shadows`, so `needsUpdate` lets ShaderWarmup.recompile keep drawing battlers seamlessly
+                // while the new variant compiles instead of hiding every model in the room for seconds mid-stride.
+                this.scene.traverse(node=>{for(const m of [node.material].flat().filter(Boolean))if(m.__battleRoomLight){m.needsUpdate=true;root.Reactor3D?.touchMaterial?.(m);}});
             }
             return shadowed;
         }
@@ -1663,7 +1766,8 @@
             return R.readMapLights(this.map).flatMap((light,index)=>{
                 if(light.on===false||this.assets.lightIsOn&&!this.assets.lightIsOn(light))return [];
                 const animated=R.animateLight(light,this.frame,index,light.radius,light.intensity);
-                const result={...light,...animated,colour:light.color,yaw:-light.yaw,id:'room:'+index};
+                const result={...light,...animated,colour:light.color,yaw:-light.yaw,id:'room:'+index,priorityIntensity:light.intensity,attached:!!light.attach};
+                if(animated.radius!==light.radius)result.baseRadius=light.radius;
                 if(light.type===R.LIGHT_SUN&&light.daylight!=='fixed'&&R.sunAtDaylight){const sun=R.sunAtDaylight(light,result.colour,result.intensity,R.daylight(this.roomAmbient()),{});result.colour=sun.colour;result.intensity=sun.intensity;}// the room's sun at the map's time of day// its own id: a shadow row follows it by id, and names repeat
                 if(light.attach){
                     const record=light.attach.player?(this.models.get('actor:0')||this.billboards.get('actor:0')):(this.models.get('event:'+light.attach.event)||this.billboards.get('event:'+light.attach.event));
@@ -1700,25 +1804,29 @@
         }
         updateMapMediaPlane(media, surface) {
             const R=root.Reactor3D,T=root.THREE,tile=this.assets.tileSize||48,plane=media.plane;
-            plane.position.set(surface.x+.5,R.elevationAt(this.map,Math.round(surface.x),Math.round(surface.y))+surface.z+surface.height/tile*Math.abs(surface.scaleY)/2,surface.y+.5+surface.depth);
-            plane.rotation.set(surface.rotationX*Math.PI/180,surface.rotationY*Math.PI/180,surface.rotationZ*Math.PI/180,'XYZ');
-            plane.scale.set(surface.width/tile*surface.scaleX,surface.height/tile*surface.scaleY,1);
-            if(surface.worldCorners && media.worldCorners!==surface.worldCorners){
-                this.applyMediaCorners(plane.geometry,surface.worldCorners,1,1);
-                if(media.scanline)this.applyMediaCorners(media.scanline.mesh.geometry,surface.worldCorners,1,1);
-                media.worldCorners=surface.worldCorners;
+            if(!media._mapPlaced){
+                plane.position.set(surface.x+.5,R.elevationAt(this.map,Math.round(surface.x),Math.round(surface.y))+surface.z+surface.height/tile*Math.abs(surface.scaleY)/2,surface.y+.5+surface.depth);
+                plane.rotation.set(surface.rotationX*Math.PI/180,surface.rotationY*Math.PI/180,surface.rotationZ*Math.PI/180,'XYZ');
+                plane.scale.set(surface.width/tile*surface.scaleX,surface.height/tile*surface.scaleY,1);
+                if(surface.worldCorners && media.worldCorners!==surface.worldCorners){
+                    this.applyMediaCorners(plane.geometry,surface.worldCorners,1,1);
+                    if(media.scanline)this.applyMediaCorners(media.scanline.mesh.geometry,surface.worldCorners,1,1);
+                    media.worldCorners=surface.worldCorners;
+                }
+                plane.material.transparent=true;plane.material.opacity=surface.opacity;
+                plane.material.depthTest=surface.layer<5;plane.material.depthWrite=surface.layer<5;plane.renderOrder=surface.layer>=5?10000:0;
+                if(surface.scanlines && !media.scanline){
+                    const canvas=document.createElement('canvas');canvas.width=2;canvas.height=4;
+                    const ctx=canvas.getContext('2d');ctx.fillStyle='rgba(0,0,0,'+(surface.scanlines*.5)+')';ctx.fillRect(0,0,2,2);
+                    const texture=new T.CanvasTexture(canvas);texture.wrapS=texture.wrapT=T.RepeatWrapping;texture.repeat.set(surface.width/2,surface.height/4);texture.generateMipmaps=false;texture.minFilter=T.NearestFilter;texture.magFilter=T.NearestFilter;
+                    const mesh=new T.Mesh(new T.PlaneGeometry(1,1),new T.MeshBasicMaterial({map:texture,side:T.DoubleSide,transparent:true,depthWrite:false,polygonOffset:true,polygonOffsetFactor:-1,polygonOffsetUnits:-1,toneMapped:false,opacity:surface.opacity}));
+                    if(surface.worldCorners)this.applyMediaCorners(mesh.geometry,surface.worldCorners,1,1);
+                    plane.add(mesh);media.scanline={mesh,texture};
+                }
+                plane.updateMatrixWorld(true);
+                media._mapPlaced=true;
             }
-            plane.material.transparent=true;plane.material.opacity=surface.opacity;
-            plane.material.depthTest=surface.layer<5;plane.material.depthWrite=surface.layer<5;plane.renderOrder=surface.layer>=5?10000:0;
             plane.visible=!!media.texture&&(!surface.cullingDistance||this.camera.position.distanceTo(plane.position)<=surface.cullingDistance);
-            if(surface.scanlines && !media.scanline){
-                const canvas=document.createElement('canvas');canvas.width=2;canvas.height=4;
-                const ctx=canvas.getContext('2d');ctx.fillStyle='rgba(0,0,0,'+(surface.scanlines*.5)+')';ctx.fillRect(0,0,2,2);
-                const texture=new T.CanvasTexture(canvas);texture.wrapS=texture.wrapT=T.RepeatWrapping;texture.repeat.set(surface.width/2,surface.height/4);texture.generateMipmaps=false;texture.minFilter=T.NearestFilter;texture.magFilter=T.NearestFilter;
-                const mesh=new T.Mesh(new T.PlaneGeometry(1,1),new T.MeshBasicMaterial({map:texture,side:T.DoubleSide,transparent:true,depthWrite:false,polygonOffset:true,polygonOffsetFactor:-1,polygonOffsetUnits:-1,toneMapped:false,opacity:surface.opacity}));
-                if(surface.worldCorners)this.applyMediaCorners(mesh.geometry,surface.worldCorners,1,1);
-                plane.add(mesh);media.scanline={mesh,texture};
-            }
         }
         updateMedia(record) {
             const R=root.Reactor3D,T=root.THREE;record.media||=new Map();
@@ -1732,31 +1840,83 @@
                     // encrypted deployment's .png_ is read as Show Picture reads it; a movie, and the editor, by its URL.
                     const loaded=image&&this.assets.loadImage?this.assets.loadImage(effect.video.file):null,url=loaded?'':this.assets.mediaUrl?.(effect.video.file);
                     media={};record.media.set(index,media);if(!loaded&&!url){media.failed=true;this.assets.warn?.('Missing room media: '+effect.video.file);continue;}
-                    const element=loaded?null:image?new Image():document.createElement('video');media.element=element;media.bitmap=loaded;
                     const plane=new T.Mesh(new T.PlaneGeometry(1,1),new T.MeshBasicMaterial({side:T.DoubleSide,toneMapped:false}));
                     media.plane=plane;plane.visible=false;plane.userData.__reactorOverlay=true;record.object.add(plane);
-                    const ready=()=>{const source=loaded?loaded.image||loaded.canvas:element;if(media.disposed||media.failed||!source||!(image?source.naturalWidth||source.width:element.videoWidth))return;
-                        if(!media.texture){media.texture=image?new T.Texture(source):new T.VideoTexture(element);if(!image)root.RPGReactorMediaSurfaces?.watchVideoImport?.(media.texture,this.renderer);media.texture.colorSpace=T.SRGBColorSpace;media.texture.generateMipmaps=false;media.texture.minFilter=T.LinearFilter;media.texture.needsUpdate=true;plane.material.map=media.texture;plane.material.needsUpdate=true;}
-                        plane.visible=true;
-                    };
-                    const failed=error=>{if(media.disposed||media.failed)return;media.failed=true;plane.visible=false;media.clearGesture?.();element?.pause?.();this.assets.warn?.('Could not play room media: '+effect.video.file+(error?.message?' ('+error.message+')':''));};
+                    const failed=error=>{if(media.disposed||media.failed)return;media.failed=true;plane.visible=false;media.clearGesture?.();if(!media.shared)media.element?.pause?.();this.assets.warn?.('Could not play room media: '+effect.video.file+(error?.message?' ('+error.message+')':''));};
                     media.fail=failed;
-                    if(loaded){media.poll=()=>{if(loaded.isError?.())failed(new Error('the picture could not be read'));else if(loaded.isReady?.()){media.poll=null;ready();}};media.poll();}
-                    else element.onerror=failed;
-                    if(loaded){/* polled each update */}else if(image)element.onload=ready;
-                    else {element.onloadeddata=ready;element.loop=effect.video.loop!==false;element.muted=this.assets.muteMedia===true||!effect.video.audio;element.volume=Math.max(0,Math.min(1,(effect.video.volume??100)/100));element.defaultMuted=element.muted;element.preload='auto';element.playsInline=true;element.playbackRate=Math.max(.05,Math.min(16,effect.video.playbackRate||1));}
-                    if(element)element.src=url;if(!image)this.playMedia(media);
+                    if(!image&&!loaded){
+                        // Share one <video> decoder + VideoTexture per unique (url, loop, muted, volume, playbackRate)
+                        // across all props in the room so 10+ monitors don't run 10+ concurrent hardware decoders & uploads.
+                        const loop=effect.video.loop!==false;
+                        const muted=this.assets.muteMedia===true||!effect.video.audio;
+                        const volume=Math.max(0,Math.min(1,(effect.video.volume??100)/100));
+                        const rate=Math.max(.05,Math.min(16,effect.video.playbackRate||1));
+                        const key=url+'|'+(loop?1:0)+'|'+(muted?1:0)+'|'+volume.toFixed(2)+'|'+rate.toFixed(2);
+                        this._sharedMedia||=new Map();
+                        let shared=this._sharedMedia.get(key);
+                        const bindShared=()=>{
+                            if(media.disposed||media.failed||!shared.texture)return;
+                            media.texture=shared.texture;plane.material.map=media.texture;plane.material.needsUpdate=true;plane.visible=true;
+                        };
+                        media._onSharedReady=bindShared;media._onSharedFail=failed;
+                        if(shared){
+                            shared.refs++;media.shared=shared;media.element=shared.element;
+                            if(shared.failed)failed(shared.failError);
+                            else if(shared.texture)bindShared();
+                            else{shared.onReady.add(bindShared);shared.onFail.add(failed);}
+                        } else {
+                            const element=document.createElement('video');
+                            shared={key,refs:1,element,texture:null,failed:false,failError:null,disposed:false,onReady:new Set([bindShared]),onFail:new Set([failed])};
+                            shared.fail=error=>{
+                                if(shared.disposed||shared.failed)return;
+                                shared.failed=true;shared.failError=error;shared.clearGesture?.();element.pause?.();
+                                for(const fn of shared.onFail)fn(error);
+                                shared.onReady.clear();shared.onFail.clear();
+                            };
+                            this._sharedMedia.set(key,shared);
+                            media.shared=shared;media.element=element;
+                            element.onerror=shared.fail;
+                            element.onloadeddata=()=>{
+                                if(shared.disposed||shared.failed||!element.videoWidth)return;
+                                if(!shared.texture){
+                                    const tex=new T.VideoTexture(element);
+                                    root.RPGReactorMediaSurfaces?.watchVideoImport?.(tex,this.renderer);
+                                    tex.colorSpace=T.SRGBColorSpace;tex.generateMipmaps=false;tex.minFilter=T.LinearFilter;tex.needsUpdate=true;
+                                    shared.texture=tex;
+                                }
+                                for(const fn of shared.onReady)fn();
+                                shared.onReady.clear();
+                            };
+                            element.loop=loop;element.muted=muted;element.volume=volume;element.defaultMuted=muted;element.preload='auto';element.playsInline=true;element.playbackRate=rate;
+                            element.src=url;
+                            this.playMedia(shared);
+                        }
+                    } else {
+                        const element=loaded?null:new Image();media.element=element;media.bitmap=loaded;
+                        const ready=()=>{const source=loaded?loaded.image||loaded.canvas:element;if(media.disposed||media.failed||!source||!(source.naturalWidth||source.width))return;
+                            if(!media.texture){media.texture=new T.Texture(source);media.texture.colorSpace=T.SRGBColorSpace;media.texture.generateMipmaps=false;media.texture.minFilter=T.LinearFilter;media.texture.needsUpdate=true;plane.material.map=media.texture;plane.material.needsUpdate=true;}
+                            plane.visible=true;
+                        };
+                        if(loaded){media.poll=()=>{if(loaded.isError?.())failed(new Error('the picture could not be read'));else if(loaded.isReady?.()){media.poll=null;ready();}};media.poll();}
+                        else{element.onerror=failed;element.onload=ready;element.src=url;}
+                    }
                 }
                 media.poll?.();
-                if(media.texture?.userData?.rrImportFailed&&!media.failed)media.fail(new Error('Video frames cannot reach the drawing GPU'));
+                if(media.texture?.userData?.rrImportFailed&&!media.failed)(media.shared||media).fail(new Error('Video frames cannot reach the drawing GPU'));
                 if(media.failed||!media.plane)continue;
                 if(effect.surface){this.updateMapMediaPlane(media,effect.surface);continue;}
-                const world=R.effectAnchorWorld(record.object,effect,new T.Vector3());if(!world)continue;
-                media.plane.position.copy(record.object.worldToLocal(world.clone()));
-                const rotate=effect.rotate||[0,0,0];media.plane.rotation.set(...rotate.map(v=>v*Math.PI/180),'YXZ');
-                const pose=R.effectAnchorQuaternion(record.object,effect,new T.Quaternion()),turn=record.object.getWorldQuaternion(new T.Quaternion());
-                media.plane.quaternion.premultiply(turn.clone().invert().multiply(pose).multiply(turn));
+                if(record.isStaticProp&&record.matricesHeld&&media._placedStatic)continue;
+                const world=R.effectAnchorWorld(record.object,effect,this._mediaVec||(this._mediaVec=new T.Vector3()));if(!world)continue;
+                const local=this._mediaLocal||(this._mediaLocal=new T.Vector3());
+                media.plane.position.copy(record.object.worldToLocal(local.copy(world)));
+                const rotate=effect.rotate||[0,0,0];media.plane.rotation.set(rotate[0]*Math.PI/180,rotate[1]*Math.PI/180,rotate[2]*Math.PI/180,'YXZ');
+                const pose=R.effectAnchorQuaternion(record.object,effect,this._mediaPose||(this._mediaPose=new T.Quaternion()));
+                const turn=record.object.getWorldQuaternion(this._mediaTurn||(this._mediaTurn=new T.Quaternion()));
+                const turnInv=this._mediaTurnInv||(this._mediaTurnInv=new T.Quaternion());
+                media.plane.quaternion.premultiply(turnInv.copy(turn).invert().multiply(pose).multiply(turn));
                 const size=R.videoEffectSize(effect,record.object.userData.glbSize),axes=R.scaleAxes(effect.scale);media.plane.scale.set(size[0]*axes[0],size[1]*axes[1],1);
+                media.plane.updateMatrixWorld(true);
+                if(record.isStaticProp&&record.matricesHeld)media._placedStatic=true;
             }
         }
         playMedia(media) {
@@ -1789,9 +1949,22 @@
         }
         stopMedia(media) {
             if(media.disposed)return;media.disposed=true;media.clearGesture?.();
-            const element=media.element;if(element){element.onload=element.onerror=element.onloadeddata=null;element.pause?.();element.removeAttribute?.('src');element.load?.();}
+            if(media.shared){
+                const shared=media.shared;media.shared=null;
+                shared.onReady.delete(media._onSharedReady);shared.onFail.delete(media._onSharedFail);
+                shared.refs--;
+                if(shared.refs<=0&&!shared.disposed){
+                    shared.disposed=true;shared.clearGesture?.();
+                    const el=shared.element;if(el){el.onload=el.onerror=el.onloadeddata=null;el.pause?.();el.removeAttribute?.('src');el.load?.();}
+                    shared.texture?.dispose();
+                    this._sharedMedia?.delete(shared.key);
+                }
+            } else {
+                const element=media.element;if(element){element.onload=element.onerror=element.onloadeddata=null;element.pause?.();element.removeAttribute?.('src');element.load?.();}
+                media.texture?.dispose();
+            }
             if(media.scanline){media.scanline.mesh.geometry.dispose();media.scanline.mesh.material.dispose();media.scanline.texture.dispose();}
-            media.plane?.removeFromParent();media.plane?.geometry.dispose();media.plane?.material.dispose();media.texture?.dispose();
+            media.plane?.removeFromParent();media.plane?.geometry.dispose();media.plane?.material.dispose();
         }
         updateEffects() {
             const R=root.Reactor3D,T=root.THREE,G=R.GpuEffects;
@@ -1831,8 +2004,26 @@
                     h.setRotation((rotate[0]+(rotation.x||0))*Math.PI/180,(rotate[1]+(rotation.y||0))*Math.PI/180+o.rotation.y,(rotate[2]+(rotation.z||0))*Math.PI/180);
                     if(!play.quad){const canvas=document.createElement('canvas');canvas.width=canvas.height=4;play.quad=R.EffekseerScene.quadFor(canvas);this.scene.add(play.quad.mesh);}
                     // At the pixels the room's pass is drawn at (its quad reads it by the pass's own pixels), as a map's effects are.
-                    const size=this.passSize(),target=G.draw(entry,play,size.width,size.height,{x:0,y:0,width:size.width,height:size.height},this.camera.projectionMatrix.elements,this.camera.matrixWorldInverse.elements,h);
-                    if(target){G.bindQuad(play.quad,target);const u=play.quad.material.uniforms;u.resolution.value.set(size.width,size.height);u.rectMin.value.set(0,0);u.rectSize.value.set(1,1);R.EffekseerScene.standQuad(play.quad.mesh,play.world,this.camera);play.quad.mesh.visible=true;}
+                    // Prop effects (e.g. Reactor Core) use a tight screen bounding box + pass budget (skipping offscreen plays)
+                    // instead of drawing two full-screen 1472x832 FBOs every frame.
+                    const size=this.passSize();
+                    let target=null,rectMinX=0,rectMinY=0,rectSizeX=1,rectSizeY=1;
+                    if(!play.transient&&!play.cue&&R.EffekseerScene?.screenRect){
+                        const clip=this._efxClip||(this._efxClip=new T.Vector4());
+                        clip.set(play.world.x,play.world.y,play.world.z,1).applyMatrix4(this.camera.matrixWorldInverse).applyMatrix4(this.camera.projectionMatrix);
+                        const span=play.span||R.modelSpanTiles(o)||2;
+                        const radius=R.EffekseerScene.effectRadius?R.EffekseerScene.effectRadius(span,a,axes):span*2;
+                        const budget=size.width*size.height*(R.EffekseerScene.passBudget?R.EffekseerScene.passBudget():0.25);
+                        const rect=clip.w>0?R.EffekseerScene.screenRect(this.camera,play.world,radius,size.width,size.height,budget,32):null;
+                        if(!rect){play.quad.mesh.visible=false;continue;}
+                        const s=rect.scale,drawW=Math.max(1,Math.round(rect.w*s)),drawH=Math.max(1,Math.round(rect.h*s)),drawX=Math.round(rect.x*s),drawY=Math.round(rect.y*s);
+                        target=G.draw(entry,play,drawW,drawH,{x:-drawX,y:-drawY,width:Math.round(size.width*s),height:Math.round(size.height*s)},this.camera.projectionMatrix.elements,this.camera.matrixWorldInverse.elements,h);
+                        rectMinX=(drawX/s)/size.width;rectMinY=(drawY/s)/size.height;rectSizeX=(drawW/s)/size.width;rectSizeY=(drawH/s)/size.height;
+                    } else {
+                        target=G.draw(entry,play,size.width,size.height,{x:0,y:0,width:size.width,height:size.height},this.camera.projectionMatrix.elements,this.camera.matrixWorldInverse.elements,h);
+                    }
+                    if(target){G.bindQuad(play.quad,target);const u=play.quad.material.uniforms;u.resolution.value.set(size.width,size.height);u.rectMin.value.set(rectMinX,rectMinY);u.rectSize.value.set(rectSizeX,rectSizeY);R.EffekseerScene.standQuad(play.quad.mesh,play.world,this.camera);play.quad.mesh.visible=true;}
+                    else play.quad.mesh.visible=false;
                     entry.context._makeContextCurrent();
                 }
             } finally { G.restoreDefault();this.releaseContext(); }
@@ -1843,10 +2034,24 @@
             // On the shared context the effects run on the viewport's own effect context, shared with the map.
             this.effectContext ||= this.view?G.forViewport(this.view):G.create(this.renderer,0);const entry=this.effectContext;if(!entry)return false;
             const play={id,owner,effect,animation,world:new THREE.Vector3(),pending:true,transient,createdAt:Date.now(),age:0};this.effectPlays.set(id,play);entry.loading++;
+            // This load belongs to the play, not the viewport's named effect cache.
+            // On cancellation the native loader still needs its context until it calls back.
+            let settled=false;
+            play.releaseNative=()=>{
+                if(play.pending||!play.native)return;
+                const native=play.native;play.native=null;
+                if(!play.failed&&!entry.released)entry.context.releaseEffect(native);
+            };
+            const finish=failed=>{
+                if(settled)return;
+                settled=true;play.pending=false;play.failed=failed;
+                try { if(play.stopped)play.releaseNative(); }
+                finally { G.loaded(entry); }
+            };
             try {
                 entry.context._makeContextCurrent();
-                play.native=entry.context.loadEffect(this.assets.effectUrl(animation.effectName),1,()=>{play.pending=false;G.loaded(entry);},()=>{play.failed=true;play.pending=false;G.loaded(entry);this.assets.warn?.('Missing room effect: '+animation.effectName);});
-            }catch(error){play.failed=true;G.loaded(entry);this.assets.warn?.(error);}
+                play.native=entry.context.loadEffect(this.assets.effectUrl(animation.effectName),1,()=>finish(false),()=>{finish(true);this.assets.warn?.('Missing room effect: '+animation.effectName);});
+            }catch(error){finish(true);this.assets.warn?.(error);}
             finally{G.restoreDefault();this.releaseContext();}
             return true;
         }
@@ -1901,12 +2106,25 @@
             for(const timing of a.flashTimings||[])if(due(timing)){
                 if(timing.scope===2)root.$gameScreen?.startFlash?.([...timing.color],timing.duration);
                 else if(timing.scope===3)play.hide=Math.max(play.hide||0,timing.duration);
-                else play.flash={color:[...timing.color],duration:timing.duration};
+                else if(timing.advancedFlash&&root.ReactorTargetFlash){
+                    const TF=root.ReactorTargetFlash,running=play.flash?.settings?play.flash:null;
+                    if(play.flash?.duration>0&&!running)for(const target of targets)target.setBlendColor?.([0,0,0,0]);
+                    play.flash=TF.retrigger(running,TF.start(timing.color,timing.duration,timing.advancedFlash));
+                }
+                else{if(play.flash?.settings)this.clearCueFlash(play);play.flash={color:[...timing.color],duration:timing.duration};}
             }
-            if(play.flash?.duration>0){const d=play.flash.duration--;play.flash.color[3]*=(d-1)/d;for(const target of targets)target.setBlendColor?.(play.flash.color);}
+            // A flash with a mode (reactor_target_flash.js) carries its settings; the stock one is a colour fading.
+            if(play.flash?.settings){
+                if(play.flash.duration>0){
+                    const TF=root.ReactorTargetFlash,flash=TF.step(play.flash);
+                    if(play.flash.duration>0)for(const target of targets)TF.show(target,flash,play);else this.clearCueFlash(play);
+                }
+            }
+            else if(play.flash?.duration>0){const d=play.flash.duration--;play.flash.color[3]*=(d-1)/d;for(const target of targets)target.setBlendColor?.(play.flash.color);}
             if(play.hide>0){play.hide--;for(const target of targets)(play.hide>0?target.hide:target.show)?.call(target);}
             play.age=next;
         }
+        clearCueFlash(play) {for(const target of play.targets||[])root.ReactorTargetFlash.clear(target,play);}
         /** A battle animation is over once its effect has ended (asked by the caller), its last timing has passed and no flash or hiding is left. */
         cueOver(play) {
             const a=play.animation;
@@ -1948,12 +2166,18 @@
             return ticket;
         }
         stopEffect(play) {
+            if(play.stopped)return;
+            play.stopped=true;
             const R=root.Reactor3D;
             // Cut short (a sequence skipped, the battle over): nobody is left hidden or flashing.
             if(play.hide>0){play.hide=0;for(const target of play.targets||[])target.show?.();}
-            if(play.flash?.duration>0){play.flash.duration=0;for(const target of play.targets||[])target.setBlendColor?.([0,0,0,0]);}
+            if(play.flash?.settings){play.flash.duration=0;this.clearCueFlash(play);}
+            else if(play.flash?.duration>0){play.flash.duration=0;for(const target of play.targets||[])target.setBlendColor?.([0,0,0,0]);}
             try {if(play.handle&&this.effectContext&&!this.effectContext.disposed){this.effectContext.context._makeContextCurrent();play.handle.stop();}}
-            finally {R.GpuEffects.restoreDefault();}
+            finally {
+                try { play.releaseNative?.(); }
+                finally { R.GpuEffects.restoreDefault(); }
+            }
             if(play.quad){play.quad.mesh.removeFromParent();play.quad.mesh.geometry.dispose();play.quad.material.dispose();play.quad.texture.dispose();}
             play._gpuEffectTarget?.dispose();play._gpuColourTarget?.dispose();
         }
@@ -1967,6 +2191,8 @@
             if(this.mapMedia){for(const media of this.mapMedia.media.values())this.stopMedia(media);this.mapMedia.object.removeFromParent();this.mapMedia=null;}
             for(const key of [...this.models.keys(),...this.billboards.keys()])this.remove(key);
             for(const play of this.effectPlays.values())this.stopEffect(play);this.effectPlays.clear();
+            if(this._sharedMedia){for(const shared of this._sharedMedia.values()){if(!shared.disposed){shared.disposed=true;shared.clearGesture?.();const el=shared.element;if(el){el.onload=el.onerror=el.onloadeddata=null;el.pause?.();el.removeAttribute?.('src');el.load?.();}shared.texture?.dispose();}}this._sharedMedia.clear();}
+            if(this.view&&root.Reactor3D?.LightVolume&&root.Reactor3D.LightVolume._scene===this.world)root.Reactor3D.LightVolume.reset(true);
             // The shared context, its renderer and its effect context belong to the viewport and live on.
             if(this.view){this.releaseTarget();this.world?.destroy();this.view._resetPixi();}
             else{root.Reactor3D.GpuEffects.release(this.effectContext);this.world?.destroy();this.renderer?.dispose();this.renderer?.forceContextLoss();}

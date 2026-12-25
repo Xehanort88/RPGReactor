@@ -422,7 +422,7 @@
     Spriteset_Map.prototype._rrPlaceLayeredPictures = function() {
         if (!this._pictureContainer || !this._tilemap) return;
         const container = this._pictureContainer, tilemap = this._tilemap;
-        const all = (this._rrPictureSprites || (this._rrPictureSprites = container.children.filter(c => c instanceof Sprite_Picture)));
+        const all = (this._rrPictureSprites || (this._rrPictureSprites = container.children.filter(c => c instanceof Sprite_Picture || c instanceof Sprite_PictureSlot)));
         let moved = null;
         // Indexed: runs every frame, and allocates nothing while no picture moves.
         for (let i = 0; i < all.length; i++) {
@@ -644,8 +644,22 @@
      * the rocks of Yavar-5 fly over the planet. In battle every layer shares one holder over the pictures.
      */
     const hasStream = (effects) => {
-        for (const name in effects) if (effects[name] && effects[name].type === "stream") return true;
+        // A stream stopped (rrPfxStop) keeps its settings and has no points left: nothing to run for.
+        for (const name in effects) {
+            const e = effects[name];
+            if (e && e.type === "stream") for (const id in e.streams) return true;
+        }
         return false;
+    };
+    const destroySpriteset = Spriteset_Base.prototype.destroy;
+    Spriteset_Base.prototype.destroy = function(options) {
+        // The sprites waiting for a particle hang in no layer, so nothing else would destroy them; their textures
+        // listen to pictures that outlive the scene.
+        for (const sprite of this._rrParticleSprites || []) if (!sprite.parent && !sprite.destroyed) sprite.destroy();
+        this._rrParticleSprites = null;
+        destroySpriteset.call(this, options);
+        this._rrDot?.destroy();
+        this._rrDot = null;
     };
     Spriteset_Base.prototype._rrParticleHolder = function(layer) {
         const n = this._tilemap ? spriteLayer(layer) : 0;

@@ -8,7 +8,7 @@ class RPGReactor {
 
     constructor() {
         this.instanceBroker = typeof EditorInstanceBroker !== 'undefined'
-            ? EditorInstanceBroker.startForCurrentApp()
+            ? EditorInstanceBroker.startForCurrentApp({ claimProject: folder => !!this.projectController?.raiseIfOpen(folder) })
             : null;
 
         // Core managers (data layer)
@@ -77,6 +77,8 @@ class RPGReactor {
         this.uiManager = new UIManager({
             newProject: () => this.projectController.newProject(),
             openProject: () => this.projectController.openProject(),
+            openRecentProject: folder => this.projectController.openRecentProject(folder),
+            currentProjectPath: () => this.projectController.currentProject?.path || '',
             importProject: () => this.projectController.importLegacyProject(),
             closeProject: () => this.projectController.closeProject(),
             exit: () => this.projectController.requestApplicationClose(),
@@ -311,7 +313,7 @@ class RPGReactor {
 
             // Lighting is map content too: the toolbar tool edits it live.
             if (!this.lightingManager && typeof LightingManager !== 'undefined') {
-                this.lightingManager = new LightingManager(this.projectController);
+                this.lightingManager = new LightingManager(this.projectController, this.optionsManager.getShowLightingPreview());
             }
             if (this.lightingManager) {
                 this.projectController.lightingManager = this.lightingManager;
@@ -455,6 +457,13 @@ class RPGReactor {
         document.getElementById('map-video-previews')?.addEventListener('change', (event) => {
             this.optionsManager.setShowVideoPreviews(event.currentTarget.checked);
             this.mediaSurfacePreviewManager?.setEnabled(event.currentTarget.checked);
+        });
+        const lightingCheckbox = document.getElementById('map-lighting-preview');
+        if (lightingCheckbox) lightingCheckbox.checked = this.optionsManager.getShowLightingPreview();
+        lightingCheckbox?.addEventListener('change', event => {
+            const enabled = event.currentTarget.checked;
+            this.optionsManager.setShowLightingPreview(enabled);
+            this.lightingManager?.setPreviewLighting(enabled);
         });
         const videoCheckbox = document.getElementById('map-video-previews');
         if (videoCheckbox) videoCheckbox.checked = this.optionsManager.getShowVideoPreviews();
@@ -1772,7 +1781,7 @@ class RPGReactor {
                 try { fs.rmSync(note, { force: true }); } catch (error) { /* the next start asks again */ }
                 const keep = args.filter(a => !/^--(use-angle|rr-editor-angle)=/.test(a) && a !== '--disable-direct-composition' && !/^--disable-angle-features=supportsGraphicsPipelineLibrary(,supportsSwapchainMaintenance1)?$/.test(a));
                 const main = process.mainModule && process.mainModule.filename ? path.dirname(process.mainModule.filename) : '';
-                const next = [...(main && !keep.some(a => !a.startsWith('--')) ? [main] : []), ...keep, '--rr-editor-angle=default'];
+                const next = [...(main && !keep.some(a => !a.startsWith('--') && !EditorInstanceBroker.isProjectFile(a)) ? [main] : []), ...keep, '--rr-editor-angle=default'];
                 const quote = a => '"' + String(a).replace(/"/g, '') + '"';
                 // After a moment: two windows on one profile at once would be taken for a second start of the same editor.
                 const line = 'ping -n 2 127.0.0.1 >nul & start "" ' + quote(process.execPath) + ' ' + next.map(quote).join(' ');

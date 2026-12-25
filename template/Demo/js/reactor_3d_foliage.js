@@ -561,6 +561,10 @@
         "float rrDist = distance(rrBase, rrFolView);",
         "float rrKeep = rrFolLod.z * (1.0 - smoothstep(rrFolLod.x, rrFolLod.y, rrDist));",
         "float rrGrow = clamp((rrKeep - aFolShape.w) / rrFolLod.w, 0.0, 1.0);",
+        "vec3 transformed = rrBase;",
+        "if (rrGrow <= 0.001) {",
+        "\tvRRGlow = 0.0; vRRFoliage = vec3(0.0); vRRSide = 0.0;",
+        "} else {",
         // A crystal's shard is two crossed cards: the pair share everything but which way they face.
         kind === "crystals" ? "float rrWhich = floor(position.z * 0.5);\n\tfloat rrCross = mod(position.z, 2.0);" : "float rrWhich = position.z;",
         "float rrT = position.y, rrSide = position.x;",
@@ -631,16 +635,19 @@
         "rrP.xz += rrAcross * 0.06 * sin(rrFolTime * 3.1 + aFolTint.w * 2.0) * rrBend * rrFolWind.z;",
         "rrP.y -= abs(rrSway) * rrBend * 0.08;",
         // Pressed aside and down where someone walks.
-        "for (int i = 0; i < " + R.FOLIAGE_PUSHERS + "; i++) {",
-        "\tvec4 rrPush = rrFolPush[i];",
-        "\tif (rrPush.w <= 0.0) continue;",
-        "\tvec2 rrAway = rrP.xz - rrPush.xy;",
-        "\tfloat rrNear = length(rrAway);",
-        "\tfloat rrPress = (1.0 - smoothstep(rrPush.z * 0.35, rrPush.z, rrNear)) * rrPush.w;",
-        "\trrP.xz += rrAway / max(rrNear, 0.05) * rrPress * rrBend * 0.55;",
-        "\trrP.y -= rrPress * rrBend * 0.4;",
+        "if (rrBend > 0.0) {",
+        "\tfor (int i = 0; i < " + R.FOLIAGE_PUSHERS + "; i++) {",
+        "\t\tvec4 rrPush = rrFolPush[i];",
+        "\t\tif (rrPush.w <= 0.0) break;",
+        "\t\tvec2 rrAway = rrP.xz - rrPush.xy;",
+        "\t\tif (abs(rrAway.x) >= rrPush.z || abs(rrAway.y) >= rrPush.z) continue;",
+        "\t\tfloat rrNear = length(rrAway);",
+        "\t\tfloat rrPress = (1.0 - smoothstep(rrPush.z * 0.35, rrPush.z, rrNear)) * rrPush.w;",
+        "\t\trrP.xz += rrAway / max(rrNear, 0.05) * rrPress * rrBend * 0.55;",
+        "\t\trrP.y -= rrPress * rrBend * 0.4;",
+        "\t}",
         "}",
-        "vec3 transformed = rrP;",
+        "transformed = rrP;",
         // Colour: root to tip, each clump its own shade, shadowed toward the ground.
         "float rrShadeT = aFolPart > 0.5 ? 1.0 : rrT;",
         "vec3 rrCol = mix(rrFolRoot, rrFolTip, rrShadeT);",
@@ -659,7 +666,8 @@
 
         "vRRFoliage = rrCol * (0.32 + 0.68 * rrShadeT) * " + R.FOLIAGE_LIGHT.toFixed(3) + ";",
         // A blade is darker toward its edges, a globe toward its rim.
-        "vRRSide = aFolPart < 0.5 ? rrSide : aFolPart > 2.5 ? min(1.0, length(vec2(rrSide, rrT)) * 1.6) : 0.0;"
+        "vRRSide = aFolPart < 0.5 ? rrSide : aFolPart > 2.5 ? min(1.0, length(vec2(rrSide, rrT)) * 1.6) : 0.0;",
+        "}"
     ].join("\n\t");
 
     const linear = text => {
@@ -1092,13 +1100,17 @@
             this._foliageFar = null;
         }
         const queue = this._foliageQueue;
-        if (queue && queue.length && this._foliageMap) {
+        const frame = typeof Graphics !== "undefined" && Graphics ? Graphics.frameCount : 0;
+        const shaderBusy = !!(R.ShaderWarmup && (R.ShaderWarmup._inFlight > 0 || R.ShaderWarmup.lastHidden > 0));
+        const adoptQuiet = !!(this._rrAdoptQuietUntil && frame <= this._rrAdoptQuietUntil)
+            || !!(R.Neighbors && R.Neighbors._builtAt === frame && frame > 0);
+        if (queue && queue.length && this._foliageMap && !shaderBusy && !adoptQuiet) {
             const foliage = R.foliageOf(this._foliageMap);
             const start = typeof performance !== "undefined" ? performance.now() : 0;
             while (queue.length && foliage) {
                 const job = queue.shift();
                 this.layFoliageChunk(this._foliageMap, foliage, job[0], job[1]);
-                if (typeof performance === "undefined" || performance.now() - start > 2.5) break;
+                if (typeof performance === "undefined" || performance.now() - start > 1.5) break;
             }
         }
         // Chunks wholly past the fade are not drawn at all (an empty draw still costs a draw).

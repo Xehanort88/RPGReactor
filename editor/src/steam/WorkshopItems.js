@@ -19,16 +19,19 @@
  * that holds the tool (`getter`; the tool opens a design by `openDesign(group, name)`, or the builders' `_openDesign`).
      */
     const KINDS = {
-        character3d: { tag: 'Character', label: 'Character', folder: ['forge', 'character_3d', 'characters'], tool: 'character-3d-builder', menu: 'menu.character3dBuilder', getter: 'character3dBuilder' },
-        prop3d: { tag: 'Prop', label: 'Prop', folder: ['forge', 'prop_3d', 'props'], tool: 'prop-builder', menu: 'menu.propBuilder', getter: 'propBuilder' },
-        animation: { tag: 'Animation', label: 'Animation', folder: ['forge', 'animation_generator', 'designs'], tool: 'animation-generator', menu: 'menu.animationGenerator', getter: 'animationGenerator' },
-        effekseer: { tag: 'Effect', label: 'Effect', folder: ['forge', 'effekseer_generator', 'designs'], tool: 'effekseer-generator', menu: 'menu.effekseerGenerator', getter: 'effekseerGenerator' },
-        sound: { tag: 'Sound', label: 'Sound', folder: ['forge', 'sound_effect_generator', 'designs'], tool: 'sound-effect-generator', menu: 'menu.soundEffectGenerator', getter: 'soundEffectGenerator' },
-        voice: { tag: 'Voice', label: 'Voice', folder: ['forge', 'voiceover_studio', 'designs'], tool: 'voiceover-studio', menu: 'menu.voiceoverStudio', getter: 'voiceoverStudio' },
-        music: { tag: 'Music', label: 'Music', folder: ['forge', 'music_generator', 'designs'], tool: 'music-generator', menu: 'menu.musicGenerator', getter: 'musicGenerator' }
+        character3d: { tag: 'Character', label: 'Character', section: 'Characters', folder: ['forge', 'character_3d', 'characters'], tool: 'character-3d-builder', menu: 'menu.character3dBuilder', getter: 'character3dBuilder' },
+        prop3d: { tag: 'Prop', label: 'Prop', section: 'Props', folder: ['forge', 'prop_3d', 'props'], tool: 'prop-builder', menu: 'menu.propBuilder', getter: 'propBuilder' },
+        assembly3d: { tag: 'Assembly', label: 'Assembly', section: 'Assemblies', folder: ['forge', 'assembly_3d'], tool: 'assembly-builder', menu: 'menu.assemblyBuilder', getter: 'assemblyBuilder' },
+        animation: { tag: 'Animation', label: 'Animation', section: 'Animations', folder: ['forge', 'animation_generator', 'designs'], tool: 'animation-generator', menu: 'menu.animationGenerator', getter: 'animationGenerator' },
+        effekseer: { tag: 'Effect', label: 'Effect', section: 'Effects', folder: ['forge', 'effekseer_generator', 'designs'], tool: 'effekseer-generator', menu: 'menu.effekseerGenerator', getter: 'effekseerGenerator' },
+        sound: { tag: 'Sound', label: 'Sound', section: 'Sounds', folder: ['forge', 'sound_effect_generator', 'designs'], tool: 'sound-effect-generator', menu: 'menu.soundEffectGenerator', getter: 'soundEffectGenerator' },
+        voice: { tag: 'Voice', label: 'Voice', section: 'Voices', folder: ['forge', 'voiceover_studio', 'designs'], tool: 'voiceover-studio', menu: 'menu.voiceoverStudio', getter: 'voiceoverStudio' },
+        music: { tag: 'Music', label: 'Music', section: 'Music', folder: ['forge', 'music_generator', 'designs'], tool: 'music-generator', menu: 'menu.musicGenerator', getter: 'musicGenerator' },
+        // An Icon Generator icon: its 32x32 PNG is in its recipe (`png`, base64), so it carries no file of its own.
+        icon: { tag: 'Icon', label: 'Icon', section: 'Icons', folder: ['forge', 'icon_generator', 'designs'], tool: 'icon-generator', menu: 'menu.iconGenerator', getter: 'iconGenerator' }
     };
     const IMPORT_GROUP = 'Workshop';
-    const MAX_ITEM_JSON = 4 * 1024 * 1024;
+    const MAX_ITEM_JSON = 32 * 1024 * 1024;
     // Steam refuses a preview over 1 MB.
     const MAX_PREVIEW = 1024 * 1024;
     const MAX_PICTURE = 8 * 1024 * 1024;
@@ -81,6 +84,14 @@
             rule: /^take-[A-Za-z0-9-]{1,40}(?:-\d+)?\.(?:flac|jpg)$/,
             // The take, and its album art when it has one.
             slots(recipe) { return ['audio', 'cover'].filter(k => typeof recipe[k] === 'string' && recipe[k]).map(k => [recipe, k]); }
+        },
+        // A Voiceover Studio design can carry a short preview clip (forge/voiceover_studio/samples/sample-….ogg/.wav)
+        // so players browsing the Workshop in-app can hear the voice before subscribing.
+        voice: {
+            folder: ['forge', 'voiceover_studio', 'samples'], copyName: (stem, n, ext) => `${stem}-${n}${ext}`,
+            extensions: ['.ogg', '.wav', '.mp3', '.flac'], maxSize: 8 * 1024 * 1024,
+            rule: /^sample-[A-Za-z0-9_-]{1,60}(?:-\d+)?\.(?:ogg|wav|mp3|flac)$/,
+            slots(recipe) { return typeof recipe.sample === 'string' && recipe.sample ? [[recipe, 'sample']] : []; }
         }
     };
     /** A file name as a recipe may hold one: plain (the generators' own rule), no leading dot, of a carried kind. */
@@ -393,7 +404,14 @@
         return { kind: item.kind, group: IMPORT_GROUP, name };
     }
 
-    const api = { FORMAT, VERSION, KINDS, IMPORT_GROUP, MAX_PREVIEW, TEXTURE_FOLDER, cleanName, textureName, designsDir, listDesigns, designKey, readPublished, writePublished, propPictureSlots, propPicture, stage, readItem, importItem };
+    /** The playable audio file carried by a Music or Voice Workshop item, or '' when none is present. */
+    function audioFile(item) {
+        if (!item || !Array.isArray(item.textures) || !item.textures.length) return '';
+        const match = item.textures.find(t => t && /\.(?:flac|ogg|wav|mp3)$/i.test(t.name || '') && t.file);
+        return match ? match.file : '';
+    }
+
+    const api = { FORMAT, VERSION, KINDS, IMPORT_GROUP, MAX_PREVIEW, TEXTURE_FOLDER, cleanName, textureName, designsDir, listDesigns, designKey, readPublished, writePublished, propPictureSlots, propPicture, stage, readItem, importItem, audioFile };
     root.RRWorkshopItems = api;
     if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })(typeof window !== 'undefined' ? window : globalThis);

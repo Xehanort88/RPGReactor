@@ -144,7 +144,7 @@
             background: var(--color-bg-panel);
             border: 1px solid var(--color-accent-border-strong);
             border-radius: var(--radius-md);
-            z-index: 100000;
+            z-index: 100090;
             box-shadow: var(--shadow-popup);
             font-family: inherit;
         `;
@@ -159,6 +159,7 @@
 
         // Render one row per option group/option.
         const renderOption = (opt) => {
+            if (opt.hidden) return;
             const item = document.createElement('div');
             item.dataset.optionIndex = String(Array.from(selectEl.options).indexOf(opt));
             item.setAttribute('role', 'option');

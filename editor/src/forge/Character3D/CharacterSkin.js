@@ -17,7 +17,16 @@
     const Outfit = root.RRCharacterOutfit || (typeof require === 'function' ? require('./CharacterOutfit.js') : null);
     // Body art hook (RRCharacterBodyArt): tattoos, paint, scars and implant lines painted into the skin.
     const BodyArt = () => root.RRCharacterBodyArt || (typeof require === 'function' ? (() => { try { return require('./CharacterBodyArt.js'); } catch (_) { return null; } })() : null);
-    const toByte = c => Math.max(0, Math.min(255, Math.round((c <= 0.0031308 ? c * 12.92 : 1.055 * Math.pow(c, 1 / 2.4) - 0.055) * 255)));
+    // 4096-entry linear -> sRGB LUT: exact to within 0.5/255, avoids 3x Math.pow per skin texel.
+    const SRGB_LUT = new Uint8Array(4097);
+    for (let i = 0; i <= 4096; i++) {
+        const c = i / 4096;
+        SRGB_LUT[i] = Math.round((c <= 0.0031308 ? c * 12.92 : 1.055 * Math.pow(c, 1 / 2.4) - 0.055) * 255);
+    }
+    const toByte = c => c <= 0 ? 0 : c >= 1 ? 255 : SRGB_LUT[(c * 4096 + 0.5) | 0];
+    // 4097-entry pow(x, 2.2) LUT for photo-detail brightness over [0.2, 2.2]: avoids ~700k Math.pow calls per 1024 skin paint.
+    const PHOTO_POW_LUT = new Float32Array(4097);
+    for (let i = 0; i <= 4096; i++) PHOTO_POW_LUT[i] = Math.pow(0.2 + i / 2048, 2.2);
     const srgb = c => (c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4));
     const fract = x => x - Math.floor(x);
     const mix = (a, b, t) => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
@@ -690,21 +699,36 @@
         const pigment = stored ? p.noise[p.noiseOffset + 1] : noise3(x * 75 + 3.1, y * 75, z * 75) - 0.5;
         const grain = stored ? p.noise[p.noiseOffset + 2] : noise3(x * 400, y * 400, z * 400) - 0.5;
         if (p.noise && !stored) { p.noise[p.noiseOffset] = blood; p.noise[p.noiseOffset + 1] = pigment; p.noise[p.noiseOffset + 2] = grain; }
-        rgb = [rgb[0] * (1 + 0.06 * blood - 0.05 * pigment + 0.05 * grain), rgb[1] * (1 - 0.04 * blood - 0.07 * pigment + 0.05 * grain), rgb[2] * (1 - 0.035 * blood - 0.09 * pigment + 0.05 * grain)];
+        rgb = [base[0] * (1 + 0.06 * blood - 0.05 * pigment + 0.05 * grain), base[1] * (1 - 0.04 * blood - 0.07 * pigment + 0.05 * grain), base[2] * (1 - 0.035 * blood - 0.09 * pigment + 0.05 * grain)];
         // Where blood shows: the nose, the ears, the cheeks; the knuckles, elbows and knees.
-        const flush = mix(rgb, rgb.map((c, i) => c * [1.12, 0.78, 0.74][i]), 1);
         // No ears, no flush where they stood: it read as a stain round an ear hole.
         let warm = p.nose * 0.45 + (s.earHoles ? 0 : p.ears * 0.5) + p.cheeks * 0.32;
         if (p.fam === 1 || p.fam === 2) warm += smooth(0.07, 0, Math.abs(p.s - 3.25)) * 0.35 + smooth(0.12, 0, Math.abs(p.s - 2.0)) * Math.max(0, -p.n[2]) * 0.3;
         if (p.fam === 3 || p.fam === 4) warm += smooth(0.14, 0, Math.abs(p.s - 1.0)) * Math.max(0, p.n[2]) * 0.3;
-        rgb = mix(rgb, flush, Math.min(1, warm) * 0.55);
+        if (warm > 0) {
+            const wt = Math.min(1, warm) * 0.55;
+            rgb[0] *= 1 + 0.12 * wt;
+            rgb[1] *= 1 - 0.22 * wt;
+            rgb[2] *= 1 - 0.26 * wt;
+        }
         // The eyelids a little darker, cooler; under the eyes a faint shadow of the same hue.
-        if (p.lids > 0.15) rgb = mix(rgb, rgb.map((c, i) => c * [0.8, 0.74, 0.8][i]), smooth(0.15, 0.6, p.lids) * 0.1);
-        if (p.bags > 0.2) rgb = mix(rgb, rgb.map((c, i) => c * [0.88, 0.82, 0.88][i]), smooth(0.2, 0.7, p.bags) * 0.3 * (1 - smooth(0.15, 0.4, p.lids)));
+        if (p.lids > 0.15) {
+            const lt = smooth(0.15, 0.6, p.lids) * 0.1;
+            rgb[0] *= 1 - 0.20 * lt; rgb[1] *= 1 - 0.26 * lt; rgb[2] *= 1 - 0.20 * lt;
+        }
+        if (p.bags > 0.2) {
+            const bt = smooth(0.2, 0.7, p.bags) * 0.3 * (1 - smooth(0.15, 0.4, p.lids));
+            rgb[0] *= 1 - 0.12 * bt; rgb[1] *= 1 - 0.18 * bt; rgb[2] *= 1 - 0.12 * bt;
+        }
         // The palms and soles paler, the more so on deep skin.
         const deep = 1 - Math.min(1, (base[0] * 0.3 + base[1] * 0.55 + base[2] * 0.15) * 2.2);
         const palm = (p.fam === 1 || p.fam === 2) ? smooth(2.9, 3.1, p.s) * smooth(-0.1, -0.5, p.n[1]) : (p.fam === 3 || p.fam === 4) ? smooth(1.9, 2.05, p.s) * smooth(-0.3, -0.7, p.n[1]) : 0;
-        if (palm > 0) rgb = mix(rgb, rgb.map((c, i) => Math.min(1, c * [1.7, 1.6, 1.5][i])), palm * (0.15 + 0.45 * deep));
+        if (palm > 0) {
+            const pt = palm * (0.15 + 0.45 * deep);
+            rgb[0] += (Math.min(1, rgb[0] * 1.7) - rgb[0]) * pt;
+            rgb[1] += (Math.min(1, rgb[1] * 1.6) - rgb[1]) * pt;
+            rgb[2] += (Math.min(1, rgb[2] * 1.5) - rgb[2]) * pt;
+        }
         // Where a beard grows: under facial hair, its color in the skin, a shadow and the grain of its
         // follicles, thinning at a soft edge, so skin shows between the hairs there; on a shaved man the
         // same zone carries a faint cool stubble shadow.
@@ -987,12 +1011,12 @@
     function rasterPlan(pack, size) {
         let sizes = rasterCache.get(pack);
         if (sizes?.has(size)) return sizes.get(size);
-        const body = pack.body;
-        const owners = rasterOwners(body.index.length / 3, (k, c) => body.uv[body.index[k * 3 + c] * 2], (k, c) => body.uv[body.index[k * 3 + c] * 2 + 1], size, size, k => k * 3);
+        const body = pack.body, bIdx = body.index, bUv = body.uv;
+        const owners = rasterOwners(bIdx.length / 3, (k, c) => bUv[bIdx[k * 3 + c] * 2], (k, c) => bUv[bIdx[k * 3 + c] * 2 + 1], size, size, k => k * 3);
         const result = { owners, noise: size <= 256 ? new Float64Array(size * size * 3).fill(NaN) : null };
-        if (size <= 256) {
+        if (size <= 1024) {
             if (!sizes) { sizes = new Map(); rasterCache.set(pack, sizes); }
-            if (sizes.size >= 2) sizes.delete(sizes.keys().next().value);
+            if (sizes.size >= 3) sizes.delete(sizes.keys().next().value);
             sizes.set(size, result);
         }
         return result;
@@ -1001,23 +1025,32 @@
     function rasterOwners(count, u, v, width, height, id) {
         const owners = new Int32Array(width * height), inside = new Uint8Array(width * height);
         for (let k = 0; k < count; k++) {
-            const horizontal = [u(k, 0) * width, u(k, 1) * width, u(k, 2) * width];
-            const vertical = [v(k, 0) * height, v(k, 1) * height, v(k, 2) * height];
-            const area = (horizontal[1] - horizontal[0]) * (vertical[2] - vertical[0]) - (horizontal[2] - horizontal[0]) * (vertical[1] - vertical[0]);
+            const h0 = u(k, 0) * width, h1 = u(k, 1) * width, h2 = u(k, 2) * width;
+            const v0 = v(k, 0) * height, v1 = v(k, 1) * height, v2 = v(k, 2) * height;
+            const area = (h1 - h0) * (v2 - v0) - (h2 - h0) * (v1 - v0);
             if (Math.abs(area) < 1e-9) continue;
-            const left = Math.max(0, Math.floor(Math.min(...horizontal)) - 1), right = Math.min(width - 1, Math.ceil(Math.max(...horizontal)) + 1);
-            const top = Math.max(0, Math.floor(Math.min(...vertical)) - 1), bottom = Math.min(height - 1, Math.ceil(Math.max(...vertical)) + 1);
+            const minH = h0 < h1 ? (h0 < h2 ? h0 : h2) : (h1 < h2 ? h1 : h2);
+            const maxH = h0 > h1 ? (h0 > h2 ? h0 : h2) : (h1 > h2 ? h1 : h2);
+            const minV = v0 < v1 ? (v0 < v2 ? v0 : v2) : (v1 < v2 ? v1 : v2);
+            const maxV = v0 > v1 ? (v0 > v2 ? v0 : v2) : (v1 > v2 ? v1 : v2);
+            const left = Math.max(0, Math.floor(minH) - 1), right = Math.min(width - 1, Math.ceil(maxH) + 1);
+            const top = Math.max(0, Math.floor(minV) - 1), bottom = Math.min(height - 1, Math.ceil(maxV) + 1);
+            const invArea = 1 / area;
             const tolerance = -0.75 / Math.sqrt(Math.abs(area));
-            for (let row = top; row <= bottom; row++) for (let column = left; column <= right; column++) {
-                const pixel = row * width + column;
-                if (inside[pixel]) continue;
-                const horizontalCenter = column + 0.5, verticalCenter = row + 0.5;
-                const first = ((horizontal[1] - horizontalCenter) * (vertical[2] - verticalCenter) - (horizontal[2] - horizontalCenter) * (vertical[1] - verticalCenter)) / area;
-                const second = ((horizontal[2] - horizontalCenter) * (vertical[0] - verticalCenter) - (horizontal[0] - horizontalCenter) * (vertical[2] - verticalCenter)) / area;
-                const third = 1 - first - second;
-                if (first < tolerance || second < tolerance || third < tolerance) continue;
-                owners[pixel] = id(k) + 1;
-                inside[pixel] = first >= 0 && second >= 0 && third >= 0 ? 1 : 0;
+            const ownId = id(k) + 1;
+            for (let row = top; row <= bottom; row++) {
+                const verticalCenter = row + 0.5, rowOff = row * width;
+                for (let column = left; column <= right; column++) {
+                    const pixel = rowOff + column;
+                    if (inside[pixel]) continue;
+                    const horizontalCenter = column + 0.5;
+                    const first = ((h1 - horizontalCenter) * (v2 - verticalCenter) - (h2 - horizontalCenter) * (v1 - verticalCenter)) * invArea;
+                    const second = ((h2 - horizontalCenter) * (v0 - verticalCenter) - (h0 - horizontalCenter) * (v2 - verticalCenter)) * invArea;
+                    const third = 1 - first - second;
+                    if (first < tolerance || second < tolerance || third < tolerance) continue;
+                    owners[pixel] = ownId;
+                    inside[pixel] = first >= 0 && second >= 0 && third >= 0 ? 1 : 0;
+                }
             }
         }
         return owners;
@@ -1170,100 +1203,145 @@
         // reckoned per triangle its edge would step from triangle to triangle where the chest meets the arms.
         const bellyField = s.bellyRgb ? paleFront(pack, F, famOf) : null;
         const triCount = layout ? layout.tris.length : body.index.length / 3;
+        const bIdx = body.index, bSrc = body.source, bUv = body.uv;
+        const anS = an.s, anAng = an.angle, anRad = an.radius, anUnit = an.unit;
+        const fLips = F.lips, fLids = F.lids, fCheeks = F.cheeks, fBags = F.bags, fInnerLip = F.innerLip;
+        const fSeam = F.seam, fNose = F.nose, fNoseTip = F.noseTip, fEars = F.ears, fJaw = F.jaw;
+        const sHairField = s.hairField, sScalpField = s.scalpField, sBeardField = s.beardField;
+        const photoD = photo ? photo.width : 0, photoH = photo ? photo.height : 0, photoData = photo ? photo.data : null;
         for (let k = 0; k < triCount; k++) {
             const t = layout ? layout.tris[k] : k * 3, own = layout ? k : t;
-            const r = [body.index[t], body.index[t + 1], body.index[t + 2]];
-            const v = r.map(i => body.source[i]);
-            const fam = famOf(v[0]);
-            const px = layout ? [0, 1, 2].map(c => layout.uv[k * 6 + c * 2] * size) : r.map(i => body.uv[i * 2] * size), py = layout ? [0, 1, 2].map(c => layout.uv[k * 6 + c * 2 + 1] * size) : r.map(i => body.uv[i * 2 + 1] * size);
-            const area = (px[1] - px[0]) * (py[2] - py[0]) - (px[2] - px[0]) * (py[1] - py[0]);
+            const r0 = bIdx[t], r1 = bIdx[t + 1], r2 = bIdx[t + 2];
+            const v0 = bSrc[r0], v1 = bSrc[r1], v2 = bSrc[r2];
+            const fam = famOf(v0);
+            const px0 = layout ? layout.uv[k * 6] * size : bUv[r0 * 2] * size;
+            const px1 = layout ? layout.uv[k * 6 + 2] * size : bUv[r1 * 2] * size;
+            const px2 = layout ? layout.uv[k * 6 + 4] * size : bUv[r2 * 2] * size;
+            const py0 = layout ? layout.uv[k * 6 + 1] * size : bUv[r0 * 2 + 1] * size;
+            const py1 = layout ? layout.uv[k * 6 + 3] * size : bUv[r1 * 2 + 1] * size;
+            const py2 = layout ? layout.uv[k * 6 + 5] * size : bUv[r2 * 2 + 1] * size;
+            const area = (px1 - px0) * (py2 - py0) - (px2 - px0) * (py1 - py0);
             if (Math.abs(area) < 1e-9) continue;
+            const invArea = 1 / area;
             // The triangle's texel on the skin (meters): soft edges for the art a texel wide wherever the picture is coarser or finer.
             let texel = s.texel;
             if (art) {
-                const e1 = [0, 1, 2].map(c => R[v[1] * 3 + c] - R[v[0] * 3 + c]), e2 = [0, 1, 2].map(c => R[v[2] * 3 + c] - R[v[0] * 3 + c]);
-                const a3 = Math.hypot(e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]) / 2;
-                texel = Math.min(0.004, Math.sqrt(a3 / (Math.abs(area) / 2)));
+                const e1x = R[v1 * 3] - R[v0 * 3], e1y = R[v1 * 3 + 1] - R[v0 * 3 + 1], e1z = R[v1 * 3 + 2] - R[v0 * 3 + 2];
+                const e2x = R[v2 * 3] - R[v0 * 3], e2y = R[v2 * 3 + 1] - R[v0 * 3 + 1], e2z = R[v2 * 3 + 2] - R[v0 * 3 + 2];
+                const a3 = Math.hypot(e1y * e2z - e1z * e2y, e1z * e2x - e1x * e2z, e1x * e2y - e1y * e2x) * 0.5;
+                texel = Math.min(0.004, Math.sqrt(a3 / (Math.abs(area) * 0.5)));
             }
-            let angs = v.map(q => an.angle[q * 5 + fam]);
-            if (Math.max(...angs) - Math.min(...angs) > Math.PI) angs = angs.map(a => (a < 0 ? a + Math.PI * 2 : a));
-            const x0 = Math.max(0, Math.floor(Math.min(...px)) - 1), x1 = Math.min(size - 1, Math.ceil(Math.max(...px)) + 1);
-            const y0 = Math.max(0, Math.floor(Math.min(...py)) - 1), y1 = Math.min(size - 1, Math.ceil(Math.max(...py)) + 1);
+            let a0 = anAng[v0 * 5 + fam], a1 = anAng[v1 * 5 + fam], a2 = anAng[v2 * 5 + fam];
+            const maxA = a0 > a1 ? (a0 > a2 ? a0 : a2) : (a1 > a2 ? a1 : a2);
+            const minA = a0 < a1 ? (a0 < a2 ? a0 : a2) : (a1 < a2 ? a1 : a2);
+            if (maxA - minA > Math.PI) {
+                if (a0 < 0) a0 += Math.PI * 2;
+                if (a1 < 0) a1 += Math.PI * 2;
+                if (a2 < 0) a2 += Math.PI * 2;
+            }
+            const minPx = px0 < px1 ? (px0 < px2 ? px0 : px2) : (px1 < px2 ? px1 : px2);
+            const maxPx = px0 > px1 ? (px0 > px2 ? px0 : px2) : (px1 > px2 ? px1 : px2);
+            const minPy = py0 < py1 ? (py0 < py2 ? py0 : py2) : (py1 < py2 ? py1 : py2);
+            const maxPy = py0 > py1 ? (py0 > py2 ? py0 : py2) : (py1 > py2 ? py1 : py2);
+            const x0 = Math.max(0, Math.floor(minPx) - 1), x1 = Math.min(size - 1, Math.ceil(maxPx) + 1);
+            const y0 = Math.max(0, Math.floor(minPy) - 1), y1 = Math.min(size - 1, Math.ceil(maxPy) + 1);
             const tol = -0.75 / Math.sqrt(Math.abs(area));
-            for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
-                const o = y * size + x;
-                if (owners[o] !== own + 1) continue;
-                p.noiseOffset = o * 3;
-                const cx = x + 0.5, cy = y + 0.5;
-                let w0 = ((px[1] - cx) * (py[2] - cy) - (px[2] - cx) * (py[1] - cy)) / area;
-                let w1 = ((px[2] - cx) * (py[0] - cy) - (px[0] - cx) * (py[2] - cy)) / area;
-                let w2 = 1 - w0 - w1;
-                if (w0 < tol || w1 < tol || w2 < tol) continue;
-                if (filled[o] === 2) continue;
-                const inside = w0 >= 0 && w1 >= 0 && w2 >= 0;
-                w0 = Math.max(0, w0); w1 = Math.max(0, w1); w2 = Math.max(0, w2);
-                const ws = w0 + w1 + w2; w0 /= ws; w1 /= ws; w2 /= ws;
-                const W = [w0, w1, w2];
-                for (let k = 0; k < 3; k++) {
-                    p.rest[k] = R[v[0] * 3 + k] * w0 + R[v[1] * 3 + k] * w1 + R[v[2] * 3 + k] * w2;
-                    p.n[k] = N[v[0] * 3 + k] * w0 + N[v[1] * 3 + k] * w1 + N[v[2] * 3 + k] * w2;
-                    if (canonical) genitalPoint[k] = canonical[v[0] * 3 + k] * w0 + canonical[v[1] * 3 + k] * w1 + canonical[v[2] * 3 + k] * w2;
-                }
-                if (detailProfile) {
-                    p.genitalProfile = detailProfile(...genitalPoint, s.genitalDetail.female, options.anatomy);
-                    if (relief) relief[o] = p.genitalProfile.micro;
-                }
-                p.fam = fam;
-                p.s = W.reduce((sum, w, k) => sum + w * an.s[v[k] * 5 + fam], 0);
-                p.ang = W.reduce((sum, w, k) => sum + w * angs[k], 0);
-                p.cu=p.ang*an.radius[fam];p.cv=p.s*an.unit[fam];
-                if(scaleRelief&&relief)relief[o]=s.type==='chitin'?chitinPlate(p,s.scale).height:skinScale(p,s.scale).height;
-                p.lips = W.reduce((sum, w, k) => sum + w * F.lips[v[k]], 0);
-                p.belly = bellyField ? W.reduce((sum, w, k) => sum + w * bellyField[v[k]], 0) : undefined;
-                p.lids = W.reduce((sum, w, k) => sum + w * F.lids[v[k]], 0);
-                p.cheeks = W.reduce((sum, w, k) => sum + w * F.cheeks[v[k]], 0);
-                p.bags = W.reduce((sum, w, k) => sum + w * F.bags[v[k]], 0);
-                p.innerLip = W.reduce((sum, w, k) => sum + w * F.innerLip[v[k]], 0);
-                p.seam = W.reduce((sum, w, k) => sum + w * F.seam[v[k]], 0);
-                p.nose = W.reduce((sum, w, k) => sum + w * F.nose[v[k]], 0);
-                p.noseTip = W.reduce((sum, w, k) => sum + w * F.noseTip[v[k]], 0);
-                p.ears = W.reduce((sum, w, k) => sum + w * F.ears[v[k]], 0);
-                p.jaw = W.reduce((sum, w, k) => sum + w * F.jaw[v[k]], 0);
-                if (s.hairField) p.hair = s.hairField[v[0]] * w0 + s.hairField[v[1]] * w1 + s.hairField[v[2]] * w2;
-                p.scalpD = s.scalpField ? s.scalpField[v[0]] * w0 + s.scalpField[v[1]] * w1 + s.scalpField[v[2]] * w2 : 0;
-                p.beardD = s.beardField ? s.beardField[v[0]] * w0 + s.beardField[v[1]] * w1 + s.beardField[v[2]] * w2 : 0;
-                let rgb, alpha = 255;
-                if (fur) {
-                    const dens = Math.min(1, hairDensity(fur.regions, p) * (0.4 + fur.fur * 0.8));
-                    const strand = hairStrands(p, 1.6);
-                    // Fur: strands, longer and many, their alpha the fur's coverage; the color varies a little.
-                    const cover = strandCover(p, Math.min(1, dens * 1.4), 0.014 * fur.length, s.texel, s.strands || (s.strands = new Map()));
-                    alpha = Math.round(Math.min(1, cover * 1.15) * 255);
-                    rgb = furRgb.map(c => c * (0.75 + strand * 0.35));
-                } else rgb = shadeSkin(s, base, p);
-                if (art) {
-                    p.texel = texel;
-                    rgb = Art.shade(art, rgb, p, artOut);
-                    if (relief && artRelief) {
-                        // The art's relief, and on the fine charts the skin's own grain (pores the coarse picture cannot hold).
-                        relief[o] += artOut.height + (noise3(p.rest[0] * 2400, p.rest[1] * 2400, p.rest[2] * 2400) - 0.5) * 0.000022;
+            const v03 = v0 * 3, v13 = v1 * 3, v23 = v2 * 3;
+            const s0 = anS[v0 * 5 + fam], s1 = anS[v1 * 5 + fam], s2 = anS[v2 * 5 + fam];
+            const radFam = anRad[fam], unitFam = anUnit[fam];
+            const own1 = own + 1;
+            for (let y = y0; y <= y1; y++) {
+                const rowOff = y * size, cy = y + 0.5;
+                const photoRow = photo ? Math.min(photoH - 1, Math.floor(cy * photoH / size)) * photoD * DETAIL_COUNT : 0;
+                for (let x = x0; x <= x1; x++) {
+                    const o = rowOff + x;
+                    if (owners[o] !== own1) continue;
+                    p.noiseOffset = o * 3;
+                    const cx = x + 0.5;
+                    let w0 = ((px1 - cx) * (py2 - cy) - (px2 - cx) * (py1 - cy)) * invArea;
+                    let w1 = ((px2 - cx) * (py0 - cy) - (px0 - cx) * (py2 - cy)) * invArea;
+                    let w2 = 1 - w0 - w1;
+                    if (w0 < tol || w1 < tol || w2 < tol) continue;
+                    if (filled[o] === 2) continue;
+                    const inside = w0 >= 0 && w1 >= 0 && w2 >= 0;
+                    if (w0 < 0) w0 = 0; if (w1 < 0) w1 = 0; if (w2 < 0) w2 = 0;
+                    const invWs = 1 / (w0 + w1 + w2); w0 *= invWs; w1 *= invWs; w2 *= invWs;
+                    p.rest[0] = R[v03] * w0 + R[v13] * w1 + R[v23] * w2;
+                    p.rest[1] = R[v03 + 1] * w0 + R[v13 + 1] * w1 + R[v23 + 1] * w2;
+                    p.rest[2] = R[v03 + 2] * w0 + R[v13 + 2] * w1 + R[v23 + 2] * w2;
+                    p.n[0] = N[v03] * w0 + N[v13] * w1 + N[v23] * w2;
+                    p.n[1] = N[v03 + 1] * w0 + N[v13 + 1] * w1 + N[v23 + 1] * w2;
+                    p.n[2] = N[v03 + 2] * w0 + N[v13 + 2] * w1 + N[v23 + 2] * w2;
+                    if (canonical) {
+                        genitalPoint[0] = canonical[v03] * w0 + canonical[v13] * w1 + canonical[v23] * w2;
+                        genitalPoint[1] = canonical[v03 + 1] * w0 + canonical[v13 + 1] * w1 + canonical[v23 + 1] * w2;
+                        genitalPoint[2] = canonical[v03 + 2] * w0 + canonical[v13 + 2] * w1 + canonical[v23 + 2] * w2;
+                    }
+                    if (detailProfile) {
+                        p.genitalProfile = detailProfile(...genitalPoint, s.genitalDetail.female, options.anatomy);
+                        if (relief) relief[o] = p.genitalProfile.micro;
+                    }
+                    p.fam = fam;
+                    p.s = s0 * w0 + s1 * w1 + s2 * w2;
+                    p.ang = a0 * w0 + a1 * w1 + a2 * w2;
+                    p.cu = p.ang * radFam; p.cv = p.s * unitFam;
+                    if (scaleRelief && relief) relief[o] = s.type === 'chitin' ? chitinPlate(p, s.scale).height : skinScale(p, s.scale).height;
+                    p.lips = fLips[v0] * w0 + fLips[v1] * w1 + fLips[v2] * w2;
+                    p.belly = bellyField ? bellyField[v0] * w0 + bellyField[v1] * w1 + bellyField[v2] * w2 : undefined;
+                    p.lids = fLids[v0] * w0 + fLids[v1] * w1 + fLids[v2] * w2;
+                    p.cheeks = fCheeks[v0] * w0 + fCheeks[v1] * w1 + fCheeks[v2] * w2;
+                    p.bags = fBags[v0] * w0 + fBags[v1] * w1 + fBags[v2] * w2;
+                    p.innerLip = fInnerLip[v0] * w0 + fInnerLip[v1] * w1 + fInnerLip[v2] * w2;
+                    p.seam = fSeam[v0] * w0 + fSeam[v1] * w1 + fSeam[v2] * w2;
+                    p.nose = fNose[v0] * w0 + fNose[v1] * w1 + fNose[v2] * w2;
+                    p.noseTip = fNoseTip[v0] * w0 + fNoseTip[v1] * w1 + fNoseTip[v2] * w2;
+                    p.ears = fEars[v0] * w0 + fEars[v1] * w1 + fEars[v2] * w2;
+                    p.jaw = fJaw[v0] * w0 + fJaw[v1] * w1 + fJaw[v2] * w2;
+                    if (sHairField) p.hair = sHairField[v0] * w0 + sHairField[v1] * w1 + sHairField[v2] * w2;
+                    p.scalpD = sScalpField ? sScalpField[v0] * w0 + sScalpField[v1] * w1 + sScalpField[v2] * w2 : 0;
+                    p.beardD = sBeardField ? sBeardField[v0] * w0 + sBeardField[v1] * w1 + sBeardField[v2] * w2 : 0;
+                    let rgb, alpha = 255;
+                    if (fur) {
+                        const dens = Math.min(1, hairDensity(fur.regions, p) * (0.4 + fur.fur * 0.8));
+                        const strand = hairStrands(p, 1.6);
+                        // Fur: strands, longer and many, their alpha the fur's coverage; the color varies a little.
+                        const cover = strandCover(p, Math.min(1, dens * 1.4), 0.014 * fur.length, s.texel, s.strands || (s.strands = new Map()));
+                        alpha = Math.round(Math.min(1, cover * 1.15) * 255);
+                        const mul = 0.75 + strand * 0.35;
+                        rgb = [furRgb[0] * mul, furRgb[1] * mul, furRgb[2] * mul];
+                    } else rgb = shadeSkin(s, base, p);
+                    if (art) {
+                        p.texel = texel;
+                        rgb = Art.shade(art, rgb, p, artOut);
+                        if (relief && artRelief) {
+                            // The art's relief, and on the fine charts the skin's own grain (pores the coarse picture cannot hold).
+                            relief[o] += artOut.height + (noise3(p.rest[0] * 2400, p.rest[1] * 2400, p.rest[2] * 2400) - 0.5) * 0.000022;
+                            texelMap[o] = texel;
+                        }
+                        if (glowMap) { glowMap[o * 3] = artOut.glow[0]; glowMap[o * 3 + 1] = artOut.glow[1]; glowMap[o * 3 + 2] = artOut.glow[2]; }
+                    } else if (relief && artRelief) {
+                        relief[o] += (noise3(p.rest[0] * 2400, p.rest[1] * 2400, p.rest[2] * 2400) - 0.5) * 0.000022;
                         texelMap[o] = texel;
                     }
-                    if (glowMap) { glowMap[o * 3] = artOut.glow[0]; glowMap[o * 3 + 1] = artOut.glow[1]; glowMap[o * 3 + 2] = artOut.glow[2]; }
-                } else if (relief && artRelief) {
-                    relief[o] += (noise3(p.rest[0] * 2400, p.rest[1] * 2400, p.rest[2] * 2400) - 0.5) * 0.000022;
-                    texelMap[o] = texel;
+                    if (photo) {
+                        const col = Math.min(photoD - 1, Math.floor(cx * photoD / size));
+                        let d = 0;
+                        const baseIdx = photoRow + col;
+                        if (photoW[0]) d += photoW[0] * (photoData[baseIdx] - 128);
+                        if (photoW[1]) d += photoW[1] * (photoData[baseIdx + photoD] - 128);
+                        if (photoW[2]) d += photoW[2] * (photoData[baseIdx + photoD * 2] - 128);
+                        if (photoW[3]) d += photoW[3] * (photoData[baseIdx + photoD * 3] - 128);
+                        if (photoW[4]) d += photoW[4] * (photoData[baseIdx + photoD * 4] - 128);
+                        if (photoW[5]) d += photoW[5] * (photoData[baseIdx + photoD * 5] - 128);
+                        // Brightness in the photo's sRGB, made linear.
+                        const px = 1 + d * photoK;
+                        const f = px <= 0.2 ? PHOTO_POW_LUT[0] : px >= 2.2 ? Math.pow(px, 2.2) : PHOTO_POW_LUT[((px - 0.2) * 2048 + 0.5) | 0];
+                        rgb[0] *= f; rgb[1] *= f; rgb[2] *= f;
+                    }
+                    const o4 = o * 4;
+                    data[o4] = toByte(rgb[0]); data[o4 + 1] = toByte(rgb[1]); data[o4 + 2] = toByte(rgb[2]); data[o4 + 3] = alpha;
+                    filled[o] = inside ? 2 : 1;
                 }
-                if (photo) {
-                    const D = photo.width, row = Math.min(photo.height - 1, Math.floor((y + 0.5) * photo.height / size)) * D * DETAIL_COUNT, col = Math.min(D - 1, Math.floor((x + 0.5) * D / size));
-                    let d = 0;
-                    for (let m = 0; m < DETAIL_COUNT; m++) if (photoW[m]) d += photoW[m] * (photo.data[row + m * D + col] - 128);
-                    // Brightness in the photo's sRGB, made linear.
-                    const f = Math.pow(Math.max(0.2, 1 + d * photoK), 2.2);
-                    rgb = [rgb[0] * f, rgb[1] * f, rgb[2] * f];
-                }
-                data[o * 4] = toByte(rgb[0]); data[o * 4 + 1] = toByte(rgb[1]); data[o * 4 + 2] = toByte(rgb[2]); data[o * 4 + 3] = alpha;
-                filled[o] = inside ? 2 : 1;
             }
         }
         // Empty texels take the skin color, so filtering at a seam never reads black.
@@ -1304,34 +1382,52 @@
     // ── eyes ──────────────────────────────────────────────────────────────
     const PUPILS = [['round', 'Round'], ['slit', 'Slit'], ['goat', 'Bar'], ['none', 'None']];
     // No painted catchlight by default: the eye's wet surface reflects the scene's own lights.
-    const DEFAULT_EYES = Object.freeze({ color: '#6a4a2a', pupil: 'round', sclera: '', size: 1.2, pupilSize: 1, catchlight: false });
+    const DEFAULT_EYES = Object.freeze({ color: '#6a4a2a', innerColor: '', pupil: 'round', sclera: '', size: 1.2, pupilSize: 1, limbal: 0.72, catchlight: false });
     // The picture holds two eyeballs; each iris is centered here, about 0.11 of the picture across.
     const IRIS = [[0.708, 0.259], [0.292, 0.671]], IRIS_R = 0.108, PUPIL_R = 0.042;
 
     function normalizeEyes(input) {
         const e = Object.assign({}, DEFAULT_EYES, input || {});
         if (!/^#[0-9a-f]{6}$/i.test(e.color || '')) e.color = DEFAULT_EYES.color;
+        if (e.innerColor && !/^#[0-9a-f]{6}$/i.test(e.innerColor)) e.innerColor = '';
         if (e.sclera && !/^#[0-9a-f]{6}$/i.test(e.sclera)) e.sclera = '';
         if (!PUPILS.some(p => p[0] === e.pupil)) e.pupil = 'round';
         e.size = Math.max(0.5, Math.min(1.6, +e.size || 1));
         e.pupilSize = Math.max(0.3, Math.min(2.4, +e.pupilSize || 1));
+        e.limbal = Math.max(0, Math.min(1, Number.isFinite(+e.limbal) ? +e.limbal : DEFAULT_EYES.limbal));
         e.catchlight = !!e.catchlight;
         return e;
     }
 
+    /** Organic iris fiber height/detail at polar (r, ang), shared by albedo and iris normal map. */
+    function irisField(r, ang) {
+        const warp = Math.sin(ang * 9 + r * 3.2) * 0.22 + Math.sin(ang * 17 - r * 5.5) * 0.11;
+        const coarse = Math.sin(ang * 34 + warp * 4.5 + r * 4.2);
+        const medium = Math.sin(ang * 78 + Math.sin(ang * 13) * 2.4 - r * 6.0);
+        const fine = Math.sin(ang * 165 + Math.cos(ang * 29) * 1.4);
+        const crypt = Math.max(0, Math.sin(ang * 11 + r * 6.5) * Math.cos(ang * 19 - r * 4.0));
+        const collarR = 0.44 + 0.055 * Math.sin(ang * 7 + Math.sin(ang * 13) * 0.8);
+        const collarRidge = Math.exp(-(((r - collarR) / 0.085) ** 2));
+        return { coarse, medium, fine, crypt, collarR, collarRidge };
+    }
+
     /**
      * The eye picture recolored: `src` RGBA bytes of MakeHuman's brown eye
-     * (any square size). The iris takes the new color by the picture's own
-     * lightness, the pupil is redrawn, the white of the eye may be tinted.
+     * (any square size). Paints two-tone iris fibers, organic collarette,
+     * crisp limbal ring, antialiased pupil, soft upper-eyelid shadow, and
+     * warm-tinted scleral depth.
      */
     function paintEyes(src, size, settings) {
         const e = normalizeEyes(settings);
         const out = Uint8Array.from(src);
         const iris = Outfit.linear(e.color), sclera = e.sclera ? Outfit.linear(e.sclera) : null;
-        // RR_FACE_LOOK (a test while it is judged): a larger iris (the lids cover more white, no stare) and whites that
-        // are not glaring: lifted less, darker and warmer toward the corners.
+        // Natural central heterochromia: inner ring warms and lifts slightly unless overridden.
+        const innerIris = e.innerColor
+            ? Outfit.linear(e.innerColor)
+            : [Math.min(1, iris[0] * 1.38 + 0.05), Math.min(1, iris[1] * 1.24 + 0.03), Math.min(1, iris[2] * 0.92 + 0.008)];
         const look = !!root.RR_FACE_LOOK;
         const irisR = IRIS_R * e.size * (look ? 1.1 : 1);
+        const pxFeather = 2.2 / Math.max(64, size);
         // The eye's plain white: the picture's whites averaged just outside the iris.
         let plain = null;
         const white = () => {
@@ -1341,10 +1437,10 @@
             for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) {
                 const o = (y * size + x) * 4, best = Math.min(...IRIS.map(([cu, cv]) => Math.hypot((x + 0.5) / size - cu, (y + 0.5) / size - cv)));
                 if (src[o + 3] < 128 || best < IRIS_R * 1.6 || best > IRIS_R * 2.2) continue;
-                for (let k = 0; k < 3; k++) sum[k] += Math.min(1, srgb(src[o + k] / 255) * 1.72);
+                for (let k = 0; k < 3; k++) sum[k] += Math.min(1, srgb(src[o + k] / 255) * 1.56);
                 count++;
             }
-            return (plain = count ? sum.map(v => v / count) : [0.85, 0.83, 0.8]);
+            return (plain = count ? sum.map(v => v / count) : [0.82, 0.80, 0.78]);
         };
         for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) {
             const o = (y * size + x) * 4;
@@ -1353,39 +1449,56 @@
             let best = 9, du = 0, dv = 0;
             for (const [cu, cv] of IRIS) { const d = Math.hypot(u - cu, v - cv); if (d < best) { best = d; du = u - cu; dv = v - cv; } }
             const lum = (srgb(src[o] / 255) * 0.3 + srgb(src[o + 1] / 255) * 0.5 + srgb(src[o + 2] / 255) * 0.2);
+            // Soft upper-eyelid ambient shadow (dv < 0 is top of eyeball in MakeHuman UV layout).
+            const lidShadow = smooth(-irisR * 0.12, -irisR * 1.15, dv);
+            const lidMul = [1 - 0.24 * lidShadow, 1 - 0.28 * lidShadow, 1 - 0.26 * lidShadow];
             let rgb = null;
-            if (best < irisR * 1.08) {
-                // Iris: its fibers from the picture's lightness, on the new color, with radial fibers of its own,
-                // a lighter ring round the pupil (the collarette) and a soft dark limbal ring at its edge.
+            if (best < irisR * 1.09) {
                 const r = best / irisR, ang = Math.atan2(dv, du);
-                const detail = Math.min(1.6, 0.35 + lum * 9);
-                const fibers = 0.82 + 0.18 * Math.sin(ang * 70 + Math.sin(ang * 13) * 2.5) * (0.6 + 0.4 * Math.sin(ang * 23 + r * 9)) + 0.08 * Math.sin(ang * 150);
-                const collar = 1 + 0.22 * Math.exp(-(((r - 0.5) / 0.09) ** 2));
-                const limbal = 1 - 0.55 * smooth(0.74, 0.97, r);
-                rgb = iris.map(c => c * detail * fibers * collar * limbal);
-                // The pupil.
-                const pr = Math.min(irisR * 0.95, PUPIL_R * e.size * e.pupilSize);
-                let inPupil = false;
-                if (e.pupil === 'round') inPupil = best < pr;
-                else if (e.pupil === 'slit') inPupil = Math.abs(du) < pr * 0.28 * Math.sqrt(Math.max(0, 1 - (dv / (irisR * 0.95)) ** 2));
-                else if (e.pupil === 'goat') inPupil = Math.abs(dv) < pr * 0.35 && Math.abs(du) < irisR * 0.75;
-                if (inPupil) rgb = [0.005, 0.005, 0.005];
-                // Catchlights: a bright spot high on the iris and a small one low on the other side, as drawn eyes have.
+                const f = irisField(r, ang);
+                const detail = Math.min(1.55, 0.42 + lum * 7.8);
+                const fibers = 0.80 + 0.14 * f.coarse + 0.12 * f.medium * (0.65 + 0.35 * f.coarse) + 0.06 * f.fine - 0.14 * f.crypt * smooth(0.35, 0.78, r);
+                const innerMix = 1 - smooth(f.collarR - 0.11, f.collarR + 0.16, r);
+                const base = mix(iris, innerIris, innerMix);
+                const collar = 1 + 0.24 * f.collarRidge;
+                // Crisp dark limbal ring + subtle bright lower-iris caustic scatter.
+                const limbal = 1 - e.limbal * 0.78 * smooth(0.74, 0.985, r);
+                const scatter = 1 + 0.16 * smooth(0.05, 0.75, dv / irisR) * (1 - smooth(0.7, 0.95, r));
+                rgb = base.map((c, k) => c * detail * fibers * collar * limbal * scatter * lidMul[k]);
+                // Soft-edged pupil (antialiased over ~2px so close-ups stay crisp).
+                const pr = Math.min(irisR * 0.94, PUPIL_R * e.size * e.pupilSize);
+                let pupilMask = 0;
+                if (e.pupil === 'round') pupilMask = 1 - smooth(pr - pxFeather, pr + pxFeather, best);
+                else if (e.pupil === 'slit') {
+                    const halfW = pr * 0.28 * Math.sqrt(Math.max(0, 1 - (dv / (irisR * 0.95)) ** 2));
+                    pupilMask = halfW > 0 ? 1 - smooth(halfW - pxFeather, halfW + pxFeather, Math.abs(du)) : 0;
+                } else if (e.pupil === 'goat') {
+                    const mV = 1 - smooth(pr * 0.35 - pxFeather, pr * 0.35 + pxFeather, Math.abs(dv));
+                    const mH = 1 - smooth(irisR * 0.75 - pxFeather, irisR * 0.75 + pxFeather, Math.abs(du));
+                    pupilMask = mV * mH;
+                }
+                if (pupilMask > 0) rgb = mix(rgb, [0.004, 0.004, 0.006], pupilMask);
+                // Optional stylized painted catchlights.
                 if (e.catchlight) {
                     const a = Math.hypot(du + irisR * 0.32, dv + irisR * 0.34), b = Math.hypot(du - irisR * 0.36, dv - irisR * 0.3);
                     if (a < irisR * 0.26) rgb = [1, 1, 1];
                     else if (b < irisR * 0.12) rgb = [0.9, 0.9, 0.92];
                 }
-                if (r > 1) rgb = mix(rgb, sclera || [srgb(src[o] / 255), srgb(src[o + 1] / 255), srgb(src[o + 2] / 255)], (r - 1) / 0.08);
+                if (r > 0.98) {
+                    const edgeBase = sclera
+                        ? sclera.map(c => c * Math.min(1.2, 0.4 + lum * 1.2))
+                        : [srgb(src[o] / 255), srgb(src[o + 1] / 255), srgb(src[o + 2] / 255)].map((c, k) => Math.min(1, c * [1.56, 1.54, 1.50][k] * lidMul[k]));
+                    rgb = mix(rgb, edgeBase, smooth(0.98, 1.09, r));
+                }
             } else if (sclera) {
-                rgb = sclera.map(c => c * Math.min(1.2, 0.4 + lum * 1.2));
+                rgb = sclera.map((c, k) => c * Math.min(1.2, 0.4 + lum * 1.2) * lidMul[k]);
             } else {
-                // The picture's whites are a dim beige: lifted to a living white, its veins kept.
+                // Living sclera: softly lifted off MakeHuman's beige, with subtle warm corner falloff and upper-lid shadow.
                 const src3 = [srgb(src[o] / 255), srgb(src[o + 1] / 255), srgb(src[o + 2] / 255)];
-                rgb = src3.map((c, i) => Math.min(1, c * (look ? [1.3, 1.24, 1.2] : [1.72, 1.72, 1.7])[i]));
-                if (look) { const corner = smooth(irisR * 1.5, irisR * 3.2, best); rgb = rgb.map((c, i) => c * (1 - 0.38 * corner) * (1 + corner * [0.08, -0.04, -0.06][i])); }
-                // (The picture's own iris can outlast a smaller new one, as a red fringe: that ring takes the eye's plain white, fading back into the veined white beyond.)
-                if (best < IRIS_R * 1.55) rgb = mix(white(), rgb, smooth(1.3, 1.55, best / IRIS_R));
+                rgb = src3.map((c, i) => Math.min(1, c * (look ? [1.3, 1.24, 1.2] : [1.58, 1.56, 1.52])[i]));
+                const corner = smooth(irisR * 1.35, irisR * 3.1, best);
+                rgb = rgb.map((c, i) => c * (1 - (look ? 0.38 : 0.22) * corner) * (1 + corner * [0.06, -0.03, -0.05][i]) * lidMul[i]);
+                if (best < IRIS_R * 1.55) rgb = mix(white().map((c, i) => c * lidMul[i]), rgb, smooth(1.3, 1.55, best / IRIS_R));
             }
             if (!rgb) continue;
             out[o] = toByte(rgb[0]); out[o + 1] = toByte(rgb[1]); out[o + 2] = toByte(rgb[2]);
@@ -1393,7 +1506,50 @@
         return out;
     }
 
-    const api = { loadDetailMaps, setDetailMaps, detailWeights, ageStep, wrinkles, fieldsOf: fields, HAIR_REGIONS, HAIR_PRESETS, BODY_HAIR_PATTERNS, DEFAULT_BODY_HAIR, normalizeBodyHair, hairDensity, hairField, hairCover, paintFur, PATTERNS, LOOKS, PATTERN_DEFAULTS, lookOf, PUPILS, DEFAULT_SKIN, DEFAULT_EYES, normalizeSkin, normalizeEyes, paint, paintEyes, shadeSkin, genitalProfile, regionOf };
+    /**
+     * Tangent-space normal map for the eyeball: flat smooth sclera and a
+     * gently recessed, radially fibrous iris underneath the clearcoat cornea.
+     */
+    function paintEyeNormal(size, settings) {
+        const e = normalizeEyes(settings);
+        const look = !!root.RR_FACE_LOOK;
+        const irisR = IRIS_R * e.size * (look ? 1.1 : 1);
+        const pr = Math.min(irisR * 0.94, PUPIL_R * e.size * e.pupilSize);
+        const out = new Uint8Array(size * size * 4);
+        const heightAt = (u, v) => {
+            let best = 9, du = 0, dv = 0;
+            for (const [cu, cv] of IRIS) { const d = Math.hypot(u - cu, v - cv); if (d < best) { best = d; du = u - cu; dv = v - cv; } }
+            if (best >= irisR * 1.02) return 0;
+            const r = best / irisR, ang = Math.atan2(dv, du);
+            const f = irisField(r, ang);
+            const bowl = -0.55 * (1 - smooth(0.15, 0.98, r));
+            const fiberH = (0.18 * f.coarse + 0.14 * f.medium + 0.08 * f.fine - 0.16 * f.crypt) * smooth(0.18, 0.34, r) * (1 - smooth(0.84, 1.0, r));
+            const ridge = 0.22 * f.collarRidge;
+            const pupilDip = e.pupil === 'round' ? -0.35 * (1 - smooth(pr * 0.85, pr * 1.15, best)) : 0;
+            return (bowl + fiberH + ridge + pupilDip) * (1 - smooth(0.95, 1.02, r));
+        };
+        const eps = 1 / Math.max(64, size);
+        for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) {
+            const o = (y * size + x) * 4;
+            const u = (x + 0.5) / size, v = (y + 0.5) / size;
+            let best = 9;
+            for (const [cu, cv] of IRIS) { const d = Math.hypot(u - cu, v - cv); if (d < best) best = d; }
+            if (best > irisR * 1.05) {
+                out[o] = 128; out[o + 1] = 128; out[o + 2] = 255; out[o + 3] = 255;
+                continue;
+            }
+            const hx = (heightAt(u + eps, v) - heightAt(u - eps, v)) * 2.4;
+            const hy = (heightAt(u, v + eps) - heightAt(u, v - eps)) * 2.4;
+            const inv = 1 / Math.hypot(hx, hy, 1);
+            out[o] = Math.max(0, Math.min(255, Math.round((-hx * inv * 0.5 + 0.5) * 255)));
+            out[o + 1] = Math.max(0, Math.min(255, Math.round((-hy * inv * 0.5 + 0.5) * 255)));
+            out[o + 2] = Math.max(0, Math.min(255, Math.round((inv * 0.5 + 0.5) * 255)));
+            out[o + 3] = 255;
+        }
+        return out;
+    }
+
+    const api = { loadDetailMaps, setDetailMaps, detailWeights, ageStep, wrinkles, fieldsOf: fields, HAIR_REGIONS, HAIR_PRESETS, BODY_HAIR_PATTERNS, DEFAULT_BODY_HAIR, normalizeBodyHair, hairDensity, hairField, hairCover, paintFur, PATTERNS, LOOKS, PATTERN_DEFAULTS, lookOf, PUPILS, DEFAULT_SKIN, DEFAULT_EYES, normalizeSkin, normalizeEyes, paint, paintEyes, paintEyeNormal, shadeSkin, genitalProfile, regionOf };
     Object.assign(api, { FINISHES, SURFACE_TEXTURES, normalizeSurface, surfaceTexture, applySurface });
     root.RRCharacterSkin = api;
     if (typeof module !== 'undefined' && module.exports) module.exports = api;

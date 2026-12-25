@@ -339,13 +339,22 @@
     R.levelsOf = function(mapData) {
         const surround = mapData && mapData.reactor3d && mapData.reactor3d.surround, raw = surround && surround.levels;
         if (!raw || typeof raw !== "object") return R.NO_LEVELS;
-        // (Asked for every ground height on such a map: the settings are compared by what they say, cheaply.)
+        // (Asked for every ground height on such a map: compare fields directly with zero string allocations.)
         const a = raw.above, b = raw.below, kept = levelsKept.get(raw);
-        const stamp = (a && typeof a === "object" ? a.map + "," + a.gap + "," + a.x + "," + a.y + "," + (a.openings ? a.openings.length : 0) + "," + a.lining + "," + (a.sky === true) : String(a))
-            + "|" + (b && typeof b === "object" ? b.map + "," + b.gap + "," + b.x + "," + b.y + "," + (b.openings ? b.openings.length : 0) + "," + b.lining + "," + (b.sky === true) : String(b));
-        if (kept && kept.stamp === stamp && kept.above === (a && a.openings) && kept.below === (b && b.openings)) return kept.levels;
+        const aObj = !!(a && typeof a === "object"), bObj = !!(b && typeof b === "object");
+        const aLen = aObj && a.openings ? a.openings.length : 0, bLen = bObj && b.openings ? b.openings.length : 0;
+        if (kept && kept.aObj === aObj && kept.bObj === bObj
+            && (aObj ? (kept.aMap === a.map && kept.aGap === a.gap && kept.aX === a.x && kept.aY === a.y && kept.aLen === aLen && kept.aLining === a.lining && kept.aSky === (a.sky === true) && kept.above === a.openings) : kept.aRaw === a)
+            && (bObj ? (kept.bMap === b.map && kept.bGap === b.gap && kept.bX === b.x && kept.bY === b.y && kept.bLen === bLen && kept.bLining === b.lining && kept.bSky === (b.sky === true) && kept.below === b.openings) : kept.bRaw === b)) {
+            return kept.levels;
+        }
         const levels = R.normalizeLevels(raw);
-        levelsKept.set(raw, { stamp, levels, above: a && a.openings, below: b && b.openings });
+        levelsKept.set(raw, {
+            levels, aObj, bObj,
+            aRaw: aObj ? null : a, bRaw: bObj ? null : b,
+            aMap: aObj ? a.map : null, aGap: aObj ? a.gap : null, aX: aObj ? a.x : null, aY: aObj ? a.y : null, aLen, aLining: aObj ? a.lining : null, aSky: aObj && a.sky === true, above: aObj ? a.openings : undefined,
+            bMap: bObj ? b.map : null, bGap: bObj ? b.gap : null, bX: bObj ? b.x : null, bY: bObj ? b.y : null, bLen, bLining: bObj ? b.lining : null, bSky: bObj && b.sky === true, below: bObj ? b.openings : undefined
+        });
         return levels;
     };
     R.NO_LEVELS = Object.freeze({});
@@ -381,6 +390,8 @@
         POP: 0.16,
         /** The gun's ends: blue and orange. An opening made in the editor glows the colour it is given (this one unless said). */
         COLORS: { a: "#3aa0ff", b: "#ff8a1f", map: "#46e0d0" },
+        /** An end's outline: round (the first, unless said), square or triangular (pointing up, or away along a floor's length). */
+        SHAPES: ["round", "square", "triangle"],
         enabled: true, version: 0, stats: { crossed: 0 }
     };
     const sideOf = value => (O.SIDES.indexOf(value) >= 0 ? value : "north");
@@ -409,9 +420,15 @@
             shaped.h = flat ? Math.round(clamp(num(entry.h, 1), 1, O.WIDEST)) : Math.round(clamp(num(entry.h, O.WALL_TALL), 1, 40) * 100) / 100;
             if (typeof entry.color === "string" && /^#[0-9a-f]{6}$/i.test(entry.color)) shaped.color = entry.color.toLowerCase();
             if (typeof entry.name === "string" && entry.name.trim()) shaped.name = entry.name.trim().slice(0, 60);
+            // Its outline (round unless said) and whether it wears the portal (the swirl, its glow and sparks) or is a plain opening.
+            if (O.SHAPES.indexOf(entry.shape) > 0) shaped.shape = entry.shape;
+            if (entry.plain === true) shaped.plain = true;
             // A Database animation played on whoever comes out of it (an effect made in the Effekseer forge, as any).
             const animation = Math.round(num(entry.animation, 0));
             if (animation > 0) shaped.animation = animation;
+            // The sound played going through it (a sound effect of the project's: `{ name, volume, pitch }`).
+            const sound = entry.sound && typeof entry.sound === "object" && typeof entry.sound.name === "string" && entry.sound.name ? entry.sound : null;
+            if (sound) shaped.sound = { name: sound.name, volume: Math.round(clamp(num(sound.volume, 90), 0, 100)), pitch: Math.round(clamp(num(sound.pitch, 100), 50, 150)) };
             // A Database animation played over the opening, looped (the Stargate Gun's: the Forge's stargate portal).
             const portal = Math.round(num(entry.portalAnimation, 0));
             if (portal > 0) shaped.portalAnimation = portal;
@@ -464,7 +481,7 @@
             const back = { id: end.id + "~back", x: end.to.x, y: end.to.y, side: end.to.side, w: end.w, h: end.h, back: true, to: { map: id, x: end.x, y: end.y, side: end.side } };
             if (Number.isFinite(end.to.z)) back.z = end.to.z;
             if (Number.isFinite(end.z)) back.to.z = end.z;
-            for (const key of ["color", "animation", "name"]) if (end[key]) back[key] = end[key];
+            for (const key of ["color", "animation", "name", "shape", "plain", "sound"]) if (end[key]) back[key] = end[key];
             out.push(back);
         }
         backsKept.set(list, { id, list: out });
@@ -585,6 +602,7 @@
         // `known`: the height there was said or worked out; else worked out on arrival from `base` (Game_Player.arriveByOpening).
         const out = { map: to.map, x, y, d: body.d || 2, alt: z, vz: 0, walk: false, side: to.side, base: z, known: Number.isFinite(to.z) || !!there, from: from.id };
         if (from.animation) out.animation = from.animation;
+        if (from.sound) out.sound = from.sound;
         // How the way out is turned from the way in, for a view that turns with the player (third and first person:
         // Game_Player.arriveByOpening): wall to wall, by the turn between the two walls (in by a north wall and out of
         // a west one is a quarter turn right: forward is east now); out of a wall from a floor or a ceiling, the view
@@ -1178,12 +1196,11 @@
         const sky = this._sky, texture = sky && sky.material && sky.material.map, image = texture && texture.image;
         if (!image || !(image.width > 0) || typeof document === "undefined") return null;
         if (this._surroundHorizon && this._surroundHorizon.image === image) return this._surroundHorizon.colour;
-        let colour = null;
-        try {
-            const canvas = document.createElement("canvas");
+        const sampleFrom = src => {
+            const canvas = typeof OffscreenCanvas !== "undefined" ? new OffscreenCanvas(32, 32) : document.createElement("canvas");
             canvas.width = 32; canvas.height = 32;
             const context = canvas.getContext("2d", { willReadFrequently: true });
-            context.drawImage(image, 0, 0, 32, 32);
+            context.drawImage(src, 0, 0, 32, 32);
             // The dome's equator in the image, by its repeat.
             const v = (((0.5 * texture.repeat.y) % 1) + 1) % 1;
             const row = clamp(Math.round((1 - v) * 32) % 32, 0, 31);
@@ -1192,11 +1209,28 @@
                 const pixels = context.getImageData(0, y, 32, 1).data;
                 for (let i = 0; i < pixels.length; i += 4) { r += pixels[i]; g += pixels[i + 1]; b += pixels[i + 2]; count++; }
             }
-            colour = new THREE.Color().setRGB(r / count / 255, g / count / 255, b / count / 255, THREE.SRGBColorSpace);
-            canvas.width = canvas.height = 1;
-        } catch (error) {
-            colour = null;
+            if (canvas.width) canvas.width = canvas.height = 1;
+            return new THREE.Color().setRGB(r / count / 255, g / count / 255, b / count / 255, THREE.SRGBColorSpace);
+        };
+        // Decode/downscale off the crossing frame and off the main thread when available so the first frame of a sky map never stalls ~12 ms in drawImage/createImageBitmap.
+        if (typeof createImageBitmap === "function" && typeof OffscreenCanvas !== "undefined" && typeof setTimeout === "function") {
+            const entry = { image, colour: null };
+            this._surroundHorizon = entry;
+            setTimeout(() => {
+                if (this._surroundHorizon !== entry) return;
+                try {
+                    createImageBitmap(image, { resizeWidth: 32, resizeHeight: 32, resizeQuality: "low" }).then(bmp => {
+                        try {
+                            if (this._surroundHorizon === entry) entry.colour = sampleFrom(bmp);
+                        } catch (_) { /* ignore */ }
+                        finally { if (bmp && bmp.close) bmp.close(); }
+                    }, () => { /* keep null on failure */ });
+                } catch (_) { /* keep null on failure */ }
+            }, 150);
+            return null;
         }
+        let colour = null;
+        try { colour = sampleFrom(image); } catch (error) { colour = null; }
         this._surroundHorizon = { image, colour };
         return colour;
     };
@@ -1261,7 +1295,9 @@
             haze.setAttribute("color", new THREE.BufferAttribute(colours, 4));
             haze.setIndex(new THREE.BufferAttribute(g.hazeIndex, 1));
             haze.boundingSphere = geometry.boundingSphere.clone();
-            const material = new THREE.MeshBasicMaterial({ color: 0xffffff, vertexColors: true, transparent: true, depthWrite: false, fog: false, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 });
+            const material = new THREE.MeshBasicMaterial({ color: 0xffffff, vertexColors: true, transparent: true, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 });
+            // The ground underneath already contains the map fog colour. Fade the horizon overlay out through it.
+            material.onBeforeCompile = R.applyAdditiveFog;
             const mesh = lay(new THREE.Mesh(haze, material), this.belowGroup(), floor.renderOrder + 0.5);
             mesh.userData.rrSurroundOwn = true;
             mesh.visible = false;
@@ -1367,6 +1403,8 @@
         AHEAD_KEEP: 24,
         /** Frames between two parts of a world built while the game plays (a part is one long frame). */
         PACE: 5,
+        /** Faster cadence while riding a vehicle or finishing a direct neighbor so high-speed travel never outruns streaming. */
+        FAST_PACE: 3,
         /** Worlds standing beside the map at once, the nearest first. */
         MAX: 8,
         /** Maps kept read at once. */
@@ -1374,7 +1412,7 @@
         /** Milliseconds a frame of building worlds while the screen fades in from a transfer (one part a frame otherwise). */
         BURST_MS: 80,
         /** Milliseconds of a world's pieces laid in one part (a chunk at least). */
-        BUDGET_MS: 8,
+        BUDGET_MS: 4,
         /** Frames a neighbor's placed models are given to arrive and be stood in their places. */
         SETTLE: 240,
         /**
@@ -1756,7 +1794,8 @@
         const body = N.attach(main, side, scene, record.mapId, offset, record, from);
         body.stage = 1;
         if (host && host.settings && host.settings.loadMaterial) body.load = host.settings.loadMaterial;
-        N.relay(main, side, mine);
+        if (!host && root.Graphics && root.Graphics.frameCount > 0) body._pendingRelay = { main, side, mine };
+        else N.relay(main, side, mine);
         N.stats.built++;
         if (started) N.stats.buildMs = Math.round((performance.now() - started) * 10) / 10;
         return body;
@@ -1784,8 +1823,24 @@
      */
     N.stage = function(body) {
         const map = body.record && body.record.map, scene = body.scene;
+        if (body._pendingRelay) {
+            const r = body._pendingRelay;
+            body._pendingRelay = null;
+            if (r.main && r.main._scene) N.relay(r.main, r.side, r.mine);
+            return;
+        }
         if (!map || !scene._scene) { body.stage = 0; return; }
         const load = body.load || (name => R.defaultMaterialLoader(name));
+        // Remaining terrain floor chunks (one per frame) before tiles/pieces/water so N.addBody stays under ~2 ms.
+        if (scene._deferredRoom) {
+            try {
+                N.inBody(map, body.at || body.offset, scene._neighborGlobals, () => { scene._deferredRoom(); scene._neighborGlobals = globalsOf(); });
+            } catch (error) {
+                scene._deferredRoom = null;
+                if (typeof console !== "undefined") console.warn("Reactor3D: the ground of the neighboring map " + body.mapId + " could not be laid.", error);
+            }
+            return;
+        }
         // Its tiles first, a step a part: the build, then its meshes (MapScene `deferTiles`).
         if (scene._deferredTiles) {
             try {
@@ -1797,16 +1852,44 @@
             return;
         }
         const stage = body.stage;
+        if (stage === 1 && R.stepPieceIndex && map.reactor3d && Array.isArray(map.reactor3d.pieces) && map.reactor3d.pieces.length > 500) {
+            const hadIndex = !!(R._pieceIndexMemo && R._pieceIndexMemo.has(map.reactor3d.pieces));
+            try {
+                let ready = false;
+                N.inBody(map, body.at || body.offset, scene._neighborGlobals, () => {
+                    ready = R.stepPieceIndex(map, N.BUDGET_MS);
+                    scene._neighborGlobals = globalsOf();
+                });
+                // Always yield after indexing work so addPieces runs on the next stage frame instead of stacking.
+                if (!ready || !hadIndex) return;
+            } catch (error) { /* fall through to addPieces */ }
+        }
         // (A part that fails is not tried again: the next one is laid.)
         body.stage = stage === 1 ? 2 : stage === 2 ? 3 : 0;
         try {
             N.inBody(map, body.at || body.offset, scene._neighborGlobals, () => {
                 if (stage === 1) scene.addPieces(map, load, true);
                 else if (stage === 2) { if (!scene.layQueuedPieces(N.BUDGET_MS)) body.stage = 2; }
-                else scene.addWater(map, load);
+                else if (scene._waterQueue && typeof scene.layQueuedWater === "function") {
+                    if (!scene.layQueuedWater(N.BUDGET_MS) || (scene._followUps && scene._followUps.length)) body.stage = 3;
+                    else scene._followUps = null;
+                } else if (scene._followUps && scene._followUps.length) {
+                    const step = scene._followUps.shift();
+                    if (step) step();
+                    if (scene._followUps && scene._followUps.length) body.stage = 3;
+                    else scene._followUps = null;
+                } else {
+                    const deferFollow = typeof scene.followUp === "function";
+                    if (deferFollow && !scene._followUps) scene._followUps = [];
+                    scene.addWater(map, load, deferFollow);
+                    if (scene._waterQueue || (scene._followUps && scene._followUps.length)) body.stage = 3;
+                    else if (deferFollow) scene._followUps = null;
+                }
                 scene._neighborGlobals = globalsOf();
             });
         } catch (error) {
+            scene._waterQueue = null;
+            scene._followUps = null;
             if (typeof console !== "undefined") console.warn("Reactor3D: part of the neighboring map " + body.mapId + " could not be laid.", error);
         }
     };
@@ -1818,7 +1901,14 @@
         const body = N.detach(main, side);
         if (!body) return;
         try { body.scene.destroy(); } catch (error) { /* a renderer already gone */ }
-        if (main._scene) N.relay(main, side, false);
+        if (main._scene) {
+            if (!N._dark && root.Graphics && root.Graphics.frameCount > 0) {
+                const list = main._pendingUnrelays || (main._pendingUnrelays = []);
+                if (list.indexOf(side) < 0) list.push(side);
+            } else {
+                N.relay(main, side, false);
+            }
+        }
     };
 
     /**
@@ -1908,13 +1998,34 @@
     N.mask = function(body) {
         const map = body.record && body.record.map;
         if (!map || !body.props || !R.modelCollisionMask || !R.characterModelSpec) { body.masks = -1; return; }
+        const frame = root.Graphics ? root.Graphics.frameCount : 0;
+        if (body._maskNextAt && frame < body._maskNextAt) return;
         N.within(map, body.scene._neighborGlobals, () => {
             const started = typeof performance !== "undefined" ? performance.now() : 0;
             while (body.masks >= 0 && body.masks < body.props.length) {
                 const prop = body.props[body.masks++];
-                try { const spec = R.characterModelSpec(prop); if (spec) R.modelCollisionMask(spec); } catch (error) { /* a model that cannot be measured */ }
+                try {
+                    const spec = R.characterModelSpec(prop);
+                    if (spec) {
+                        const built = R.modelCollisionMask(spec);
+                        if (!built && R._glbCache && R.collisionKeysFor) {
+                            const entry = R._glbCache[R.collisionKeysFor(spec).model];
+                            if (!entry || !entry.template) (body._maskRetry || (body._maskRetry = [])).push(prop);
+                        }
+                    }
+                } catch (error) { /* a model that cannot be measured */ }
                 if (!started || performance.now() - started > 2) return;
             }
+            if (body._maskRetry && body._maskRetry.length && (body._maskPasses || 0) < 12) {
+                const pending = body._maskRetry;
+                body._maskRetry = null;
+                body._maskPasses = (body._maskPasses || 0) + 1;
+                body._maskNextAt = frame + 15;
+                // Re-queue only props whose GLB wasn't ready yet so they warm once decoded.
+                body.props = body.props.concat(pending);
+                return;
+            }
+            body._maskRetry = null;
             body.masks = -1;
         });
     };
@@ -1936,10 +2047,28 @@
         return !!(scene && scene._fadeDuration > 0 && scene._fadeSign > 0);
     };
 
+    /** Whether the played map is still streaming its own pieces, model joins, shader warmup, or heavy initial LOD queue. */
+    N.mainBusy = function(scene) {
+        if (!scene) return false;
+        const pq = scene._pieceQueue;
+        if (pq && (pq.active || (pq.chunks && pq.chunks.length > 0) || (pq.rocks && pq.rocks.length > 0))) return true;
+        if (scene._waterQueue) return true;
+        if (R.ModelJoins && R.ModelJoins.queue && R.ModelJoins.queue.length > 0) return true;
+        if (R.ShaderWarmup && ((R.ShaderWarmup.readsOwed && R.ShaderWarmup.readsOwed()) || R.ShaderWarmup._inFlight > 0 || R.ShaderWarmup.lastHidden > 0)) return true;
+        if (R.ShaderWarmup && R.ShaderWarmup._queues && R._viewport && R._viewport._renderer) {
+            const q = R.ShaderWarmup._queues.get(R._viewport._renderer);
+            if (q && (q.list.length > 0 || (q.bands && q.bands.length > 0))) return true;
+        }
+        if (R.GeometryDetail && R.GeometryDetail._queue && R.GeometryDetail._queue.length > 4) return true;
+        return false;
+    };
+
     /** Whether one more part of a world may be built this frame. */
-    N.spend = function(frame) {
+    N.spend = function(frame, urgent) {
         if (N._dark) return typeof performance === "undefined" || performance.now() - N._burstFrom < N.BURST_MS;
-        if (frame >= N._builtAt && frame - N._builtAt < N.PACE) return false;
+        const riding = !!(root.$gamePlayer && root.$gamePlayer._reactorRiding);
+        const pace = urgent ? (riding ? 2 : N.FAST_PACE) : (riding ? N.FAST_PACE : N.PACE);
+        if (frame >= N._builtAt && frame - N._builtAt < pace) return false;
         N._builtAt = frame;
         return true;
     };
@@ -1972,7 +2101,7 @@
     N.keep = function(body, depth, frame) {
         if (body.scene._sky && body.scene._sky.visible) body.scene._sky.visible = false;
         if (!body.record) { const record = N.request(body.mapId); if (record.state === "ready") body.record = record; }
-        if (body.stage) { if (N.spend(frame)) N.stage(body); return; }
+        if (body.stage) { if ((N._dark || !N.mainBusy(N.live && N.live.scene)) && N.spend(frame, depth === 1)) N.stage(body); return; }
         // Beside the map played: what its own combine of the light draws with is compiled ahead (Reactor3D.HalfLight),
         // so crossing into it compiles nothing.
         if (depth === 1 && R.HalfLight && R.HalfLight.expect) R.HalfLight.expect();
@@ -2013,7 +2142,7 @@
      * map one further out comes beside the party, do not take them all at once.
      */
     N.upkeep = function(frame) {
-        if (N._upkeptAt === frame) return false;
+        if (N._upkeptAt === frame || (frame > 0 && N._builtAt === frame)) return false;
         N._upkeptAt = frame;
         return true;
     };
@@ -2125,6 +2254,10 @@
         const frame = root.Graphics ? root.Graphics.frameCount : 0;
         N._dark = N.dark();
         N._burstFrom = typeof performance !== "undefined" ? performance.now() : 0;
+        if (scene._pendingUnrelays && scene._pendingUnrelays.length && (N._dark || !N.mainBusy(scene)) && N.spend(frame)) {
+            const side = scene._pendingUnrelays.shift();
+            if (!(scene._neighborBodies && scene._neighborBodies[side])) N.relay(scene, side, false);
+        }
         // What is sorted by how far it is from the eye (a world's plants) asks where the camera is: a camera made
         // this frame (a map just entered) has been aimed, and has not yet been drawn with.
         const view = R._viewport, eye = view && typeof view.camera === "function" ? view.camera() : null;
@@ -2136,7 +2269,8 @@
             const away = N.sideDistance(map, player._realX, player._realY, side);
             if (neighborsOf(map)[side] && away < least) { least = away; ahead = side; }
         }
-        if (least > (N._ahead === ahead ? N.AHEAD + N.AHEAD_KEEP : N.AHEAD)) ahead = "";
+        const aheadReach = player._reactorRiding ? Math.round(N.AHEAD * 1.5) : N.AHEAD;
+        if (least > (N._ahead === ahead ? aheadReach + N.AHEAD_KEEP : aheadReach)) ahead = "";
         N._ahead = ahead;
         let level = [{ scene, map, body: null, side: "" }], count = 0;
         for (let depth = 1; depth <= N.DEPTH + 1 && level.length; depth++) {
@@ -2177,6 +2311,7 @@
                 if (record.state !== "ready" || !N.measured(record)) continue;
                 const sheets = tilesetBitmaps(record.map);
                 if (sheets.some(bitmap => bitmap && bitmap.isReady && !bitmap.isReady())) continue;
+                if (!N._dark && N.mainBusy(scene)) continue;
                 if (!N.spend(frame)) continue;
                 if (N.addBody(want.host.scene, want.host.map, want.side, want.entry, record, sheets.length ? sheets : bitmaps, null, want.host.body)) { standing.add(want.entry.map); count++; }
             }
@@ -2192,6 +2327,7 @@
         const bodies = scene._neighborBodies;
         if (!bodies) return;
         const frame = root.Graphics ? root.Graphics.frameCount : 0;
+        if (frame > 0 && N._builtAt === frame) return;
         for (const side of Object.keys(bodies)) {
             if (N._strippedAt === frame) return;
             N._strippedAt = frame;
@@ -2318,6 +2454,7 @@
             if (mesh.userData && mesh.userData.rrFoliageChunk && !(batch && batch.mesh)) mesh.visible = true;
         }
         N.stats.adopted++;
+        scene._rrAdoptQuietUntil = (root.Graphics ? root.Graphics.frameCount : 0) + 4;
         return scene;
     };
 
@@ -2336,7 +2473,7 @@
     // break (N.begin, L.adopt), as over a border: its world becomes the map's own and the world left stands on
     // over it (or under).
 
-    const L = R.Levels = { enabled: true, ROOM_CLIP: true, bodies: null, main: null, cut: null, CUTS: 4, stats: { built: 0 } };
+    const L = R.Levels = { enabled: true, ROOM_CLIP: true, CULL_OPENINGS: true, bodies: null, main: null, cut: null, CUTS: 4, stats: { built: 0 } };
     L.cutUniforms = function() {
         // `rrLvlOver`: above its first height only what lies within its second of an opening is drawn (the editor's
         // view of the map over the one being edited: the part around the opening, not a lid over the whole map).
@@ -2444,6 +2581,10 @@
         const group = new THREE.Group();
         group.name = "level:" + side;
         group.position.set(offset.x, offset.y, offset.z);
+        group.updateMatrixWorld = function(force) {
+            if (!this.visible && !force) return;
+            THREE.Group.prototype.updateMatrixWorld.call(this, force);
+        };
         scene._scene.matrixWorldAutoUpdate = true;
         group.add(scene._scene);
         main._scene.add(group);
@@ -2489,17 +2630,38 @@
 
     /**
      * A map's placed models as a level of another shows them (N.settle's rule for a body built fresh): over the map played,
-     * not what hangs under its floor; under a map in space, none. `side` is where it stands, null when it is played again.
+     * not what hangs under its floor; under a map in space, none; under a map with openings, nothing far outside every
+     * opening's sight cone (so a 3x3 ladder shaft never draws or recompiles 100+ distant underground models).
+     * `side` is where it stands, null when it is played again.
      */
-    L.shade = function(scene, side, map) {
+    L.shade = function(scene, side, map, openings) {
         const held = scene && scene._modelInstances, events = map && map.events;
         if (!held || !events) return;
         const space = side === "below" && !!(root.$dataMap && root.$dataMap.reactor3d && root.$dataMap.reactor3d.space);
+        const cullFar = side === "below" && !space && Array.isArray(openings) && openings.length > 0;
+        const nearAnyOpening = (x, y, extra) => {
+            for (let i = 0; i < openings.length; i++) {
+                const o = openings[i];
+                const m = Math.max(o.w || 1, o.h || 1) * 1.5 + 5 + extra;
+                if (x >= o.x - m && x <= o.x + (o.w || 1) + m && y >= o.y - m && y <= o.y + (o.h || 1) + m) return true;
+            }
+            return false;
+        };
         for (const [key, holder] of held) {
+            if (!holder || !holder.object) continue;
             const id = typeof key === "string" && key.charAt(0) === "e" ? Number(key.slice(1)) : 0;
-            if (!(id >= R.PROP_EVENT_BASE) || !holder || !holder.object) continue;
-            const prop = events[id] && events[id].reactorProp;
-            const off = !!prop && (space || (side === "above" && L.pastCrossing(map, prop)));
+            const ev = id > 0 ? events[id] : null;
+            const prop = id >= R.PROP_EVENT_BASE && ev ? ev.reactorProp : null;
+            let off = false;
+            if (prop) {
+                off = space || (side === "above" && L.pastCrossing(map, prop));
+                if (!off && cullFar) {
+                    const extra = Math.min(4, (prop.size > 0 ? prop.size : 2) * 0.25);
+                    if (!nearAnyOpening(prop.x, prop.y, extra)) off = true;
+                }
+            } else if (cullFar && ev && Number.isFinite(ev.x) && Number.isFinite(ev.y)) {
+                if (!nearAnyOpening(ev.x, ev.y, 1)) off = true;
+            }
             if (off) { if (holder.object.visible) { holder.object.visible = false; holder.rrLevelHidden = true; } }
             else if (holder.rrLevelHidden) { holder.object.visible = true; holder.rrLevelHidden = false; }
         }
@@ -2536,9 +2698,17 @@
             const window = scene._sky.material && scene._sky.material.userData ? scene._sky.material.userData.rrSkyWindow : null;
             if (window) window.value = 0;
         }
-        // It was built with no land past its borders (nothing of it shows through an opening): laid now.
+        // It was built with no land past its borders (nothing of it shows through an opening): laid now
+        // (deferred off the crossing frame in live play so the 4 mountain rings do not stall the crossing frame).
         scene._surroundNone = null;
-        if (root.$dataMap && scene.addSurround) { try { scene.addSurround(root.$dataMap); } catch (error) { /* the map stands without it */ } }
+        if (root.$dataMap && scene.addSurround) {
+            if (root.Graphics && root.Graphics.frameCount > 0) {
+                scene._rrPendingSurround = root.$dataMap;
+                scene._rrPendingSurroundAt = root.Graphics.frameCount;
+            } else {
+                try { scene.addSurround(root.$dataMap); } catch (error) { /* the map stands without it */ }
+            }
+        }
         // The map left stands on, kept by its old spriteset no longer.
         old.scene._neighborKept = true;
         // It stands where it was (over the map entered, or under), unless the map entered has it on the side the party
@@ -2555,6 +2725,10 @@
         const group = new THREE.Group();
         group.name = "level:" + back;
         group.position.set(place.x, place.y, place.z);
+        group.updateMatrixWorld = function(force) {
+            if (!this.visible && !force) return;
+            THREE.Group.prototype.updateMatrixWorld.call(this, force);
+        };
         old.scene._scene.matrixWorldAutoUpdate = true;
         group.add(old.scene._scene);
         scene._scene.add(group);
@@ -2564,7 +2738,11 @@
         group.updateMatrixWorld(true);
         if (old.scene._groundFrame) old.scene._groundFrame.shift.set(at.x, 0, at.z);
         if (old.scene._sky) old.scene._sky.visible = false;
-        L.shade(old.scene, back, record && record.map);
+        const backEntry = root.$dataMap ? R.levelsOf(root.$dataMap)[back] : null;
+        const backOpenings = back === "below" && backEntry && !backEntry.sky && Array.isArray(backEntry.openings)
+            ? backEntry.openings.map(op => ({ x: op.x - place.x, y: op.y - place.z, w: op.w, h: op.h }))
+            : null;
+        L.shade(old.scene, back, record && record.map, backOpenings);
         // (`key`: worked out against the entered map's own entry on its first frame, L.update.)
         L.bodies = { [back]: { mapId: cross.from, side: back, scene: old.scene, group, offset: at, at, rise: place.y, record, props: null, ahead: null, settle: 0, stage: 0, masks: 0, key: null, played: true } };
         scene._rrLvlClipSig = null;
@@ -2572,6 +2750,7 @@
         L.main = scene;
         N.leftMap = null;
         L.stats.adopted = (L.stats.adopted || 0) + 1;
+        scene._rrAdoptQuietUntil = (root.Graphics ? root.Graphics.frameCount : 0) + 4;
         return scene;
     };
 
@@ -2770,6 +2949,8 @@
         mesh.name = "level-lining";
         mesh.renderOrder = source.renderOrder;
         mesh.userData.levelLining = kind;
+        mesh.updateMatrix();
+        mesh.matrixAutoUpdate = false;
         source.parent.add(mesh);
         L.linings[side] = { key, scene: lowerScene, mesh };
         return mesh;
@@ -2786,6 +2967,71 @@
      */
     L.overhead = function(mapData, side, eye) {
         return side === "above" && !!eye && Number.isFinite(eye.y) && eye.y > R.levelTop(mapData);
+    };
+
+    /**
+     * Whether any opening to `side` on a closed room could be seen from `camera` (or an active portal/mirror frustum).
+     * Inside an enclosed room with opaque walls and ceiling/floor, every sight ray into `level:above` (`y >= top`) or
+     * `level:below` (`y <= floor`) must pass through one of the opening apertures. When every aperture box lies outside
+     * the view frustum, hiding `body.group` skips projecting, culling, and shading the entire adjacent map.
+     */
+    L.openingsInView = function(mapData, side, level, other, camera) {
+        if (!level || level.sky || !Array.isArray(level.openings) || !level.openings.length) return true;
+        const room = R.roomFor ? R.roomFor(mapData) : null;
+        const hasTerrainFloor = !!(R.terrainOf && R.terrainOf(mapData)) && !(mapData.reactor3d && mapData.reactor3d.noGround);
+        if (side === "above" && !(room && room.ceiling)) return true;
+        if (side === "below" && !(room && room.floor) && !hasTerrainFloor) return true;
+        const THREE = root.THREE;
+        if (!THREE || !camera || !camera.projectionMatrix || !camera.matrixWorldInverse) return true;
+        if (side === "above" && R.Reflections && R.Reflections.enabled && R.Reflections.enabled() && R.Reflections.idle && !R.Reflections.idle()) return true;
+        const pos = camera.position;
+        if (!pos || pos.x < -0.5 || pos.x > mapData.width + 0.5 || pos.z < -0.5 || pos.z > mapData.height + 0.5) return true;
+        const top = R.levelTop(mapData);
+        const floorY = Math.min(0, R.levelBase ? R.levelBase(mapData, side, level) : 0);
+        if (side === "above" && !(pos.y < top - 0.25)) return true;
+        if (side === "below" && !hasTerrainFloor && !(pos.y > floorY + 0.25)) return true;
+        if (camera.updateMatrixWorld) camera.updateMatrixWorld();
+        const mat = L._cullMat || (L._cullMat = new THREE.Matrix4());
+        const frustum = L._cullFrustum || (L._cullFrustum = new THREE.Frustum());
+        const box = L._cullBox || (L._cullBox = new THREE.Box3());
+        frustum.setFromProjectionMatrix(mat.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse));
+        const rise = R.levelRise(mapData, side, level, other) || (side === "above" ? top : 0);
+        const extras = R.extraViewFrustums;
+        const player = root.$gamePlayer;
+        const rimAt = (o) => {
+            if (!hasTerrainFloor) return floorY;
+            const cx = o.x + (o.w || 1) * 0.5, cz = o.y + (o.h || 1) * 0.5;
+            const elev = R.elevationAt ? R.elevationAt(mapData, Math.floor(cx), Math.floor(cz)) : 0;
+            const terr = R.terrainHeightAt ? R.terrainHeightAt(mapData, cx, cz) : 0;
+            return elev + terr;
+        };
+        for (let i = 0; i < level.openings.length; i++) {
+            const o = level.openings[i];
+            if (side === "above") {
+                if (pos.x >= o.x - 3 && pos.x <= o.x + o.w + 3 && pos.z >= o.y - 3 && pos.z <= o.y + o.h + 3) return true;
+                if (player && player._realX >= o.x - 3 && player._realX <= o.x + o.w + 3 && player._realY >= o.y - 3 && player._realY <= o.y + o.h + 3) {
+                    const alt = Number(player._reactorAlt) || 0;
+                    if (alt > top * 0.35 || player._reactorOnLadder) return true;
+                }
+                box.min.set(o.x - 2, top - 2, o.y - 2);
+                box.max.set(o.x + o.w + 2, Math.max(top, rise) + 4, o.y + o.h + 2);
+            } else {
+                const rim = rimAt(o);
+                if (player && player._reactorOnLadder && player._realX >= o.x - 2 && player._realX <= o.x + o.w + 2 && player._realY >= o.y - 2 && player._realY <= o.y + o.h + 2) return true;
+                if (pos.x >= o.x - 1 && pos.x <= o.x + o.w + 1 && pos.z >= o.y - 1 && pos.z <= o.y + o.h + 1 && pos.y >= rim - 2) return true;
+                // Far away at a shallow ground angle a small opening below is foreshortened out of sight.
+                const dx = Math.max(o.x - pos.x, 0, pos.x - (o.x + o.w)), dz = Math.max(o.y - pos.z, 0, pos.z - (o.y + o.h));
+                const dist = Math.hypot(dx, dz), maxSpan = Math.max(o.w || 1, o.h || 1);
+                if (dist > maxSpan * 4 + 14 && (pos.y - rim) < dist * 0.35) continue;
+                box.min.set(o.x - 1, rim - 2, o.y - 1);
+                box.max.set(o.x + o.w + 1, rim + 0.75, o.y + o.h + 1);
+            }
+            if (frustum.intersectsBox(box)) return true;
+            if (extras && extras.length) {
+                for (let k = 0; k < extras.length; k++) if (extras[k] && extras[k].intersectsBox(box)) return true;
+            }
+        }
+        return false;
     };
 
     /** How far under and over the upper map's ground what faces up is cut inside an opening (its floor's picture and its tiles lie a little under it). */
@@ -2808,8 +3054,22 @@
             L.applyClip(scene, 0, 0, 0, true, null);
             scene._rrLvlClipSig = "main";
         }
-        const clipSeen = hasLevels ? (L._clipSeen || (L._clipSeen = new Set())) : null;
+        // Flush deferred surround mountain ring from L.adopt on a quiet frame after crossing.
+        if (scene._rrPendingSurround && scene.addSurround) {
+            const fNow = root.Graphics ? root.Graphics.frameCount : 0;
+            if (fNow > (scene._rrPendingSurroundAt || 0) + 24 && (!N.mainBusy(scene) || fNow > (scene._rrPendingSurroundAt || 0) + 60)) {
+                const pendingMap = scene._rrPendingSurround;
+                scene._rrPendingSurround = null;
+                N._builtAt = fNow;
+                scene._rrAdoptQuietUntil = Math.max(scene._rrAdoptQuietUntil || 0, fNow);
+                try { scene.addSurround(pendingMap); } catch (error) { /* the map stands without it */ }
+            }
+        }
+        const bothSides = !!(levels.above && levels.below);
+        const clipSeen = hasLevels && bothSides ? (L._clipSeen || (L._clipSeen = new Set())) : null;
         if (clipSeen) clipSeen.clear();
+        const frame = root.Graphics ? root.Graphics.frameCount : 0;
+        const cam = (live && live.camera) || (live && live.viewport && live.viewport.camera ? live.viewport.camera() : null);
         let blend = 1;
         for (const side of R.LEVEL_SIDES) {
             const level = levels[side], sky = !!(level && level.sky), open = !!(level && level.openings && level.openings.length) || sky;
@@ -2819,35 +3079,59 @@
             if (!open || N.crossing) continue;
             const record = N.request(level.map);
             if (!record || record.state !== "ready" || !record.map) continue;
+            // Always keep the played map's ceiling/floor opening cuts and wall linings active even before the other level's world finishes staging.
+            if (!sky) {
+                const preOverhead = L.overhead(mapData, side, live.camera ? live.camera.position : null);
+                L.cutFor(cut, mapData, side, level, record.map);
+                if (side === "below" && body) L.under(cut, body, record.map);
+                L.rock(cut, mapData);
+                if (body && !(L.linings[side] && L.linings[side].key === null && (L._lineTick = (L._lineTick || 0) + 1) % 20)) L.line(scene, mapData, side, level, record.map, body);
+                const preLining = L.linings[side];
+                if (preLining && preLining.mesh && side === "above") preLining.mesh.visible = !preOverhead;
+            }
+            if (!N.measured(record)) continue;
+            const inView = sky || !L.CULL_OPENINGS || L.openingsInView(mapData, side, level, record.map, cam);
+            const deferBuild = (!inView || sky) && !!(live.warming || (!N._dark && N.mainBusy(scene)));
             const key = levelKey(level, R.levelRise(mapData, side, level, record.map));
             // (The world left through the opening: it stands where this map's entry says the map there does.)
             if (body && body.key === null && body.mapId === level.map) body.key = key;
             if (body && body.key !== key) { L.remove(side); body = null; }
-            if (!body) body = L.add(scene, mapData, side, level, record);
+            if (!body) {
+                if (deferBuild || (!inView && !N.spend(frame))) continue;
+                const sheets = tilesetBitmaps(record.map);
+                if (!inView && sheets.some(bitmap => bitmap && bitmap.isReady && !bitmap.isReady())) continue;
+                body = L.add(scene, mapData, side, level, record);
+            }
             if (!body) continue;
             // The world of the map over this one as it was played: the light one is built and takes its place.
             if (body.played && side === "above" && !sky) body = L.lighten(scene, mapData, side, level, record, body, key);
             else if (L.fresh && L.fresh.side === side) L.unfresh();
-            if (body.stage) { try { N.stage(body); } catch (error) { body.stage = 0; } }
+            if (body.stage && !deferBuild && N.spend(frame)) { try { N.stage(body); } catch (error) { body.stage = 0; } }
+            if (!body.stage && !deferBuild && !sky) {
+                if (body.settle > 0) N.settle(body);
+                else if (body.masks >= 0 && body.record && N.upkeep(frame)) N.mask(body);
+            }
             // Open sky: the whole map there, seen from anywhere, with no cut, no lining and no sky of its own.
             // (Open sky: the map played draws the one sky; the other's is not stood round anything.)
             // Near the crossing its sky shows behind this one's, which fades to half at the middle (L.skyBlend).
             if (sky) { body.group.visible = true; L.unline(side); L.applyClip(body.scene, 0, 0, 0, false, clipSeen); blend = Math.min(blend, L.skyBlend(body, mapData, side, level, record.map, live.camera ? live.camera.position : null)); continue; }
             const overhead = L.overhead(mapData, side, live.camera ? live.camera.position : null);
             body.group.visible = !overhead;
-            L.cutFor(cut, mapData, side, level, record.map);
-            // (Asked for a picture not laid yet: again every twentieth frame, not every one.)
-            if (!(L.linings[side] && L.linings[side].key === null && (L._lineTick = (L._lineTick || 0) + 1) % 20)) L.line(scene, mapData, side, level, record.map, body);
+            if (body.group.visible && !inView) body.group.visible = false;
+            if (!(L.linings[side] && L.linings[side].key === null && (L._lineTick || 0) % 20)) L.line(scene, mapData, side, level, record.map, body);
             const lining = L.linings[side];
             if (lining && lining.mesh && side === "above") lining.mesh.visible = !overhead;
             if (side === "below") L.under(cut, body, record.map);
-            L.rock(cut, mapData);
             const clip = L.clipRange(side, mapData, level);
-            L.applyClip(body.scene, clip[0], clip[1], clip[2], false, clipSeen);
+            const clipSig = bothSides ? null : `${clip[0]},${clip[1]},${clip[2]}|${body.stage}|${body.scene._meshes ? body.scene._meshes.length : 0}|${body.scene._materials ? body.scene._materials.length : 0}`;
+            if (bothSides || body.scene._rrLvlClipSig !== clipSig) {
+                L.applyClip(body.scene, clip[0], clip[1], clip[2], false, clipSeen);
+                body.scene._rrLvlClipSig = clipSig;
+            }
             // Its sky is laid with its world a few frames after it is stood, so it is seen to each frame: the map
             // under shows none, the map over shows its own up through the openings only (L.sky). (Shown whole, the
             // upper map's sky covered the picture of a room under it, 2026-11-13.)
-            L.sky(body, live.camera ? live.camera.position : null);
+            if (body.group.visible) L.sky(body, live.camera ? live.camera.position : null);
         }
         L.fade(scene._sky, blend);
     };
@@ -2892,19 +3176,44 @@
     O.group = null; O.scene = null; O.drawn = null; O.time = null; O.born = new Map(); O.flares = new Map();
     /** Frames an end takes to open, and a flare to fade; sparks round each end. */
     O.OPEN_FRAMES = 24; O.FLARE_FRAMES = 30; O.SPARKS = 36;
-    O.material = function(color, linked) {
+    /** Shader lines: `p` (-1 to 1 across the surface) measured from the shape's middle, 0 there and 1 at its outline (`rrShape`: 0 round, 1 square, 2 triangle). */
+    O.SHAPE_GLSL = [
+        "uniform float rrShape;",
+        // The triangle's corners (-1,-1), (1,-1), (0,1): its middle the centre of its inner circle, 0.618 across to each side.
+        "vec2 rrShapeMid() { return rrShape > 1.5 ? vec2(0.0, -0.382) : vec2(0.0); }",
+        "float rrShapeR(vec2 p) {",
+        "  if (rrShape > 1.5) { float d = min(1.0 + p.y, (1.0 - 2.0 * abs(p.x) - p.y) / 2.2360680); return 1.0 - d / 0.618034; }",
+        "  if (rrShape > 0.5) return max(abs(p.x), abs(p.y));",
+        "  return length(p);",
+        "}"
+    ].join("\n");
+    O.shapeIndex = shape => Math.max(0, O.SHAPES.indexOf(shape));
+    O.material = function(color, linked, shape, plain) {
         const THREE = root.THREE;
-        return new THREE.ShaderMaterial({
+        const material = new THREE.ShaderMaterial({
             uniforms: { rrTime: O.time || (O.time = { value: 0 }), rrColor: { value: new THREE.Color(color) }, rrLinked: { value: linked ? 1 : 0 }, rrFlare: { value: 0 },
+                rrShape: { value: O.shapeIndex(shape) }, rrPlain: { value: plain ? 1 : 0 },
                 // The other side, drawn from there (`O.prepareViews`): its picture, whether there is one this frame, and
                 // the pixels of the draw it is looked up by (the picture is the whole view, as the screen is).
                 rrView: { value: null }, rrViewOn: { value: 0 }, rrViewport: { value: new THREE.Vector4(0, 0, 1, 1) }, rrViewMix: O.viewMix || (O.viewMix = { value: O.VIEW_MIX }) },
             vertexShader: "varying vec2 vUv;\nvoid main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }",
             fragmentShader: [
                 "uniform float rrTime; uniform vec3 rrColor; uniform float rrLinked; uniform float rrFlare; varying vec2 vUv;",
-                "uniform sampler2D rrView; uniform float rrViewOn; uniform vec4 rrViewport; uniform float rrViewMix;",
+                "uniform sampler2D rrView; uniform float rrViewOn; uniform vec4 rrViewport; uniform float rrViewMix; uniform float rrPlain;",
+                O.SHAPE_GLSL,
                 "void main() {",
-                "  vec2 p = vUv * 2.0 - 1.0; float r = length(p); float a = atan(p.y, p.x);",
+                "  vec2 p = vUv * 2.0 - 1.0; float r = rrShapeR(p); vec2 q = p - rrShapeMid(); float a = atan(q.y, q.x);",
+                // A plain opening: no swirl, glow or sparks. The far side fills it to its outline (a dark hole while there is no picture of it).
+                "  if (rrPlain > 0.5) {",
+                "    float inside = 1.0 - smoothstep(0.97, 1.0, r);",
+                "    vec3 hole = rrColor * 0.06 + vec3(0.015, 0.02, 0.03);",
+                "    float shut = mix(0.55, 0.92, rrLinked);",
+                "    if (rrViewOn > 0.5) { hole = texture2D(rrView, (gl_FragCoord.xy - rrViewport.xy) / rrViewport.zw).rgb; shut = 1.0; }",
+                "    vec3 lit = hole + vec3(rrFlare * 0.6);",
+                "    if (inside * shut < 0.02) discard;",
+                "    gl_FragColor = vec4(lit, inside * shut);",
+                "    return;",
+                "  }",
                 "  float edge = 1.0 - smoothstep(0.88, 1.0, r);",
                 "  float swirl = 0.5 + 0.5 * sin(a * 3.0 + r * 9.0 - rrTime * 3.0);",
                 "  float rim = smoothstep(0.7, 0.93, r) * edge;",
@@ -2926,22 +3235,29 @@
             ].join("\n"),
             transparent: true, depthWrite: false, side: THREE.DoubleSide
         });
+        material.__rrUrgent = true;
+        return material;
     };
     /** Sparks going round an end's rim and drifting out of it (in the surface's own measure: across, up, out). */
-    O.sparks = function(color, w, h) {
+    O.sparks = function(color, w, h, shape) {
         const THREE = root.THREE, n = O.SPARKS, seeds = new Float32Array(n * 3);
         for (let i = 0; i < n; i++) { seeds[i * 3] = Math.random(); seeds[i * 3 + 1] = Math.random(); seeds[i * 3 + 2] = Math.random(); }
         const geometry = new THREE.BufferGeometry();
         geometry.setAttribute("position", new THREE.BufferAttribute(seeds, 3));
         const material = new THREE.ShaderMaterial({
-            uniforms: { rrTime: O.time, rrColor: { value: new THREE.Color(color) }, rrHalf: { value: new THREE.Vector2(w / 2, h / 2) }, rrFlare: { value: 0 } },
+            uniforms: { rrTime: O.time, rrColor: { value: new THREE.Color(color) }, rrHalf: { value: new THREE.Vector2(w / 2, h / 2) }, rrFlare: { value: 0 }, rrShape: { value: O.shapeIndex(shape) } },
             vertexShader: [
-                "uniform float rrTime; uniform vec2 rrHalf; uniform float rrFlare; varying float vFade;",
+                "uniform float rrTime; uniform vec2 rrHalf; uniform float rrFlare; uniform float rrShape; varying float vFade;",
                 "void main() {",
                 "  vec3 s = position; float life = fract(s.y + rrTime * (0.35 + 0.3 * s.z));",
                 "  float a = s.x * 6.2832 + rrTime * (0.6 + s.z);",
                 "  float ring = 0.92 + 0.12 * sin(rrTime * 2.0 + s.y * 20.0) + rrFlare * 0.3;",
-                "  vec3 at = vec3(cos(a) * rrHalf.x * ring, sin(a) * rrHalf.y * ring, life * (0.5 + rrFlare));",
+                // Round its outline: a circle's, a square's, or the triangle's from its middle.
+                "  vec2 d = vec2(cos(a), sin(a)), mid = vec2(0.0);",
+                "  if (rrShape > 1.5) { mid = vec2(0.0, -0.382); float t = 1000.0; if (d.y < 0.0) t = min(t, (mid.y + 1.0) / -d.y); float den = 2.0 * abs(d.x) + d.y; if (den > 0.0) t = min(t, (1.0 - mid.y) / den); d *= t; }",
+                "  else if (rrShape > 0.5) d /= max(abs(d.x), abs(d.y));",
+                "  vec2 o = mid + d * ring;",
+                "  vec3 at = vec3(o.x * rrHalf.x, o.y * rrHalf.y, life * (0.5 + rrFlare));",
                 "  vFade = (1.0 - life) * smoothstep(0.0, 0.15, life);",
                 "  vec4 mv = modelViewMatrix * vec4(at, 1.0);",
                 "  gl_PointSize = clamp((6.0 + 6.0 * s.z) * (1.0 + rrFlare) * 30.0 / max(1.0, -mv.z), 1.5, 24.0);",
@@ -2955,6 +3271,7 @@
             ].join("\n"),
             transparent: true, depthWrite: false, blending: THREE.AdditiveBlending
         });
+        material.__rrUrgent = true;
         const points = new THREE.Points(geometry, material);
         points.frustumCulled = false;
         points.renderOrder = 6;
@@ -2988,9 +3305,10 @@
         group.name = "custom-openings";
         for (const end of list) {
             const at = O.placement(mapData, end), color = end.color || O.COLORS.map;
-            const mesh = new THREE.Mesh(new THREE.PlaneGeometry(at.w, at.h), O.material(color, !!end.to));
+            const mesh = new THREE.Mesh(new THREE.PlaneGeometry(at.w, at.h), O.material(color, !!end.to, end.shape, end.plain));
             mesh.position.set(at.x, at.y, at.z);
             mesh.rotation.set(at.rx, at.ry, 0, "YXZ");
+            mesh.updateMatrix();
             mesh.renderOrder = 5;
             mesh.name = "opening:" + end.id;
             mesh.userData.rrOpening = end.id;
@@ -2998,7 +3316,7 @@
             mesh.userData.rrEnd = end;
             // The pixels of the draw it is in, read as it is drawn (a pass's own target, or the canvas).
             mesh.onBeforeRender = renderer => { const u = mesh.material.uniforms; if (u && u.rrViewOn.value) renderer.getCurrentViewport(u.rrViewport.value); };
-            if (end.to) mesh.add(O.sparks(color, at.w, at.h));
+            if (end.to && !end.plain) mesh.add(O.sparks(color, at.w, at.h, end.shape));
             group.add(mesh);
         }
         return group;
@@ -3012,6 +3330,7 @@
         const list = O.withBacks(O.of(map), Number(map.id) || 0);
         if (!list.length) return null;
         if (O.time) O.time.value = 1.5; else O.time = { value: 1.5 };
+        O._edViewSig = "";
         editor._rrOpenings = O.build(map, list);
         scene.add(editor._rrOpenings);
         return editor._rrOpenings;
@@ -3024,7 +3343,7 @@
         const THREE = root.THREE, scene = live && live.scene && live.scene._scene, mapData = root.$dataMap;
         if (!THREE || !scene || !mapData || !O.enabled) { if (O.group) O.clear(); return; }
         const list = O.here(mapData), frame = root.Graphics ? root.Graphics.frameCount : 0;
-        const stamp = list.length ? list.map(e => [e.id, e.x, e.y, e.z, e.side, e.w, e.h, e.color, e.to ? e.to.map : 0].join(",")).join("|") : "";
+        const stamp = list.length ? list.map(e => [e.id, e.x, e.y, e.z, e.side, e.w, e.h, e.color, e.to ? e.to.map : 0, e.shape, e.plain].join(",")).join("|") : "";
         if (O.scene !== scene || O.drawn !== stamp || (O.group && !O.group.parent)) {
             // (An end that was there before is not opened again: a map entered shows its ends open.)
             const fresh = O.scene === scene, before = new Map();
@@ -3047,7 +3366,10 @@
             const open = born === undefined ? 1 : Math.min(1, (frame - born) / O.OPEN_FRAMES);
             if (open >= 1 && born !== undefined) O.born.delete(id);
             const grow = 1 - Math.pow(1 - open, 3);
-            mesh.scale.set(Math.max(0.02, grow), Math.max(0.02, grow), 1);
+            const s = Math.max(0.02, grow);
+            if (mesh.scale.x !== s || mesh.scale.y !== s || mesh.scale.z !== 1) {
+                mesh.scale.set(s, s, 1);
+            }
             const flare = flared === undefined ? 0 : Math.max(0, 1 - (frame - flared) / O.FLARE_FRAMES);
             if (flared !== undefined && flare <= 0) O.flares.delete(id);
             mesh.material.uniforms.rrFlare.value = Math.max(flare, 1 - grow);
@@ -3094,10 +3416,11 @@
     O.stopEffects = function() { for (const key of Array.from(O.effects.keys())) O.stopEffect(key); };
     O.updateEffects = function(scene) {
         const THREE = root.THREE, player = root.$gamePlayer, animations = root.$dataAnimations;
-        const live = new Set();
+        const live = O._liveEffectKeys || (O._liveEffectKeys = new Set());
+        live.clear();
         if (O.PORTAL_EFFECTS && THREE && scene && O.group && player && animations && R.spawnAnchoredAnimation && R.updateAnchoredAnimations) {
             for (const mesh of O.group.children) {
-                const end = mesh.userData.rrEnd, id = end && end.to ? end.portalAnimation : 0;
+                const end = mesh.userData.rrEnd, id = end && end.to && !end.plain ? end.portalAnimation : 0;
                 if (!(id > 0) || !animations[id]) continue;
                 const key = mesh.userData.rrOpening + "|" + mesh.userData.rrKey + "|" + id;
                 live.add(key);
@@ -3119,8 +3442,9 @@
                     object.userData.glbSize = { x: size, y: size, z: size };
                     const factor = 26 / O.PORTAL_UNITS * 100 / Math.max(1, animation.scale || 100);
                     const rotate = [mesh.rotation.x * 180 / Math.PI, mesh.rotation.y * 180 / Math.PI, 0];
+                    const color = new THREE.Color(end.color || O.COLORS.map).lerp(new THREE.Color(1, 1, 1), O.PORTAL_TINT_WHITE);
                     held = { holder: { object, anchored: [] }, effect: { name: "opening:" + end.id, animation: id, loop: true, scale: factor, rotate, anchor: { offset: [0, 0, 0] } },
-                        color: new THREE.Color(end.color || O.COLORS.map).lerp(new THREE.Color(1, 1, 1), O.PORTAL_TINT_WHITE) };
+                        color, rrColor: [color.r * 255, color.g * 255, color.b * 255, O.PORTAL_ALPHA * 255] };
                     O.effects.set(key, held);
                     try { R.spawnAnchoredAnimation(held.effect, player, held.holder); } catch (error) { if (typeof console !== "undefined") console.warn("Reactor3D: an opening's portal animation could not be played.", error); }
                 }
@@ -3131,14 +3455,22 @@
                     held.plane = { position: mesh.position.clone().addScaledVector(out, 0.06), quaternion: mesh.quaternion.clone() };
                 }
                 // Each play (a loop starts new ones) see-through and tinted, its quad lying on the end (EffekseerScene.render).
-                for (const entry of held.holder.anchored) if (entry.fx3d) { entry.fx3d.rrColor = [held.color.r * 255, held.color.g * 255, held.color.b * 255, O.PORTAL_ALPHA * 255]; entry.fx3d.rrPlane = held.plane; }
+                for (const entry of held.holder.anchored) if (entry.fx3d) { entry.fx3d.rrColor = held.rrColor; entry.fx3d.rrPlane = held.plane; }
             }
         }
-        for (const key of Array.from(O.effects.keys())) if (!live.has(key)) O.stopEffect(key);
+        if (O.effects.size) {
+            for (const key of O.effects.keys()) if (!live.has(key)) O.stopEffect(key);
+        }
     };
     /** The quads the portal effects are drawn on, out of sight for a draw from elsewhere (a view through an end). */
     O.effectQuads = function(visible) {
-        for (const held of O.effects.values()) for (const entry of held.holder.anchored) { const quad = entry.fx3d && entry.fx3d.quad; if (quad && quad.mesh) quad.mesh.visible = visible; }
+        const eff = R.EffekseerScene;
+        const passOk = !eff || eff._pass === "all" || eff._pass === "world" || eff._pass === "below";
+        for (const held of O.effects.values()) for (const entry of held.holder.anchored) {
+            const fx = entry.fx3d, quad = fx && fx.quad;
+            // Never force an unready/empty 600x600 portal effect quad visible (which flashed a white sheet before first render).
+            if (quad && quad.mesh) quad.mesh.visible = !!(visible && fx.ready === true && passOk);
+        }
     };
 
     // The far side of each end that leads somewhere, seen through it: the main camera carried through the two ends (the
@@ -3152,40 +3484,44 @@
     O.VIEW_MOST = 2; O.VIEW_REACH = 40; O.VIEW_SCALE = 0.5; O.VIEW_SCALE_WEAK = 0.35;
     /** How much of the far side shows inside the rim (the rest is the swirl over it). */
     O.VIEW_MIX = 0.74;
-    O._viewTargets = new Map(); O._viewRefresh = -1; O._viewTick = 0;
-    O.dropViews = function() { for (const target of O._viewTargets.values()) target.dispose(); O._viewTargets.clear(); };
+    O._viewTargets = new Map(); O._viewRefresh = -1; O._viewTick = 0; O._edViewSig = ""; O._edViewTick = 0; O._viewWarming = false;
+    O.dropViews = function() { for (const target of O._viewTargets.values()) target.dispose(); O._viewTargets.clear(); O._edViewSig = ""; O._viewWarming = false; };
     /** Where an end's surface stands, as a matrix (no scale): `pose` is O.placement's. */
     O.poseMatrix = function(pose, out) {
         const THREE = root.THREE, q = O._viewQ || (O._viewQ = new THREE.Quaternion()), e = O._viewE || (O._viewE = new THREE.Euler());
         e.set(pose.rx, pose.ry, 0, "YXZ"); q.setFromEuler(e);
-        return out.compose(O._viewP || (O._viewP = new THREE.Vector3()).set(pose.x, pose.y, pose.z), q, O._viewS || (O._viewS = new THREE.Vector3(1, 1, 1)));
+        return out.compose((O._viewP || (O._viewP = new THREE.Vector3())).set(pose.x, pose.y, pose.z), q, O._viewS || (O._viewS = new THREE.Vector3(1, 1, 1)));
     };
     /** The far end of `end` as a pose, on the map it is on (`there`: that map's data), its size the near end's. */
     O.farPose = function(end, there) {
         const to = end.to;
         return O.placement(there, { x: to.x, y: to.y, z: to.z, side: to.side, w: end.w, h: end.h });
     };
-    O.prepareViews = function(renderer, mapScene, scene, camera) {
-        const THREE = root.THREE, group = O.group, mapData = root.$dataMap;
+    /** `editor`: the editor's map view (RRMapOpeningView), `{ group, mapData }`: its ends and its map, drawn each frame it draws. */
+    O.prepareViews = function(renderer, mapScene, scene, camera, editor) {
+        const THREE = root.THREE, group = editor ? editor.group : O.group, mapData = editor ? editor.mapData : root.$dataMap;
+        O._viewWarming = false;
         if (!O.VIEWS || !THREE || !renderer || !scene || !camera || !group || !group.parent || !mapData || !camera.isPerspectiveCamera) return;
-        const refresh = root.Graphics ? (root.Graphics.refreshCount !== undefined ? root.Graphics.refreshCount : root.Graphics.frameCount) : 0;
-        if (O._viewRefresh === refresh) return;
-        O._viewRefresh = refresh;
-        const weak = !!(root.Graphics && root.Graphics.gpuTier === "weak");
-        // (A weak card draws them every other refresh: the picture stays up between.)
-        if (weak && (O._viewTick++ & 1)) return;
-        const here = O.idOf(mapData), eye = new THREE.Vector3().setFromMatrixPosition(camera.matrixWorld);
+        const weak = !!(R.isWeakGpu ? R.isWeakGpu() : (root.Graphics && root.Graphics.gpuTier === "weak"));
+        if (!editor) {
+            const refresh = root.Graphics ? (root.Graphics.refreshCount !== undefined ? root.Graphics.refreshCount : root.Graphics.frameCount) : 0;
+            if (O._viewRefresh === refresh) return;
+            O._viewRefresh = refresh;
+        }
+        const here = O.idOf(mapData), eye = (O._viewEye || (O._viewEye = new THREE.Vector3())).setFromMatrixPosition(camera.matrixWorld);
         const frustum = O._frustum || (O._frustum = new THREE.Frustum()), m = O._viewM || (O._viewM = new THREE.Matrix4());
         frustum.setFromProjectionMatrix(m.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse));
-        const wanted = [];
+        const normal = O._viewN || (O._viewN = new THREE.Vector3()), toEye = O._viewTo || (O._viewTo = new THREE.Vector3());
+        const wanted = O._viewWanted || (O._viewWanted = []);
+        wanted.length = 0;
         for (const mesh of group.children) {
             const end = mesh.userData.rrEnd, u = mesh.material && mesh.material.uniforms;
             if (!u) continue;
             u.rrViewOn.value = 0;
             if (!end || !end.to || !mesh.visible) continue;
             // In sight, near enough, and seen from its front.
-            const normal = new THREE.Vector3(0, 0, 1).applyQuaternion(mesh.quaternion);
-            if (normal.dot(new THREE.Vector3().subVectors(eye, mesh.position)) <= 0.05) continue;
+            normal.set(0, 0, 1).applyQuaternion(mesh.quaternion);
+            if (normal.dot(toEye.subVectors(eye, mesh.position)) <= 0.05) continue;
             const away = eye.distanceTo(mesh.position);
             if (away > O.VIEW_REACH) continue;
             if (!mesh.geometry.boundingSphere) mesh.geometry.computeBoundingSphere();
@@ -3202,13 +3538,65 @@
         wanted.sort((a, b) => a.away - b.away);
         let used = 0;
         const size = renderer.getDrawingBufferSize(O._viewSize || (O._viewSize = new THREE.Vector2()));
-        const scale = weak ? O.VIEW_SCALE_WEAK : O.VIEW_SCALE, w = Math.max(64, Math.round(size.x * scale)), h = Math.max(64, Math.round(size.y * scale));
+        const nearest = wanted[0].away;
+        const scale = weak ? (nearest > 18 ? 0.25 : O.VIEW_SCALE_WEAK) : O.VIEW_SCALE;
+        const w = Math.max(64, Math.round(size.x * scale)), h = Math.max(64, Math.round(size.y * scale));
+        // On weak GPUs in gameplay: near moving openings redraw every frame (zero parallax jitter against the wall);
+        // only reuse the previous portal texture when the camera is completely still (refreshing every 4th frame for
+        // far-side animations) or when the opening is far (> 18 tiles away in the distance).
+        if (!editor && weak) {
+            const q = camera.quaternion;
+            const limit = Math.min(wanted.length, O.VIEW_MOST);
+            let allReady = true, ids = `${here}|${w}x${h}`;
+            for (let i = 0; i < limit; i++) {
+                const wi = wanted[i], t = O._viewTargets.get(i);
+                ids += `|${wi.end.id || i}:${wi.end.to.map}`;
+                if (!t || t.width !== w || t.height !== h) allReady = false;
+            }
+            const prev = O._gameViewState;
+            const still = !!(prev && prev.ids === ids
+                && Math.abs(eye.x - prev.ex) < 0.004 && Math.abs(eye.y - prev.ey) < 0.004 && Math.abs(eye.z - prev.ez) < 0.004
+                && Math.abs(q.x * prev.qx + q.y * prev.qy + q.z * prev.qz + q.w * prev.qw) > 0.99999);
+            const canSkip = still || nearest > 18;
+            if (allReady && canSkip && prev && prev.ids === ids && prev.skipLeft > 0) {
+                prev.skipLeft--;
+                for (let i = 0; i < limit; i++) {
+                    const u = wanted[i].mesh.material.uniforms, t = O._viewTargets.get(i);
+                    u.rrView.value = t.texture; u.rrViewOn.value = 1;
+                }
+                return;
+            }
+            O._gameViewState = { ids, ex: eye.x, ey: eye.y, ez: eye.z, qx: q.x, qy: q.y, qz: q.z, qw: q.w, skipLeft: still ? 3 : (nearest > 18 ? 1 : 0) };
+        }
+        // In the editor, reuse the already-rendered portal texture when the camera and opening set are unchanged
+        // (and draw every other moving frame on weak GPUs) so background animations don't re-render adjacent maps every frame.
+        if (editor) {
+            const q = camera.quaternion;
+            const limit = Math.min(wanted.length, O.VIEW_MOST);
+            let sig = `${here}|${w}x${h}|${Math.round(eye.x * 1e3)},${Math.round(eye.y * 1e3)},${Math.round(eye.z * 1e3)},${Math.round(q.x * 1e3)},${Math.round(q.y * 1e3)},${Math.round(q.z * 1e3)},${Math.round(q.w * 1e3)}|${Math.round(camera.fov * 10)}|${Math.round(camera.aspect * 1e3)}`;
+            let allReady = true;
+            for (let i = 0; i < limit; i++) {
+                const wi = wanted[i], t = O._viewTargets.get(i);
+                sig += `|${wi.end.id || i}:${wi.end.to.map}:${wi.body ? wi.body.viewKey || '' : ''}`;
+                if (!t || t.width !== w || t.height !== h) allReady = false;
+            }
+            const unchanged = sig === O._edViewSig;
+            if (allReady && (unchanged || (weak && (O._edViewTick++ & 1)))) {
+                for (let i = 0; i < limit; i++) {
+                    const u = wanted[i].mesh.material.uniforms, t = O._viewTargets.get(i);
+                    u.rrView.value = t.texture; u.rrViewOn.value = 1;
+                }
+                return;
+            }
+            O._edViewSig = sig;
+        }
         const view = O._viewCamera || (O._viewCamera = new THREE.PerspectiveCamera());
         const A = O._viewA || (O._viewA = new THREE.Matrix4()), B = O._viewB || (O._viewB = new THREE.Matrix4());
         const turn = O._viewTurn || (O._viewTurn = new THREE.Matrix4().makeRotationY(Math.PI));
         const previous = renderer.getRenderTarget();
         renderer.resetState();
         const kids = scene.children, shown = [];
+        let anyHidden = false;
         try {
             group.visible = false;
             O.effectQuads(false);
@@ -3217,7 +3605,7 @@
                 const far = O.farPose(end, there);
                 // The eye carried through: out of the near end's frame, turned about, into the far end's.
                 O.poseMatrix(far, B);
-                A.compose(mesh.position, mesh.quaternion, O._viewS || new THREE.Vector3(1, 1, 1));
+                A.compose(mesh.position, mesh.quaternion, O._viewS || (O._viewS = new THREE.Vector3(1, 1, 1)));
                 const carried = m.copy(B).multiply(turn).multiply(A.invert()).multiply(camera.matrixWorld);
                 carried.decompose(view.position, view.quaternion, view.scale);
                 view.fov = camera.fov; view.aspect = camera.aspect; view.near = camera.near; view.far = camera.far;
@@ -3225,7 +3613,9 @@
                 const plain = (camera.userData && camera.userData.rrPlainProjection) || camera.projectionMatrix;
                 view.projectionMatrix.copy(plain);
                 // The far end's surface as the near plane: what stands behind it (its wall) is not drawn.
-                const n = new THREE.Vector3(0, 0, 1).applyMatrix4(new THREE.Matrix4().extractRotation(B)), p = new THREE.Vector3().setFromMatrixPosition(B);
+                const rotB = (O._viewRotB || (O._viewRotB = new THREE.Matrix4())).extractRotation(B);
+                const n = (O._viewFarN || (O._viewFarN = new THREE.Vector3())).set(0, 0, 1).applyMatrix4(rotB);
+                const p = (O._viewFarP || (O._viewFarP = new THREE.Vector3())).setFromMatrixPosition(B);
                 const plane = (O._viewPlane || (O._viewPlane = new THREE.Plane())).setFromNormalAndCoplanarPoint(n, p).applyMatrix4(view.matrixWorldInverse);
                 const clip = (O._viewClip || (O._viewClip = new THREE.Vector4())).set(plane.normal.x, plane.normal.y, plane.normal.z, plane.constant);
                 const e = view.projectionMatrix.elements;
@@ -3240,14 +3630,26 @@
                 if (body) {
                     for (const child of kids) if (child !== body.group && child.visible) { child.visible = false; shown.push(child); }
                     body.group.visible = true;
+                    if (scene.matrixWorldAutoUpdate === false) body.group.updateMatrixWorld();
                     const sky = body.scene && body.scene._sky;
                     if (sky) { sky.visible = true; sky.position.copy(view.position); sky.updateMatrix(); sky.updateMatrixWorld(true); }
                 }
+                let hiddenPortal = null, portalHolders = 0, portalLods = null;
                 try {
                     renderer.setRenderTarget(target);
                     renderer.clear();
+                    const drawRoot = body ? body.group : scene;
+                    if (!body && R.FrustumCullHolders) portalHolders = R.FrustumCullHolders.begin(scene, view);
+                    if (R.GeometryDetail) portalLods = R.GeometryDetail.begin(drawRoot, view, h, target);
+                    if (R.ShaderWarmup && R.ShaderWarmup.passHide) {
+                        hiddenPortal = R.ShaderWarmup.passHide(renderer, scene, view, "opening");
+                        if (hiddenPortal && hiddenPortal.length) anyHidden = true;
+                    }
                     if (R.withSkyAt) R.withSkyAt(scene, view.position, () => renderer.render(scene, view)); else renderer.render(scene, view);
                 } finally {
+                    if (hiddenPortal && R.ShaderWarmup && R.ShaderWarmup.show) R.ShaderWarmup.show(hiddenPortal);
+                    if (portalLods && R.GeometryDetail) R.GeometryDetail.end(portalLods);
+                    if (portalHolders && R.FrustumCullHolders) R.FrustumCullHolders.end();
                     if (body) {
                         body.group.visible = false;
                         if (body.scene && body.scene._sky) body.scene._sky.visible = false;
@@ -3266,6 +3668,11 @@
             O.effectQuads(true);
             renderer.setRenderTarget(previous);
             frustums.length = used;
+            if (anyHidden) {
+                O._viewWarming = true;
+                if (editor) O._edViewSig = "";
+                if (!editor && O._gameViewState) O._gameViewState.skipLeft = 0;
+            }
         }
     };
 
@@ -3298,14 +3705,18 @@
         } catch (error) { /* a renderer already gone */ }
     };
     O.dropBodies = function() { for (const mapId of Array.from(O.bodies.keys())) O.removeBody(mapId); O.main = null; };
-    /** A map's world built unseen in the scene played, at its own place (nothing of it is drawn until it is entered). */
-    O.addBody = function(main, record) {
-        const map = record.map, tileset = root.$dataTilesets && root.$dataTilesets[map.tilesetId];
+    /**
+     * A map's world built unseen in the scene played, at its own place (nothing of it is drawn until it is entered).
+     * The editor's map view hands its own pictures and settings (`bitmaps`, `host`: RRMapOpeningView), as for a level's.
+     */
+    O.addBody = function(main, record, bitmaps, host) {
+        const map = record.map, tileset = host ? null : root.$dataTilesets && root.$dataTilesets[map.tilesetId];
+        const flags = (host ? host.flags : tileset && tileset.flags) || undefined;
         let scene = null;
         try {
             scene = N.inBody(map, ZERO, null, () => {
-                const made = new R.MapScene(map, tilesetBitmaps(map), { body: true, staged: true, deferTiles: true, tilesetId: map.tilesetId, flags: tileset && tileset.flags || undefined,
-                    surroundNone: { north: true, east: true, south: true, west: true }, surroundOrigin: { x: 0, z: 0 } });
+                const made = new R.MapScene(map, bitmaps || tilesetBitmaps(map), Object.assign({}, host && host.settings, { body: true, staged: true, deferTiles: true, tilesetId: map.tilesetId, flags,
+                    surroundNone: { north: true, east: true, south: true, west: true }, surroundOrigin: { x: 0, z: 0 } }));
                 made._neighborGlobals = globalsOf();
                 return made;
             });
@@ -3317,11 +3728,16 @@
         const group = new THREE.Group();
         group.name = "opening-world:" + record.mapId;
         group.visible = false;
+        group.updateMatrixWorld = function(force) {
+            if (!this.visible && !force) return;
+            THREE.Group.prototype.updateMatrixWorld.call(this, force);
+        };
         scene._scene.matrixWorldAutoUpdate = true;
         group.add(scene._scene);
         main._scene.add(group);
         if (scene._sky) scene._sky.visible = false;
         const body = { mapId: record.mapId, scene, group, offset: ZERO, at: ZERO, rise: 0, record, props: null, ahead: null, settle: N.SETTLE, stage: 1, masks: 0 };
+        if (host && host.settings && host.settings.loadMaterial) body.load = host.settings.loadMaterial;
         O.bodies.set(record.mapId, body);
         return body;
     };
@@ -3334,6 +3750,8 @@
             O.main = scene || null;
         }
         if (!scene || !scene._scene || !mapData || !N.enabled || !O.enabled || N.crossing) return;
+        const frame = root.Graphics ? root.Graphics.frameCount : 0;
+        const holdOff = !!(live.warming || (!N._dark && N.mainBusy(scene)));
         const wanted = O.targets(mapData);
         for (const mapId of Array.from(O.bodies.keys())) if (wanted.indexOf(mapId) < 0) O.removeBody(mapId);
         for (const mapId of wanted) {
@@ -3341,12 +3759,16 @@
             let body = O.bodies.get(mapId);
             if (!body) {
                 const record = N.request(mapId);
-                if (!record || record.state !== "ready" || !record.map) continue;
+                if (!record || record.state !== "ready" || !record.map || !N.measured(record)) continue;
+                if (holdOff) continue;
+                const sheets = tilesetBitmaps(record.map);
+                if (sheets.some(bitmap => bitmap && bitmap.isReady && !bitmap.isReady())) continue;
+                if (!N.spend(frame)) continue;
                 body = O.addBody(scene, record);
                 if (!body) continue;
             }
             delete body.adopted;
-            if (body.stage) { try { N.stage(body); } catch (error) { body.stage = 0; } }
+            if (body.stage && !holdOff && N.spend(frame)) { try { N.stage(body); } catch (error) { body.stage = 0; } }
         }
     };
     /** Whether the map `mapId` can be gone into through an opening without a break now: its world stands built and its files are read. */
@@ -3409,6 +3831,10 @@
         const group = new THREE.Group();
         group.name = "opening-world:" + cross.from;
         group.visible = false;
+        group.updateMatrixWorld = function(force) {
+            if (!this.visible && !force) return;
+            THREE.Group.prototype.updateMatrixWorld.call(this, force);
+        };
         old.scene._scene.matrixWorldAutoUpdate = true;
         group.add(old.scene._scene);
         scene._scene.add(group);

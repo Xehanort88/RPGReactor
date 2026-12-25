@@ -30,7 +30,7 @@
     /** Tiles per second squared for one Earth: 9.8 m/s² at 0.6 m a tile. */
     ReactorPhysics.EARTH = 9.8 / 0.6;
     ReactorPhysics.DEFAULTS = { gravity: 1, jumpHeight: 1.25, jump: true, fallDamage: false, fallFrom: 6, fallPercent: 10, fallCommonEvent: 0, swim: true, swimDepth: 2.2, splashSe: null, landSe: null, hardLandSe: null, ragdoll: true, mantle: true, mantleReach: 3, stepUp: true, stepUpReach: 1.5,
-        battleClimb: true, climbHeight: 6, climbCost: 0.75, battleFall: "hurt", lethalFall: "ask" };
+        battleClimb: true, climbHeight: 6, climbCost: 0.75, battleFall: "hurt", lethalFall: "ask", crouch: true, crouchSpeed: 50, crouchToggle: false };
     /**
      * What a long fall does in a battle on the map (`battleFall`): "hurt" (a unit may jump down any height and
      * takes the fall rule's damage past the safe fall), "safe" (any height, no damage), "off" (no deeper than the
@@ -88,6 +88,10 @@
         out.climbCost = num(out.climbCost, 0.75, 0, 10);
         out.battleFall = this.BATTLE_FALLS.includes(out.battleFall) ? out.battleFall : "hurt";
         out.lethalFall = this.LETHAL_FALLS.includes(out.lethalFall) ? out.lethalFall : "ask";
+        out.crouch = out.crouch !== false;
+        // Speed crouched, as a percentage of the walk; Crouch held (or pressed once, `crouchToggle`, to stay down).
+        out.crouchSpeed = num(out.crouchSpeed, 50, 10, 100);
+        out.crouchToggle = out.crouchToggle === true;
         return out;
     };
 
@@ -123,6 +127,61 @@
         const map = typeof $dataMap !== "undefined" && $dataMap && $dataMap.reactor3d && $dataMap.reactor3d.physics;
         if (map && typeof map === "object" && map.jump === true) return true;
         return settings.jump && (root.ReactorControls ? root.ReactorControls.settings().jump : true);
+    };
+
+    //-------------------------------------------------------------------------
+    // Crouching (owner, 2026-12-16: "the ability for characters to crouch too", on Ctrl as most games have it)
+    //
+    // On a 3D map, Crouch held (or pressed once, where the project toggles it) puts the player down on its haunches:
+    // its model plays Crouching standing and Walking crouched moving (a model's own "Crouch" clips first), it walks at
+    // `crouchSpeed` percent and never dashes, a first-person eye comes down with it, and the party crouches with it.
+    // Only on the ground: in the air, in deep water, on a ladder, pulling up a ledge or riding it stands. The state is
+    // the player's `_rrCrouch`; a jump stands it up and jumps.
+
+    /** Whether the player may crouch here: the project's (or the map's) switch, on a 3D map. */
+    ReactorPhysics.crouchAllowed = function() {
+        if (!this.settings().crouch) return false;
+        const R = world();
+        return !!(R && R.isMap3D && typeof $dataMap !== "undefined" && $dataMap && R.isMap3D($dataMap));
+    };
+
+    /** Whether a character's body is somewhere it could crouch: on its own feet on the ground. */
+    ReactorPhysics.canCrouchNow = function(character) {
+        if (!character || character._reactorSwim || character._reactorOnLadder || character._reactorRiding || character._reactorMantle
+            || character._reactorRagdoll || character._reactorGrapple) return false;
+        if (character.isInVehicle && character.isInVehicle()) return false;
+        return !this.isAirborne(character);
+    };
+
+    /**
+     * The player's crouch, one frame: held while the key is (or, toggling, from one press to the next), and only where
+     * it can be. `free` is whether the player takes input now; without it a crouch held as a scene or an event began
+     * is let go, so nobody stays down through a cutscene.
+     */
+    ReactorPhysics.updateCrouch = function(player, free) {
+        const settings = this.settings();
+        if (!free || !this.crouchAllowed() || !this.canCrouchNow(player) || typeof Input === "undefined") {
+            player._rrCrouch = false;
+            if (!free || !this.crouchAllowed()) player._rrCrouchLatched = false;
+            return false;
+        }
+        if (settings.crouchToggle) {
+            if (Input.isTriggered("crouch")) player._rrCrouchLatched = !player._rrCrouchLatched;
+            player._rrCrouch = !!player._rrCrouchLatched;
+        } else {
+            player._rrCrouchLatched = false;
+            player._rrCrouch = Input.isPressed("crouch");
+        }
+        return player._rrCrouch;
+    };
+
+    /** Whether a character is crouching: the player by its own key; a follower with the leader, where it could too. */
+    ReactorPhysics.isCrouching = function(character) {
+        if (!character) return false;
+        if (typeof Game_Follower !== "undefined" && character instanceof Game_Follower) {
+            return typeof $gamePlayer !== "undefined" && !!$gamePlayer && !!$gamePlayer._rrCrouch && this.canCrouchNow(character);
+        }
+        return !!character._rrCrouch;
     };
 
     /** How far above a character's ground it is: the height the 3D view adds. */
@@ -262,20 +321,64 @@
     };
 
     /**
-     * Whether a follower's step onto a ladder's cell waits: someone of the party holds that ladder within a body
-     * length of where the follower would take hold, so the two would stand in one another (owner, 2026-12-08: the
-     * followers "climb up and clip through each other and the player's actor"). It steps on once the one there has
-     * climbed a body length on.
+     * Whether two cells are one ladder: the same cell, or ladder cells side by side across its width that climb the
+     * same way (a ladder two or three tiles wide, or one the map above sends down through an opening beside it).
+     * Owner, 2026-12-16: the party climbed the Reactor room's ladder "at the same time" because the rules below
+     * judged by cell, and two of them held its two tiles side by side.
+     */
+    ReactorPhysics.sameLadder = function(ax, ay, bx, by) {
+        if (ax === bx && ay === by) return true;
+        if (typeof Reactor3D === "undefined" || !Reactor3D.ladderAt || typeof $dataMap === "undefined" || !$dataMap) return false;
+        const a = Reactor3D.ladderAt($dataMap, ax, ay), b = Reactor3D.ladderAt($dataMap, bx, by);
+        if (!a || !b || a.dir !== b.dir) return false;
+        // Across the width: north-south for a ladder climbed east or west, east-west for one climbed north or south.
+        const across = a.dir === 4 || a.dir === 6 ? [0, 1] : [1, 0];
+        if (across[0] ? ay !== by : ax !== bx) return false;
+        const from = across[0] ? Math.min(ax, bx) : Math.min(ay, by), to = across[0] ? Math.max(ax, bx) : Math.max(ay, by);
+        if (to - from > this.LADDER_WIDE_MAX) return false;
+        for (let k = from + 1; k < to; k++) {
+            const mid = across[0] ? Reactor3D.ladderAt($dataMap, k, ay) : Reactor3D.ladderAt($dataMap, ax, k);
+            if (!mid || mid.dir !== a.dir) return false;
+        }
+        return true;
+    };
+    /** The widest ladder judged as one, in cells apart. */
+    ReactorPhysics.LADDER_WIDE_MAX = 6;
+
+    /** The party: the player and the followers who are seen. */
+    ReactorPhysics.partyMembers = function() {
+        if (typeof $gamePlayer === "undefined" || !$gamePlayer) return [];
+        const line = $gamePlayer.followers ? $gamePlayer.followers()._data || [] : [];
+        return [$gamePlayer].concat(line.filter(other => !(other.isVisible && !other.isVisible())));
+    };
+
+    /**
+     * Whether a follower's step onto a ladder's cell waits. One after another (owner, 2026-12-08 and 2026-12-16:
+     * followers clipped through each other and the player, and climbed past the player): it waits while anyone of
+     * the party holds that ladder (any of its tiles) within a body length of where it would take hold, and while its
+     * own leader, still on the ground by the ladder, has not taken hold before it.
      */
     ReactorPhysics.ladderStepWaits = function(character, x2, y2) {
         if (typeof Reactor3D === "undefined" || !Reactor3D.ladderAt || typeof $dataMap === "undefined" || !$dataMap || typeof $gamePlayer === "undefined") return false;
         const ladder = Reactor3D.ladderAt($dataMap, x2, y2);
         if (!ladder) return false;
+        // Already on this ladder (a step along its width): nothing to wait for.
+        if (character._reactorOnLadder && this.sameLadder(character.x, character.y, x2, y2)) return false;
         const own = Number.isFinite(character._reactorAlt) ? character._reactorAlt : Number(character._reactorGround) || 0;
         const at = Math.max(ladder.bottom, Math.min(ladder.top, own));
-        const party = [$gamePlayer].concat($gamePlayer.followers ? $gamePlayer.followers()._data || [] : []);
-        return party.some(other => other !== character && other._reactorOnLadder && other.x === x2 && other.y === y2
-            && !(other.isVisible && !other.isVisible()) && Number.isFinite(other._reactorAlt) && Math.abs(other._reactorAlt - at) < this.LADDER_GAP - 0.05);
+        const crowded = this.partyMembers().some(other => other !== character && other._reactorOnLadder && this.sameLadder(other.x, other.y, x2, y2)
+            && Number.isFinite(other._reactorAlt) && Math.abs(other._reactorAlt - at) < this.LADDER_GAP - 0.05);
+        if (crowded) return true;
+        // Its leader goes first: one standing by this ladder's foot and not yet on it is waited for.
+        const lead = this.leaderOf(character);
+        if (lead && !lead._reactorOnLadder) {
+            const leadAlt = Number.isFinite(lead._reactorAlt) ? lead._reactorAlt : Number(lead._reactorGround) || 0;
+            const byFoot = Math.abs(leadAlt - ladder.bottom) < 1 && Math.max(Math.abs(lead.x - x2), Math.abs(lead.y - y2)) <= 1;
+            if (byFoot && !this.sameLadder(lead.x, lead.y, x2, y2)) return true;
+            // Its leader stands on the ladder's cell at the foot and has not started up: the step waits too.
+            if (byFoot && Math.abs(at - ladder.bottom) < 0.5) return true;
+        }
+        return false;
     };
 
     /**
@@ -306,10 +409,18 @@
         if (!ladder) return null;
         const leadAlt = Number.isFinite(lead._reactorAlt) ? lead._reactorAlt : ladder.bottom;
         const alt = Number.isFinite(character._reactorAlt) ? character._reactorAlt : ladder.bottom;
-        // On the same ladder as its leader: a body length below it going up, above it going down.
-        const sameLadder = lead._reactorOnLadder && lead.x === character.x && lead.y === character.y;
-        const want = sameLadder ? (alt <= leadAlt ? leadAlt - this.LADDER_GAP : leadAlt + this.LADDER_GAP) : leadAlt;
-        return { ladder, target: Math.max(ladder.bottom, Math.min(ladder.top, want)) };
+        // On the same ladder as its leader (any of its tiles): a body length below it going up, above it going down.
+        // A leader at its foot or its top that has let go but not stepped off yet still holds the place: the one
+        // behind came down onto it there.
+        const onIt = lead._reactorOnLadder || (leadAlt >= ladder.bottom - 0.05 && leadAlt <= ladder.top + 0.05);
+        const sameLadder = onIt && this.sameLadder(lead.x, lead.y, character.x, character.y);
+        // A ladder coming up through an opening from the map under (`ladder.through`): once the leader is off the ladder
+        // on this map (even if the path slopes downhill below `ladder.top`), climb all the way to the rim rather than
+        // stopping or climbing back down into the shaft.
+        const want = sameLadder
+            ? (alt <= leadAlt ? leadAlt - this.LADDER_GAP : leadAlt + this.LADDER_GAP)
+            : (ladder.through ? ladder.top : leadAlt);
+        return { ladder, target: Math.max(ladder.bottom, Math.min(ladder.top, want)), sameLadder };
     };
 
     /**
@@ -336,12 +447,71 @@
         return false;
     };
 
+    /**
+     * The player crossed into the map under or over this one holding a ladder (Game_Player.arriveThroughLevel), and
+     * some followers had not taken hold of it yet: on the floor up there, or at the foot down here. Each is kept out
+     * of sight in a queue and let onto the ladder at its end (its top going down, its foot going up) once the one
+     * before it in the line is a body length on, so the party comes after the player one by one. They had been stood
+     * over the opening at the floor's height: in the Reactor room they fell down the hole, or took hold of the
+     * ladder at the player's own height (owner, 2026-12-16).
+     */
+    ReactorPhysics.queueLadder = function(player, side) {
+        if (!player || !player._reactorOnLadder || typeof Reactor3D === "undefined" || !Reactor3D.ladderAt || typeof $dataMap === "undefined" || !$dataMap) return 0;
+        if (!Reactor3D.ladderAt($dataMap, player.x, player.y)) return 0;
+        let queued = 0;
+        for (const follower of player.followers ? player.followers()._data || [] : []) {
+            if (!follower || follower._rrOrder || follower._rrHidden || follower._reactorOnLadder) continue;
+            if (follower.isVisible && !follower.isVisible()) continue;
+            follower._rrLadderQueue = { x: player.x, y: player.y, down: side === "below", waited: 0 };
+            queued++;
+        }
+        return queued;
+    };
+    /** The most frames a queued follower waits for its turn before it is let onto the ladder all the same. */
+    ReactorPhysics.LADDER_QUEUE_MAX = 900;
+
+    /** Lets a queued follower onto the ladder when its turn has come. Returns whether it is still queued. */
+    ReactorPhysics.ladderQueueWaits = function(follower) {
+        const queue = follower && follower._rrLadderQueue;
+        if (!queue) return false;
+        const ladder = typeof Reactor3D !== "undefined" && Reactor3D.ladderAt && typeof $dataMap !== "undefined" && $dataMap ? Reactor3D.ladderAt($dataMap, queue.x, queue.y) : null;
+        const end = ladder ? (queue.down ? ladder.top : ladder.bottom) : NaN;
+        const lead = this.leaderOf(follower);
+        queue.waited++;
+        if (ladder && queue.waited < this.LADDER_QUEUE_MAX) {
+            if (lead && lead._rrLadderQueue) return true;
+            const leadAlt = lead ? (Number.isFinite(lead._reactorAlt) ? lead._reactorAlt : Number(lead._reactorGround) || 0) : NaN;
+            if (lead && lead._reactorOnLadder && this.sameLadder(lead.x, lead.y, queue.x, queue.y) && Math.abs(leadAlt - end) < this.LADDER_GAP) return true;
+            const crowded = this.partyMembers().some(other => other !== follower && other._reactorOnLadder && this.sameLadder(other.x, other.y, queue.x, queue.y)
+                && Number.isFinite(other._reactorAlt) && Math.abs(other._reactorAlt - end) < this.LADDER_GAP - 0.05);
+            if (crowded) return true;
+        }
+        follower._rrLadderQueue = null;
+        if (!ladder) { Game_CharacterBase.prototype.locate.call(follower, $gamePlayer.x, $gamePlayer.y); return false; }
+        Game_CharacterBase.prototype.locate.call(follower, queue.x, queue.y);
+        const followers = $gamePlayer.followers && $gamePlayer.followers();
+        if (followers && followers.rrForget) followers.rrForget(follower);
+        follower._reactorAlt = end;
+        follower._reactorVz = 0;
+        follower._reactorPeak = undefined;
+        follower._reactorLeap = false;
+        follower._reactorOnLadder = queue.down;
+        const ground = Reactor3D.groundHeightAt ? Reactor3D.groundHeightAt($dataMap, queue.x + 0.5, queue.y + 0.5, end) : end;
+        follower._reactorGround = Number.isFinite(ground) && ground <= end + 0.6 ? ground : end;
+        if (follower.setDirection) follower.setDirection(ladder.dir);
+        // It comes into sight as one brought up to the line does.
+        if (typeof Game_Followers !== "undefined" && Game_Followers.APPEAR_FRAMES) { follower._rrAppear = Game_Followers.APPEAR_FRAMES; if (follower.setOpacity) follower.setOpacity(0); }
+        return false;
+    };
+
     /** Whether a follower is still on its way up or down a ladder. */
     ReactorPhysics.followerClimbing = function(character) {
         const climb = this.followerLadderTarget(character);
         if (!climb) return false;
         const alt = Number.isFinite(character._reactorAlt) ? character._reactorAlt : climb.ladder.bottom;
-        return Math.abs(alt - climb.target) > 0.05;
+        if (Math.abs(alt - climb.target) > 0.05) return true;
+        // Holding mid-ladder behind another climber on the same ladder: still climbing, never step off into the shaft.
+        return !!(character._reactorOnLadder && climb.sameLadder && alt > climb.ladder.bottom + 0.05 && alt < climb.ladder.top - 0.05);
     };
 
     /** Buoyancy and drag in the water, per frame. */
@@ -497,10 +667,14 @@
     const REST = new WeakMap();
     /** Whether `character` is at rest as `rest` recorded it, at update `tick`. */
     ReactorPhysics.atRest = function(character, rest, tick) {
-        return rest.valid && rest.map === $dataMap && rest.x === character._realX && rest.y === character._realY && rest.tx === character.x && rest.ty === character.y
-            && rest.ground === character._reactorGround && rest.alt === character._reactorAlt && !character._reactorVz
-            && tick >= rest.at && tick - rest.at < this.REST_UPDATES
-            && !character._reactorMantle && !character._reactorGrapple && !character._reactorLeap && !character._reactorSwim && !character._reactorOnLadder
+        if (!rest.valid || rest.map !== $dataMap || rest.x !== character._realX || rest.y !== character._realY
+            || rest.tx !== character.x || rest.ty !== character.y
+            || rest.ground !== character._reactorGround || rest.alt !== character._reactorAlt || character._reactorVz) return false;
+        const staticProp = rest.staticProp && $dataMap && rest.pieces === ($dataMap.reactor3d && $dataMap.reactor3d.pieces)
+            && rest.terrain === ($dataMap.reactor3d && $dataMap.reactor3d.terrain)
+            && rest.elev === ($dataMap.reactor3d && $dataMap.reactor3d.elevation);
+        if (!staticProp && !(tick >= rest.at && tick - rest.at < this.REST_UPDATES)) return false;
+        return !character._reactorMantle && !character._reactorGrapple && !character._reactorLeap && !character._reactorSwim && !character._reactorOnLadder
             && !character._reactorStepDown && character._reactorStepUp === undefined && !character._reactorRisen && !character._reactorRagdoll && !character._reactorClimb
             && !character._reactorJumped && !(character.isJumping && character.isJumping());
     };
@@ -511,15 +685,20 @@
         // the ground past the opening before it left (owner, 2026-12-07). So too while it waits for that map to
         // stand built (`_levelWait`).
         // (And gone into a custom opening to another map, `_openingArrival`, or waiting at one for it, `_openingPending`.)
+        // Queued for a ladder after a crossing (queueLadder): out of sight, nowhere yet.
+        if (character._rrLadderQueue) return;
         if (typeof $gamePlayer !== "undefined" && character === $gamePlayer && (character._levelWait > 0 || character._openingPending || ((character._levelArrival || character._openingArrival) && character.isTransferring()))) return;
         // An event at rest (`atRest`): nothing to work out.
         let rest = null;
         if (this.RESTS && typeof Game_Event !== "undefined" && character instanceof Game_Event) {
             const tick = typeof Graphics !== "undefined" ? Graphics.frameCount : 0;
-            rest = REST.get(character);
+            rest = character._rrPhysRest || REST.get(character);
             const fresh = !rest;
-            if (fresh) REST.set(character, rest = { valid: false, map: null, x: 0, y: 0, tx: 0, ty: 0, ground: 0, alt: 0, at: 0 });
-            else if (this.atRest(character, rest, tick)) return;
+            if (fresh) {
+                rest = { valid: false, map: null, x: 0, y: 0, tx: 0, ty: 0, ground: 0, alt: 0, at: 0, staticProp: false, pieces: null, terrain: null, elev: null };
+                REST.set(character, rest);
+                Object.defineProperty(character, "_rrPhysRest", { value: rest, configurable: true, enumerable: false, writable: true });
+            } else if (this.atRest(character, rest, tick)) return;
             rest.valid = false;
             // A map's events all get their record in its first update: each is put back by its own share, so they do
             // not all come due in the same update for good (the work saved, back as a spike every REST_UPDATES).
@@ -707,6 +886,15 @@
                     rest.valid = true; rest.map = $dataMap;
                     rest.x = character._realX; rest.y = character._realY; rest.tx = character.x; rest.ty = character.y;
                     rest.ground = ground; rest.alt = height;
+                    const propBase = typeof Reactor3D !== "undefined" && Reactor3D.PROP_EVENT_BASE ? Reactor3D.PROP_EVENT_BASE : 10000;
+                    const isStaticProp = (character._eventId || 0) >= propBase && !character._moveType;
+                    rest.staticProp = isStaticProp;
+                    if (isStaticProp && $dataMap) {
+                        const r3 = $dataMap.reactor3d;
+                        rest.pieces = r3 && r3.pieces;
+                        rest.terrain = r3 && r3.terrain;
+                        rest.elev = r3 && r3.elevation;
+                    }
                 }
             }
             vz = 0;
@@ -2053,6 +2241,7 @@
             const free = sceneActive && typeof Input !== "undefined" && this.canMove() && !this.isInVehicle()
                 && typeof $gameMap !== "undefined" && (!$gameMap.isEventRunning() || fightWaits);
             // In the water Dash dives and Jump rises; at the surface Jump leaps out.
+            ReactorPhysics.updateCrouch(this, free);
             const under = free && this._reactorSwim ? ReactorPhysics.steerDive(this, Input.isPressed("shift"), Input.isPressed("jump") && (this._reactorDive || 0) > 0, ReactorPhysics.lookDive(this)) : false;
             if (Input.isTriggered && Input.isTriggered("jump")) {
                 // A press that does not jump says why, once, on the console: "sometimes it will not jump"
@@ -2061,7 +2250,7 @@
                 // to one that hangs over the way on (a roof's eave): taken as the step ends.
                 if (free && !under && !((this._reactorDive || 0) > 0)) {
                     if (this._reactorPush && ReactorPhysics.tryMantle(this, this._reactorPush)) { /* climbing */ }
-                    else if (this.isMoving() && ReactorPhysics.mantleAhead(this, this.x, this.y, this.direction())) this._reactorMantleWish = [this.direction(), ReactorPhysics.mantleAhead(this, this.x, this.y, this.direction())];
+                    else if ((this.isMoving() || this._rrFirstPersonWalking) && ReactorPhysics.mantleAhead(this, this.x, this.y, this.direction())) this._reactorMantleWish = [this.direction(), ReactorPhysics.mantleAhead(this, this.x, this.y, this.direction())];
                     else if (!ReactorPhysics.jump(this)) ReactorPhysics.noteJumpRefused(this);
                 }
                 else ReactorPhysics.noteJumpRefused(this, !sceneActive ? "the scene is busy" : !this.canMove() ? "the player cannot move (a message, a move route, followers gathering)"
@@ -2214,10 +2403,20 @@
                 this._reactorChaseLater = null;
                 // Its leader went up a ledge: it goes up the same way instead of through the wall.
                 if (character && ReactorPhysics.followerMantle(this, character)) return;
-                return _chase.apply(this, arguments);
+                const res = _chase.apply(this, arguments);
+                // At the top of a ladder, if the direct step toward a leader who walked around the opening is blocked
+                // by the open shaft, step off in the ladder's exit direction onto solid ground first.
+                if (this._reactorOnLadder && !this.isMoving() && !this.isMovementSucceeded()
+                    && typeof Reactor3D !== "undefined" && Reactor3D.ladderAt && typeof $dataMap !== "undefined" && $dataMap) {
+                    const lad = Reactor3D.ladderAt($dataMap, this.x, this.y);
+                    if (lad && Number.isFinite(this._reactorAlt) && Math.abs(this._reactorAlt - lad.top) <= 0.15) this.moveStraight(lad.dir);
+                }
+                return res;
             };
             const _followerUpdate = Game_Follower.prototype.update;
             Game_Follower.prototype.update = function() {
+                // Queued for the ladder after a crossing: it waits, out of sight, for its turn.
+                if (this._rrLadderQueue && ReactorPhysics.ladderQueueWaits(this)) return;
                 _followerUpdate.apply(this, arguments);
                 // The leader has taken to a ladder beside this follower: it takes to the ladder too, behind.
                 const leader = ReactorPhysics.leaderOf(this);
@@ -2226,11 +2425,48 @@
                     && typeof Reactor3D !== "undefined" && Reactor3D.ladderAt && typeof $dataMap !== "undefined" && Reactor3D.ladderAt($dataMap, leader.x, leader.y)) {
                     // A climbing leader stays on its cell, so the line would never close up: walk to it, then onto the ladder.
                     // Straight steps only: a follower that came at the ladder diagonally went up it askew.
-                    // The longer way first, then the other, ending square in front of the rungs.
+                    // Check solid walls/props (with _through temporarily off) so followers route around walls flanking a
+                    // ladder alcove instead of marching straight through solid walls.
                     const sx = this.deltaXFrom(leader.x), sy = this.deltaYFrom(leader.y);
                     const alongX = Math.abs(sx) > Math.abs(sy) || (Math.abs(sx) === Math.abs(sy) && sx !== 0);
-                    this.moveStraight(alongX ? (sx > 0 ? 4 : 6) : (sy > 0 ? 8 : 2));
-                    if (!this.isMovementSucceeded() && sx && sy) this.moveStraight(alongX ? (sy > 0 ? 8 : 2) : (sx > 0 ? 4 : 6));
+                    const d1 = alongX ? (sx > 0 ? 4 : 6) : (sy > 0 ? 8 : 2);
+                    const d2 = sx && sy ? (alongX ? (sy > 0 ? 8 : 2) : (sx > 0 ? 4 : 6)) : 0;
+                    const canStep = d => {
+                        if (!d) return false;
+                        if (typeof this.canPass !== "function") return true;
+                        const wasThrough = this._through;
+                        this._through = false;
+                        try {
+                            return this.canPass(this.x, this.y, d) && !ReactorPhysics.walksOff(this, this.x, this.y, d);
+                        } finally {
+                            this._through = wasThrough;
+                        }
+                    };
+                    // Route around walls flanking a ladder alcove with A*, throttling failed retries so a follower
+                    // waiting behind another climber or blocked by an opening never hammers A* every frame.
+                    const dist = Math.abs(sx) + Math.abs(sy);
+                    if (this._rrLadderRouteWait > 0) this._rrLadderRouteWait--;
+                    if (dist > 1 && typeof this.findDirectionTo === "function") {
+                        if (!(this._rrLadderRouteWait > 0)) {
+                            const wasThrough = this._through;
+                            this._through = false;
+                            let routed = 0;
+                            try { routed = this.findDirectionTo(leader.x, leader.y); } finally { this._through = wasThrough; }
+                            if (routed && canStep(routed)) {
+                                this.moveStraight(routed);
+                                this._rrLadderRouteWait = this.isMovementSucceeded() ? 0 : 12;
+                            } else {
+                                this._rrLadderRouteWait = 12;
+                            }
+                        }
+                    } else if (canStep(d1)) {
+                        this.moveStraight(d1);
+                        if (!this.isMovementSucceeded() && d2 && canStep(d2)) this.moveStraight(d2);
+                        if (this.isMovementSucceeded()) this._rrLadderRouteWait = 0;
+                    } else if (d2 && canStep(d2)) {
+                        this.moveStraight(d2);
+                        if (this.isMovementSucceeded()) this._rrLadderRouteWait = 0;
+                    }
                     this._reactorChaseLater = null;
                 }
                 const lead = this._reactorChaseLater ? leader : null;
@@ -2240,17 +2476,21 @@
                 }
             };
         }
-        // A swimmer is slower and never dashes.
+        // A swimmer is slower and never dashes; so is a crouched player, at the project's crouched speed (a speed step
+        // is a doubling: 50% is one step down).
         const _realMoveSpeed = Game_CharacterBase.prototype.realMoveSpeed;
         Game_CharacterBase.prototype.realMoveSpeed = function() {
             const speed = _realMoveSpeed.apply(this, arguments);
             // Followers copy the player's speed, which already has it.
             const follower = typeof Game_Follower !== "undefined" && this instanceof Game_Follower;
-            return this._reactorSwim && !follower ? Math.max(1, speed - 1) : speed;
+            if (follower) return speed;
+            if (this._reactorSwim) return Math.max(1, speed - 1);
+            if (this._rrCrouch) return Math.max(1, speed + Math.log2(ReactorPhysics.settings().crouchSpeed / 100));
+            return speed;
         };
         const _isDashing = Game_Player.prototype.isDashing;
         Game_Player.prototype.isDashing = function() {
-            return !this._reactorSwim && _isDashing.apply(this, arguments);
+            return !this._reactorSwim && !this._rrCrouch && _isDashing.apply(this, arguments);
         };
         // A character a jump carries is not stopped by what it is over; one that walked off an edge takes no step until it is down.
         const _isMapPassable = Game_CharacterBase.prototype.isMapPassable;
@@ -2265,6 +2505,12 @@
                 if (this._reactorLadderSide) {
                     const held = Number.isFinite(this._reactorAlt) ? this._reactorAlt : 0;
                     return !(Reactor3D.groundHeightAt($dataMap, x2 + 0.5, y2 + 0.5, held) > held + Reactor3D.TERRAIN_SLOPE_LIMIT);
+                }
+                // A follower on a ladder never steps sideways off into an open shaft / sheer drop.
+                if (typeof Game_Follower !== "undefined" && this instanceof Game_Follower && !ReactorPhysics.sameLadder(x, y, x2, y2)) {
+                    const held = Number.isFinite(this._reactorAlt) ? this._reactorAlt : 0;
+                    const land = Reactor3D.groundHeightAt($dataMap, x2 + 0.5, y2 + 0.5, held);
+                    if (!Number.isFinite(land) || held - land > 1.5) return false;
                 }
                 return !Reactor3D.terrainBlocks($dataMap, x, y, x2, y2, this._reactorAlt);
             }

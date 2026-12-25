@@ -24,13 +24,21 @@
     const AXES = ['u', 'y', 'v'];
     const COLOURS = { u: 0xff5c5c, y: 0x3ddc84, v: 0x5ca8ff };
 
-    function create(THREE, scene, reach) {
-        const length = Math.max(1.5, Math.min(8, reach * 0.5 + 1));
+    function gizmoLength(reach, opts) {
+        const minLen = opts && Number.isFinite(opts.minLength) ? opts.minLength : 1.5;
+        const maxLen = opts && Number.isFinite(opts.maxLength) ? opts.maxLength : 8;
+        const scale = opts && Number.isFinite(opts.scale) ? opts.scale : 0.5;
+        const pad = opts && Number.isFinite(opts.pad) ? opts.pad : 1;
+        return Math.max(minLen, Math.min(maxLen, reach * scale + pad));
+    }
+
+    function create(THREE, scene, reach, opts) {
+        const length = gizmoLength(reach, opts);
         const arrows = root.RRAxisArrows3D.create(THREE, length, 'shape-arrows');
         const rings = root.RRPoseRings3D.create(THREE, length * 0.8, 'shape-rings');
         const cubes = { root: new THREE.Group() };
         for (const axis of AXES) {
-            const mesh = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshBasicMaterial({ color: COLOURS[axis], depthTest: false, transparent: true, opacity: 0.9 }));
+            const mesh = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshBasicMaterial({ color: COLOURS[axis], depthTest: false, transparent: true, opacity: 0.9, fog: false }));
             mesh.renderOrder = 8;
             mesh.userData.axis = axis;
             cubes.root.add(mesh);
@@ -49,8 +57,8 @@
     }
 
     /** Whether the handles were made for a shape of this reach; else remake them. */
-    function fits(g, reach) {
-        const length = Math.max(1.5, Math.min(8, reach * 0.5 + 1));
+    function fits(g, reach, opts) {
+        const length = gizmoLength(reach, opts);
         return !!g && Math.abs(g.length - length) <= length * 0.3;
     }
 

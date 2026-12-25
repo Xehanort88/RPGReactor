@@ -1,6 +1,6 @@
 {
   "name": "rpg-reactor",
-  "version": "0.99.8.4",
+  "version": "0.99.8.7",
   "private": true,
   "description": "An open-source, cross-platform RPG game editor and engine built on PixiJS 8 and Three.js, compatible with RPG Maker MV/MZ projects",
   "main": "index.html",
@@ -11,6 +11,7 @@
     "test:all": "node tests/run-tier.cjs all",
     "test:fast": "node tests/run-tier.cjs fast",
     "test:changed": "node tests/run-tier.cjs changed",
+    "test:diff": "node tests/run-tier.cjs diff",
     "test:whole": "node tests/run-tier.cjs whole",
     "test:heavy": "node tests/run-tier.cjs heavy",
     "smoke:web": "node tests/smoke/web-editor-persistence.cjs",
@@ -54,7 +55,7 @@
     "pixi.js": "8.22.0",
     "pngjs": "^7.0.0",
     "steamworks.js": "0.4.0",
-    "three": "0.187.0"
+    "three": "0.188.0"
   },
   "keywords": [
     "rpg",

@@ -5115,6 +5115,17 @@
             }
             if (this.startFadeIn) this.startFadeIn(this.fadeSpeed(), false);
         }
+        if (!ReactorUI.isPreview() && typeof ReactorCommonEventHooks !== "undefined") {
+            if (this._role === "menu") {
+                const prevClass = typeof SceneManager !== "undefined" ? SceneManager._previousClass : null;
+                const fromSubMenu = !!(prevClass && (prevClass === Scene_MenuBase || (prevClass.prototype && prevClass.prototype instanceof Scene_MenuBase)));
+                if (!fromSubMenu) ReactorCommonEventHooks.run("openMainMenu", { scene: this });
+            } else if (this._role === "save") {
+                ReactorCommonEventHooks.run("openSaveMenu", { scene: this });
+            } else if (this._role === "shop") {
+                ReactorCommonEventHooks.run("openShop", { scene: this });
+            }
+        }
     };
 
     Scene_ReactorUI.prototype.terminate = function() {
@@ -6161,6 +6172,9 @@
         }
         Promise.resolve(operation).then(() => {
             if (type === "saveSlot") {
+                if (typeof ReactorCommonEventHooks !== "undefined") {
+                    ReactorCommonEventHooks.run("onSave", { scene: this, savefileId: id });
+                }
                 SoundManager.playSave();
                 this.beginCloseTransition(() => this.popScene());
             } else {
@@ -9700,6 +9714,7 @@
             // A capture can open Scene_Battle; the stock start that installs the gate is skipped.
             if (typeof Game_Battler === "function") Game_Battler.installBuffRateGate();
             if (typeof Game_Battler === "function") Game_Battler.installSlipElementShim();
+            if (typeof Game_Battler === "function") Game_Battler.installAutoTriggerTagFirst();
             SoundManager.preloadImportantSounds();
             if (ReactorUI.beginCapture(request)) {
                 this.resizeScreen();

@@ -74,10 +74,10 @@
         skill: ['skill', 'special', 'throw', 'cast', 'attack', 'fight'],
         item: ['item', 'use', 'drink', 'wave'],
         victory: ['victory', 'cheer', 'celebrate', 'armsUp', 'wave'],
-        weak: ['weak', 'dying', 'tired', 'kneel', 'crouch'],
-        abnormal: ['dizzy', 'abnormal', 'stagger', 'crouch', 'kneel'],
-        sleep: ['sleep', 'lieSide', 'lieBack', 'lieDown'],
-        dead: ['death', 'dead', 'ko', 'lieBack', 'lieSide', 'lieDown'],
+        weak: ['weak', 'dying', 'tired', 'kneel', 'crouch', 'down'],
+        abnormal: ['dizzy', 'abnormal', 'stagger', 'crouch', 'kneel', 'down'],
+        sleep: ['sleep', 'lieSide', 'lieBack', 'lieDown', 'down'],
+        dead: ['death', 'dead', 'ko', 'down', 'lieBack', 'lieSide', 'lieDown'],
         jump: ['jump', 'fly', 'pounce', 'rear'],
         kneel: ['kneel', 'crouch']
     };
@@ -958,7 +958,12 @@
         const bone = name => view.bones.find(b => b.name === name);
         const apply = (id, t) => {
             view.mixer.stopAllAction();
-            for (const b of view.bones) { b.position.copy(b.userData.rest.p); b.quaternion.identity(); }
+            for (const b of view.bones) {
+                b.position.copy(b.userData.rest.p);
+                if (b.userData.rest.q) b.quaternion.copy(b.userData.rest.q);
+                else b.quaternion.identity();
+                if (b.userData.rest.s) b.scale.copy(b.userData.rest.s);
+            }
             const action = builder._poseAction(id);
             if (!action) { view.action = null; view.poseMeta = null; view.group.position.y = 0; view.group.updateMatrixWorld(true); return; }
             action.reset(); action.play();
@@ -990,7 +995,9 @@
         const marksOf = id => {
             if (steps.has(id)) return steps.get(id);
             const left = bone('LeftFoot'), right = bone('RightFoot'), hands = [bone('LeftHand'), bone('RightHand')].filter(Boolean);
-            const found = { stepA: 0, pass: 0.25, stepB: 0.5, key: 0.5, overhead: -1 };
+            const found = (view.plan === 'assembly' && !(left && right))
+                ? { stepA: 0.25, pass: 0, stepB: 0.75, key: 0.5, overhead: -1 }
+                : { stepA: 0, pass: 0.25, stepB: 0.5, key: 0.5, overhead: -1 };
             const yaw = view.group.rotation.y;
             view.group.rotation.y = 0;
             // Hands held overhead stop at the brow: the frame keeps the head's height.
@@ -1241,6 +1248,10 @@
     /** The pose list available for the character's active body plan and species. */
     function posesFor(builder, view) {
         const defs = view && view.boneDefs;
+        if (view && view.plan === 'assembly') {
+            const clips = (builder && builder._result && builder._result.clips) || [];
+            return clips.map(c => ({ id: String(c.name || '').toLowerCase(), label: c.name }));
+        }
         if (view && view.plan === 'slime') return (root.RRSlimeBody && root.RRSlimeBody.POSES) || [];
         if (view && view.plan === 'quadruped') {
             const C = root.RRCreatureBody;
@@ -1274,7 +1285,7 @@
         const cel = settings.look === 'cel' && settings.layout !== 'face';
         const k = Math.max(2, Math.min(6, Math.floor(512 / size)));
         const renderer = view.renderer, canvas = renderer.domElement;
-        const saved = { ratio: renderer.getPixelRatio(), size: renderer.getSize(new THREE.Vector2()), action: view.action, yaw: view.group.rotation.y, floor: view.floor.visible, blob: view.blob.visible, merRock: view.merRock ? view.merRock.visible : null, expression: builder.expression || 'neutral', visibility: canvas.style.visibility, clear: renderer.getClearAlpha() };
+        const saved = { ratio: renderer.getPixelRatio(), size: renderer.getSize(new THREE.Vector2()), action: view.action, yaw: view.group.rotation.y, floor: view.floor.visible, blob: view.blob.visible, merRock: view.merRock ? view.merRock.visible : null, wall2: view.wall2 ? view.wall2.visible : null, expression: builder.expression || 'neutral', visibility: canvas.style.visibility, clear: renderer.getClearAlpha() };
         cancelAnimationFrame(view.loop); view.loop = 0;
         cancelAnimationFrame(view.frame); view.frame = 0;
         builder._sheetExporting.drawing = true;
@@ -1294,6 +1305,7 @@
         const inside = l.id === 'face' ? headInside(builder, view, renderer, THREE) : null;
         view.floor.visible = false; view.blob.visible = false;
         if (view.merRock) view.merRock.visible = false;
+        if (view.wall2) view.wall2.visible = false;
         const pose = poser(builder);
         const upperBones = view.bones.filter(b => /^(Spine1|Spine2|Neck|Head|(Left|Right)(Shoulder|Arm|ForeArm|Hand))/.test(b.name));
         const posed = c => {
@@ -1392,6 +1404,7 @@
             }
             view.floor.visible = saved.floor; view.blob.visible = saved.blob;
             if (view.merRock && saved.merRock !== null) view.merRock.visible = saved.merRock;
+            if (view.wall2 && saved.wall2 !== null) view.wall2.visible = saved.wall2;
             view.group.rotation.y = saved.yaw;
             view.mixer.stopAllAction();
             view.action = restore ? null : saved.action;
@@ -1619,8 +1632,11 @@
         const note = text => { el.querySelector('[data-v="status"]').textContent = text; };
 
         const draw = () => {
+            const hasHead = !builder.isAssembly || !!(builder._view && builder._view.bones && builder._view.bones.some(b => b.name === 'Head'));
+            const availLayouts = hasHead ? LAYOUTS : LAYOUTS.filter(o => o.id !== 'face');
+            if (!availLayouts.some(o => o.id === state.layout)) state.layout = availLayouts[0].id;
             const l = layout(state.layout), face = l.id === 'face', exprs = expressionList();
-            const name = safeName(builder.name) || t('Villager');
+            const name = safeName(builder.name) || t(builder.isAssembly ? 'Custom Assembly' : 'Villager');
             const presets = facePresets();
             const frames = framesOf(l.id, state.frames), anim = faceAnimOf(state), cols = face ? l.columns * anim.frames : columnsOf(l.id, frames), file = fileName(l.id, name, frames, state);
             const presetOptions = presets.map(p => `<option value="${p.id}"${p.id === state.preset ? ' selected' : ''}>${esc(t(p.label))}</option>`).join('');
@@ -1628,7 +1644,7 @@
             const keep = panel.scrollTop;
             panel.innerHTML = `
                 <div class="lit-section rr-c3d-card-sec rr-c3d-sheet-sec"><div class="lit-section-header rr-c3d-sechead rr-c3d-sheet-head"><span class="r3d-sec-title">${esc(t('Sprite sheet'))}</span><button class="rr-btn-chip" data-x="close" title="${esc(t('Back to the 3D model'))}">◂ ${esc(t('3D model'))}</button></div><div class="lit-section-body rr-c3d-secbody">
-                <label class="rr-c3d-row rr-c3d-choice"><span class="rr-c3d-label">${esc(t('Sheet'))}</span><select class="rr-select" data-x="layout">${LAYOUTS.map(o => `<option value="${o.id}"${o.id === l.id ? ' selected' : ''}>${esc(t(o.label))}</option>`).join('')}</select></label>
+                <label class="rr-c3d-row rr-c3d-choice"><span class="rr-c3d-label">${esc(t('Sheet'))}</span><select class="rr-select" data-x="layout">${availLayouts.map(o => `<option value="${o.id}"${o.id === l.id ? ' selected' : ''}>${esc(t(o.label))}</option>`).join('')}</select></label>
                 <label class="rr-c3d-row"><span class="rr-c3d-label">${esc(t('Frame size'))}</span><input type="number" class="rr-input" data-x="frame" min="16" max="512" step="1" value="${state.frame}"><span class="rr-c3d-value">${cols * state.frame} × ${l.rows * state.frame}</span></label>
                 <div class="rr-c3d-row rr-c3d-export-sizes"><span class="rr-c3d-label"></span><span>${QUICK_SIZES.map(n => `<button class="rr-btn-chip${n === state.frame ? ' is-active' : ''}" data-x="size" data-n="${n}">${n}</button>`).join('')}</span></div>
                 ${l.id === '8d' || l.id === 'mz' ? `<label class="rr-c3d-row rr-c3d-choice"><span class="rr-c3d-label">${esc(t('Frames'))}</span><select class="rr-select" data-x="frames">${FRAME_CHOICES.map(n => `<option value="${n}"${n === frames ? ' selected' : ''}>${esc(n === 3 ? t('3 (RPG Maker MZ)') : String(n))}</option>`).join('')}</select></label>` : ''}
@@ -1661,7 +1677,7 @@
                 <img class="rr-c3d-export-preview" data-x="sheet" alt="" hidden>
                 <div class="rr-c3d-export-status" aria-live="polite"></div>
                 </div></div>
-                <div class="rr-c3d-export-foot"><button class="rr-btn-chip rr-c3d-export-go" data-x="export">${esc(t('Export to the project'))}</button></div>`;
+                <div class="rr-c3d-export-foot"><button class="rr-btn-chip rr-c3d-export-go" data-x="export">${esc(t('Export to the project'))}</button><button class="rr-btn-chip rr-forge-save-to rr-c3d-export-to" data-x="export-to" aria-label="${esc(t('Export To Folder…'))}" title="${esc(t('Export To Folder…') + ' · ' + t('Write the sprite sheet into a folder you choose, outside the project too'))}"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="display:block"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M12 10v6"/><path d="M9 13l3 3 3-3"/></svg></button></div>`;
             for (const fill of panel.querySelectorAll('input[type="range"]')) fill.style.setProperty('--rr-fill', ((fill.value - fill.min) / (fill.max - fill.min) * 100) + '%');
             panel.scrollTop = keep;
             for (const b of el.querySelectorAll('[data-v="frames"], [data-v="sheet"]')) b.classList.toggle('is-active', b.dataset.v === state.stage);
@@ -1728,7 +1744,7 @@
                 g.drawImage(live.picture, (strip.col + at) * f, strip.row * f, f, f, 0, 0, f, f);
             }
         };
-        const idle = () => { const P = builder._painter; return !!(builder._result && builder._view && !builder._pending && !builder._rebuildOwed && !(builder._liveJob && builder._liveJob.busy) && !(P && (P.busy || P.next)) && !builder._settle && !builder._sheetExporting); };
+        const idle = () => { const P = builder._painter; return !!(builder._result && builder._view && !builder._pending && !builder._rebuildOwed && !(builder._liveJob && builder._liveJob.busy) && !(P && (P.busy || P.next)) && !(typeof builder._settle === 'number' && builder._settle) && !builder._sheetExporting); };
         const tick = async () => {
             if (!el.isConnected) { clearInterval(live.timer); return; }
             if (live.busy || live.exporting || panel.dataset.busy) return;
@@ -1842,13 +1858,24 @@
             else if (b.dataset.x === 'size') { state.frame = Number(b.dataset.n); draw(); }
             else if (b.dataset.x === 'bgcolor' && root.RRColorPopover) {
                 root.RRColorPopover.open(b, { value: state.background || '#3a3f4b', onInput: hex => { state.background = hex; b.style.setProperty('--rr-c3d-swatch', hex); }, onChange: hex => { state.background = hex; b.style.setProperty('--rr-c3d-swatch', hex); b.title = hex; } });
-            } else if (b.dataset.x === 'export' && !live.exporting && !panel.dataset.busy) {
-                live.exporting = true;
-                try {
-                    // The picture being drawn is let finish; the sheet saved is drawn from the settings as they stand.
-                    for (let i = 0; i < 400 && live.busy; i++) await new Promise(done => setTimeout(done, 50));
-                    if (el.isConnected && !panel.dataset.busy) await exportNow(builder, panel, state, preview);
-                } finally { live.exporting = false; }
+            } else if ((b.dataset.x === 'export' || b.dataset.x === 'export-to') && !live.exporting && !panel.dataset.busy) {
+                const runExport = async outside => {
+                    if (live.exporting || panel.dataset.busy) return;
+                    live.exporting = true;
+                    try {
+                        // The picture being drawn is let finish; the sheet saved is drawn from the settings as they stand.
+                        for (let i = 0; i < 400 && live.busy; i++) await new Promise(done => setTimeout(done, 50));
+                        if (el.isConnected && !panel.dataset.busy) await exportNow(builder, panel, state, preview, outside || null);
+                    } finally { live.exporting = false; }
+                };
+                if (b.dataset.x === 'export-to') {
+                    root.RRForgeSaveAs?.folder(builder._lastExportDir || null, chosen => {
+                        builder._lastExportDir = chosen;
+                        runExport(chosen);
+                    });
+                } else {
+                    await runExport(null);
+                }
             }
         });
         draw();
@@ -1863,17 +1890,18 @@
         return Number.isInteger(n) && n >= 16 && n <= 512 ? n : 144;
     }
 
-    /** The sheet drawn and saved. */
-    async function exportNow(builder, panel, state, preview) {
+    /** The sheet drawn and saved, to the project or (`outside`) to a chosen folder. */
+    async function exportNow(builder, panel, state, preview, outside = null) {
         const t = (text, params) => builder._t(text, params);
         const project = builder._project && builder._project();
         const rootElement = builder.root, view = builder._view;
         const current = () => builder.root === rootElement && builder._view === view && builder._project?.()?.path === project?.path;
         const status = panel.querySelector('.rr-c3d-export-status');
-        if (!project || panel.dataset.busy) return;
-        const bar = panel.querySelector('.rr-c3d-export-progress'), go = panel.querySelector('.rr-c3d-export-go');
+        if ((!project && !outside) || panel.dataset.busy) return;
+        const bar = panel.querySelector('.rr-c3d-export-progress'), go = panel.querySelector('.rr-c3d-export-go'), goTo = panel.querySelector('.rr-c3d-export-to');
         panel.dataset.busy = '1';
         if (go) go.disabled = true;
+        if (goTo) goTo.disabled = true;
         try {
             let name = safeName(builder.name);
             if (!name) {
@@ -1885,8 +1913,10 @@
             }
             const fs = require('fs'), path = require('path'), l = layout(state.layout);
             const frames = framesOf(l.id, state.frames);
-            const file = path.join(project.path, 'img', l.folder, fileName(l.id, name, frames, state));
-            if (fs.existsSync(file) && !await root.RRDialog.confirm(t('Replace {file}?', { file: 'img/' + l.folder + '/' + path.basename(file) }), { title: t('Export Sprite Sheet'), ok: t('Replace'), danger: true })) return;
+            const targetName = fileName(l.id, name, frames, state);
+            const file = outside ? path.join(outside, targetName) : path.join(project.path, 'img', l.folder, targetName);
+            const label = outside ? targetName : ('img/' + l.folder + '/' + targetName);
+            if (fs.existsSync(file) && !await root.RRDialog.confirm(t('Replace {file}?', { file: label }), { title: t('Export Sprite Sheet'), ok: t('Replace'), danger: true })) return;
             if (!current()) return;
             builder.root.classList.add('is-exporting');
             if (bar) bar.hidden = false;
@@ -1902,7 +1932,9 @@
             fs.mkdirSync(path.dirname(file), { recursive: true });
             atomic(fs, file, png);
             await root.RPGReactorHost?.flush?.();
-            status.textContent = t('Saved img/{folder}/{file} ({s} s).', { folder: l.folder, file: path.basename(file), s: seconds });
+            status.textContent = outside
+                ? t('Saved {file} ({s} s).', { file: `${targetName} → ${outside}`, s: seconds })
+                : t('Saved img/{folder}/{file} ({s} s).', { folder: l.folder, file: targetName, s: seconds });
             status.dataset.kind = 'ok';
             const img = preview(panel);
             // (The picture before this one is let go: each was kept for as long as the editor ran.)
@@ -1919,6 +1951,7 @@
             rootElement.classList.remove('is-exporting');
             if (bar) bar.hidden = true;
             if (go) go.disabled = false;
+            if (goTo) goTo.disabled = false;
         }
     }
 

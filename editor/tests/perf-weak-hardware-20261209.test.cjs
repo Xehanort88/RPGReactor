@@ -261,7 +261,7 @@ test('LayeredPieces exposes syncDetail, dispose, flat Float32Array uniforms, and
 test('Weak-tier terrain, rock, and LOD switches have expected defaults', () => {
     assert.equal(R.ChunkedGround.enabled, true);
     assert.equal(R.ChunkedGround.WEAK_STEP, 1);
-    assert.equal(R.WEAK_ROCK_STEP, 1.0);
+    assert.equal(R.WEAK_ROCK_STEP, 0);
     assert.equal(R.GeometryDetail.WEAK_MIN_INDICES, 9000);
     assert.equal(R.GeometryDetail.WEAK_SKINNED_MIN_INDICES, 9000);
     assert.equal(R.CoveredFloor.OPAQUE_FLOOR_MATERIAL, true);
@@ -689,6 +689,277 @@ test('20261210.7 Low-preset static+blob shadows and weak-GPU static cube-map / s
     } finally {
         S.staticOnly = savedStaticOnly;
         S._active = savedActive;
+        S._held = savedHeld;
         S.held = savedHeld;
     }
+});
+
+test('20261215.1 gameplay regression guards: no propEvery animation freeze, no white wall flash, no foliage early return, and _sceneSig replacement detection', () => {
+    // 1. Foliage vertex shader must not early-return inside #include <begin_vertex>, which left varyings uninitialized and stretched barrier triangles
+    const folMat = R.foliageMaterial({ kind: 'flowers', colour: '#44aa44', tip: '#88dd88' });
+    const folShader = {
+        uniforms: {},
+        vertexShader: '#include <common>\nvoid main() {\n#include <begin_vertex>\n}',
+        fragmentShader: '#include <common>\nvoid main() {\n#include <color_fragment>\n}'
+    };
+    folMat.onBeforeCompile(folShader);
+    const mainBody = folShader.vertexShader.split('void main()')[1] || '';
+    assert.ok(!/gl_Position\s*=\s*vec4\(2\.0/.test(mainBody), 'foliage vertex main() must not write early clip-out gl_Position');
+    assert.ok(!/\breturn\s*;/.test(mainBody), 'foliage vertex main() must not early-return before varyings initialize');
+
+    // 2. Party characters must never be throttled by IDLE_ANIM_STRIDE even at Q.c >= 5
+    const Q = R.Quality;
+    const savedC = Q.c, savedFrame = global.Graphics ? global.Graphics.frameCount : undefined;
+    const hadGraphics = 'Graphics' in global;
+    const savedPlayer = global.$gamePlayer;
+    const hadPlayer = '$gamePlayer' in global;
+    const savedParty = R.partyCharacter;
+    try {
+        Q.c = 5;
+        const player = { isMoving: () => false };
+        const follower = { isMoving: () => false, _isFollower: true };
+        const npc = { isMoving: () => false };
+        global.$gamePlayer = player;
+        R.partyCharacter = c => c === player || !!(c && c._isFollower);
+        const cam = new THREE.PerspectiveCamera(60, 1, 0.1, 200);
+        cam.position.set(0, 2, 4);
+        cam.lookAt(0, 1, 0);
+        cam.updateMatrixWorld(true);
+        cam.updateProjectionMatrix();
+        const obj = new THREE.Group();
+        obj.userData = { glbSize: { x: 1, y: 2, z: 1 } };
+
+        let followerSamples = 0, npcSamples = 0;
+        const followerHolder = { stillNow: true, posedOnce: false };
+        const npcHolder = { stillNow: true, posedOnce: false };
+        for (let f = 1; f <= 12; f++) {
+            global.Graphics = { frameCount: f };
+            if (R.animationDue(followerHolder, follower, obj, cam)) followerSamples++;
+            if (R.animationDue(npcHolder, npc, obj, cam)) npcSamples++;
+        }
+        assert.equal(followerSamples, 6, 'party follower keeps Q.partyStride()=2 (never throttled to IDLE_ANIM_STRIDE=4) when standing still at Q.c=5');
+        assert.equal(npcSamples, 3, 'standing-still non-party NPC uses IDLE_ANIM_STRIDE=4 at Q.c=5');
+    } finally {
+        Q.c = savedC;
+        R.partyCharacter = savedParty;
+        if (hadGraphics) global.Graphics.frameCount = savedFrame; else delete global.Graphics;
+        if (hadPlayer) global.$gamePlayer = savedPlayer; else delete global.$gamePlayer;
+    }
+
+    // 3. _rrPropSkip in syncCharacterModels must NEVER skip animated models (holder.rules / holder.effects) or moving NPCs at propEvery = 2 (c4) or 3 (c5)
+    const modelsSrc = readRuntime('reactor_3d_models.js');
+    assert.match(modelsSrc, /!\(kept\.holder\.rules && kept\.holder\.rules\.length\) && !\(kept\.holder\.effects && kept\.holder\.effects\.length\)/,
+        '_rrPropSkip excludes models with animation rules or effects so gcd(propEvery, animationStride) > 1 never freezes animations');
+    assert.match(modelsSrc, /!\(character\.isMoving && character\.isMoving\(\)\)/,
+        '_rrPropSkip never skips moving characters');
+
+    // 4. materialTexture marks loading Bitmaps with rrPending so streamed wall chunks wait in ShaderWarmup instead of flashing solid white 0xffffff
+    const W = R.ShaderWarmup;
+    const fakeScene = { _textures: [], _materialTextures: {} };
+    let ready = false;
+    const listeners = [];
+    const fakeImg = { width: 64, height: 64, complete: true };
+    const fakeBitmap = {
+        isReady: () => ready,
+        isError: () => false,
+        addLoadListener: fn => listeners.push(fn),
+        get canvas() { return ready ? fakeImg : null; }
+    };
+    const tex = R.MapScene.prototype.materialTexture.call(fakeScene, 'brick_wall', () => fakeBitmap);
+    assert.ok(tex && tex.userData.rrPending === true, 'unloaded materialTexture sets rrPending = true');
+    const texProps = new WeakMap();
+    const fakeRenderer = {
+        properties: { get(obj) { let p = texProps.get(obj); if (!p) texProps.set(obj, p = {}); return p; } },
+        initTexture(t) { this.properties.get(t).__webglInit = true; this.properties.get(t).__version = t.version; }
+    };
+    const wallMat = new THREE.MeshBasicMaterial({ map: tex, color: 0xffffff });
+    assert.equal(W.picturesReady(fakeRenderer, wallMat), false, 'ShaderWarmup holds wall mesh while Bitmap is still loading off disk');
+    ready = true;
+    for (const fn of listeners) fn();
+    assert.equal(tex.userData.rrPending, undefined, 'fill() clears rrPending once Bitmap finishes loading');
+    assert.equal(W.picturesReady(fakeRenderer, wallMat), false, 'ShaderWarmup queues newly loaded texture for GPU upload before showing');
+    W.pump(fakeRenderer);
+    assert.equal(W.picturesReady(fakeRenderer, wallMat), true, 'ShaderWarmup releases wall mesh once texture image is uploaded to GPU');
+
+    // 5. ShaderWarmup._sceneSig detects 1-for-1 mesh replacements, DrawBatches._buildGen increments, and character-models child swaps
+    const scene = new THREE.Scene();
+    const pieces = new THREE.Group();
+    pieces.name = 'pieces';
+    const m1 = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial());
+    pieces.add(m1);
+    const chars = new THREE.Group();
+    chars.name = 'character-models';
+    const holderGroup = new THREE.Group();
+    chars.add(holderGroup);
+    scene.add(pieces);
+    scene.add(chars);
+
+    const sig0 = W._sceneSig(scene, 0);
+    const m2 = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial());
+    pieces.remove(m1);
+    pieces.add(m2);
+    const sig1 = W._sceneSig(scene, 0);
+    assert.notEqual(sig1, sig0, '1-for-1 child mesh replacement in a group changes _sceneSig');
+
+    const bodyA = new THREE.Group();
+    holderGroup.add(bodyA);
+    const sig2 = W._sceneSig(scene, 0);
+    assert.notEqual(sig2, sig1, 'async GLB load into visible character holder changes _sceneSig');
+
+    const bodyB = new THREE.Group();
+    holderGroup.remove(bodyA);
+    holderGroup.add(bodyB);
+    const sig3 = W._sceneSig(scene, 0);
+    assert.notEqual(sig3, sig2, '1-for-1 character model swap inside visible holder changes _sceneSig');
+
+    R.DrawBatches._buildGen = ((R.DrawBatches._buildGen || 0) + 1) | 0;
+    const sig4 = W._sceneSig(scene, 0);
+    assert.notEqual(sig4, sig3, 'DrawBatches._buildGen increment changes _sceneSig');
+});
+
+test('readGlbClips parses LINEAR, STEP, and CUBICSPLINE tracks without dropping linear clips', () => {
+    // Regression test for Elija.glb linear Walk/Run clips dropped when `picked` was block-scoped inside CUBICSPLINE.
+    const times = new Float32Array([0, 0.5]);
+    const linRot = new Float32Array([0, 0, 0, 1, 0, 0.7071, 0, 0.7071]);
+    const cubicPos = new Float32Array([
+        0, 0, 0,  1, 2, 3,  0, 0, 0,
+        0, 0, 0,  4, 5, 6,  0, 0, 0
+    ]);
+    const totalBytes = times.byteLength + linRot.byteLength + cubicPos.byteLength;
+    const bin = new Uint8Array(totalBytes);
+    let off = 0;
+    bin.set(new Uint8Array(times.buffer), off); const offTimes = off; off += times.byteLength;
+    bin.set(new Uint8Array(linRot.buffer), off); const offLin = off; off += linRot.byteLength;
+    bin.set(new Uint8Array(cubicPos.buffer), off); const offCubic = off;
+    const json = {
+        bufferViews: [
+            { buffer: 0, byteOffset: offTimes, byteLength: times.byteLength },
+            { buffer: 0, byteOffset: offLin, byteLength: linRot.byteLength },
+            { buffer: 0, byteOffset: offCubic, byteLength: cubicPos.byteLength }
+        ],
+        accessors: [
+            { bufferView: 0, componentType: 5126, count: 2, type: 'SCALAR' },
+            { bufferView: 1, componentType: 5126, count: 2, type: 'VEC4' },
+            { bufferView: 2, componentType: 5126, count: 6, type: 'VEC3' }
+        ],
+        animations: [
+            {
+                name: 'Walk',
+                samplers: [{ input: 0, output: 1, interpolation: 'LINEAR' }],
+                channels: [{ sampler: 0, target: { node: 0, path: 'rotation' } }]
+            },
+            {
+                name: 'Hop',
+                samplers: [{ input: 0, output: 2, interpolation: 'CUBICSPLINE' }],
+                channels: [{ sampler: 0, target: { node: 0, path: 'translation' } }]
+            }
+        ]
+    };
+    const clips = R.readGlbClips(json, bin, [{ name: 'LeftUpLeg' }]);
+    assert.equal(clips.length, 2, 'both LINEAR and CUBICSPLINE clips are returned');
+    assert.equal(clips[0].name, 'Walk');
+    assert.equal(clips[0].tracks.length, 1);
+    assert.equal(clips[0].tracks[0].name, 'LeftUpLeg.quaternion');
+    assert.equal(clips[0].tracks[0].values.length, 8);
+    assert.equal(clips[1].name, 'Hop');
+    assert.equal(clips[1].tracks.length, 1);
+    assert.equal(clips[1].tracks[0].name, 'LeftUpLeg.position');
+    assert.deepEqual(Array.from(clips[1].tracks[0].values), [1, 2, 3, 4, 5, 6]);
+    assert.equal(R.HalfHaze.WEAK_REUSE_EVERY, undefined, 'HalfHaze does not skip redraws with autoClear active');
+});
+
+test('20261216.6 regression guards: custom opening matrix, pooled Effekseer target texture, and VSync GpuPace', () => {
+    const surroundSrc = readRuntime('reactor_3d_surround.js');
+    const effectsSrc = readRuntime('reactor_3d_effects.js');
+    const coreSrc = readRuntime('reactor_core.js');
+    // 1. Custom openings compute their transform matrix on build and never freeze at identity before updateMatrix.
+    assert.match(surroundSrc, /mesh\.rotation\.set\(at\.rx,\s*at\.ry,\s*0,\s*"YXZ"\);\s*mesh\.updateMatrix\(\);/);
+    assert.doesNotMatch(surroundSrc, /if \(open >= 1 && mesh\.matrixAutoUpdate\) mesh\.matrixAutoUpdate = false;/);
+    // 2. EffekseerScene.stop and GpuEffects.bindQuad never dispose pooled WebGLRenderTarget textures.
+    assert.match(effectsSrc, /if \(quad\.texture && !quad\.texture\.isRenderTargetTexture\) quad\.texture\.dispose\(\);/);
+    assert.match(effectsSrc, /if \(target\.width !== source\.width \|\| target\.height !== source\.height\)/);
+    // 3. GpuPace does not arm under monitor VSync.
+    assert.match(coreSrc, /if \(fl && \(\(fl\.spare && fl\.spare\(\)\) \|\| \(fl\.vsync && fl\.vsync\(\)\)\)\) return false;/);
+    // 4. GeometryDetail does not coerce lean characters or cutout hair on High.
+    assert.equal(R.GeometryDetail.WEAK_DETAIL_FLOOR, undefined);
+    assert.equal(R.FarParts.WEAK_SOFT_HAIR_HEIGHT, undefined);
+    // 5. BlobShadows attaches under mapScene.belowGroup() so it never redraws on a cleared depth in the "above" pass.
+    const below = new THREE.Group(), scene = new THREE.Scene();
+    scene.add(below);
+    const fakeMapScene = { _scene: scene, belowGroup: () => below };
+    const blobMesh = R.BlobShadows._ensureMesh(fakeMapScene);
+    assert.equal(blobMesh.parent, below, 'BlobShadows mesh lives under belowGroup(), not directly under _scene');
+    R.BlobShadows.dispose(fakeMapScene);
+});
+
+test('20261216.11 model video effects respawn when returning through a seamless custom opening', () => {
+    const savedSurfaces = global.RPGReactorMediaSurfaces;
+    const savedSpawn = R.spawnVideoEffect;
+    const spawned = [];
+    const activeIds = new Set();
+    try {
+        global.RPGReactorMediaSurfaces = {
+            manager: {
+                descriptor: id => activeIds.has(id) ? { id } : null
+            }
+        };
+        R.spawnVideoEffect = function(effect, character, holder) {
+            spawned.push(effect.name);
+            const id = 900123;
+            activeIds.add(id);
+            (holder.videos || (holder.videos = {}))[effect.name] = id;
+        };
+        const holder = {
+            effects: [{ name: 'Static Video', type: 'video', trigger: 'always', video: { file: 'static.mp4', width: 16, height: 9, loop: true } }],
+            videos: { 'Static Video': 900123 },
+            videosAsked: { 'Static Video': true }
+        };
+        // Simulate returning to Map 1 after Game_Map.setup wiped the media store (activeIds empty, stale holder.videos present)
+        R.updateTriggeredEffects(holder, { eventId: () => 6 }, {});
+        assert.deepEqual(spawned, ['Static Video'], 'stale holder.videos id is cleared and video effect respawns');
+        assert.equal(holder.videos['Static Video'], 900123);
+        // Once live in the store, subsequent updates must not respawn it again
+        R.updateTriggeredEffects(holder, { eventId: () => 6 }, {});
+        assert.equal(spawned.length, 1, 'live video effect is not respawned once present in store');
+    } finally {
+        R.spawnVideoEffect = savedSpawn;
+        if (savedSurfaces === undefined) delete global.RPGReactorMediaSurfaces;
+        else global.RPGReactorMediaSurfaces = savedSurfaces;
+    }
+});
+
+test('20261219.4 classic battle startup, Early-Z, Effekseer quad/FBO, and weak-GPU LOD regression guards', () => {
+    const r3d = fs.readFileSync(path.join(repoRoot, 'runtime', 'reactor_3d.js'), 'utf8');
+    const lighting = fs.readFileSync(path.join(repoRoot, 'runtime', 'reactor_3d_lighting.js'), 'utf8');
+    const effects = fs.readFileSync(path.join(repoRoot, 'runtime', 'reactor_3d_effects.js'), 'utf8');
+    const surround = fs.readFileSync(path.join(repoRoot, 'runtime', 'reactor_3d_surround.js'), 'utf8');
+    const battleRoom = fs.readFileSync(path.join(repoRoot, 'runtime', 'reactor_battle_room.js'), 'utf8');
+    const scenes = fs.readFileSync(path.join(repoRoot, 'runtime', 'reactor_scenes.js'), 'utf8');
+
+    assert.match(battleRoom, /this\.uniforms = \(this\.view && R\.lightUniforms\) \? R\.lightUniforms\(\) : \{/);
+    assert.match(battleRoom, /if \(this\.view && R\.lightUniforms\) \{[\s\S]{0,200}R\.litMaterial\(material\);[\s\S]{0,80}return;/);
+    assert.match(r3d, /Reactor3D\.ProgramCache = \{/);
+    assert.match(r3d, /if \(checked > 0 && allReady\) return Promise\.resolve\(\);/);
+    assert.match(r3d, /const csMismatch = !!\(passCs && props && props\.outputColorSpace !== undefined && props\.outputColorSpace !== passCs\);/);
+    assert.match(r3d, /WEAK_SHADOW_TEXEL_ERROR:\s*1\.5/);
+    assert.match(r3d, /WEAK_FOLIAGE_PROP_FLOOR:\s*1\.75/);
+    assert.match(r3d, /const idxCount = state\.source && state\.source\.index \? state\.source\.index\.count : 0;/);
+    assert.match(r3d, /const noLoose = \(object\.isSkinnedMesh && idxCount < this\.SKINNED_MIN_INDICES\) \|\| isRigidCutout;/);
+    assert.match(r3d, /if \(beforeProgs > 0 && renderer\.info\.programs\.length === beforeProgs && this\._startedThisFrame > 0\) this\._startedThisFrame--;/);
+    assert.match(lighting, /if \(!material\.__rrDissolving && !\(dissolve\.value > -1e8\)\) return;/);
+    assert.match(surround, /quad\.mesh\.visible = !!\(visible && fx\.ready === true && passOk\);/);
+    assert.match(effects, /if \(this\._reactorInScene \|\| !this\._handle\) return;/);
+    assert.match(effects, /reuseTargets:\s*true/);
+    assert.match(effects, /play\._lastPose = new Float64Array\(19\)/);
+    assert.match(effects, /const samples = \(Reactor3D\.isWeakGpu && Reactor3D\.isWeakGpu\(\)\) \? 0 : gl\.getParameter\(gl\.SAMPLES\);/);
+    assert.match(effects, /Math\.max\(target\.width, W\)/);
+    assert.match(battleRoom, /R\.LightGrid\.update\(this\.uniforms,gridFocus\)/);
+    assert.doesNotMatch(battleRoom, /R\.LightGrid\.pack/);
+    assert.match(battleRoom, /R\.LightVolume\.observe\(lights,seen,gridFocus\)/);
+    assert.match(battleRoom, /R\.LightVolume\.frame\(this\.renderer,this\.world,this\.map,gridFocus\)/);
+    assert.match(battleRoom, /this\._sharedMedia\|\|=new Map\(\)/);
+    assert.match(battleRoom, /R\.EffekseerScene\.screenRect\(this\.camera,play\.world,radius,size\.width,size\.height,budget,32\)/);
+    assert.match(scenes, /const mesh = new PIXI\.Mesh\(\{ geometry, texture: tex \}\);/);
+    const models = fs.readFileSync(path.join(repoRoot, 'runtime', 'reactor_3d_models.js'), 'utf8');
+    assert.match(models, /animState\.riding = false;\s*animState\.inputs = undefined;\s*animState\.travel = undefined;\s*animState\.seek = false;/);
 });

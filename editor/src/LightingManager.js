@@ -15,7 +15,8 @@ class LightingManager {
     /** Bumped with every Lighting change; shown at the panel's foot. */
     static BUILD = 'r14 · 2026-09-04';
 
-    constructor(projectController) {
+    constructor(projectController, previewLighting = true) {
+        this.previewLighting = previewLighting;
         this.projectController = projectController;
         this.active = false;
         this.selectedId = null;
@@ -63,6 +64,20 @@ class LightingManager {
 
     //-------------------------------------------------------------------------
     // Mode
+
+    setPreviewLighting(enabled) {
+        const next = enabled !== false;
+        if (this.previewLighting === next) return;
+        this.previewLighting = next;
+        this._unlitScene = null;
+        const ed = this.mapEditor3D();
+        if (ed && typeof MapEditor3D !== 'undefined' && MapEditor3D.PROBE_SETTLE_FACES) {
+            ed._probeOwed = MapEditor3D.PROBE_SETTLE_FACES;
+        }
+        this.render();
+        this._sync3D();
+        this._requestViews();
+    }
 
     setActive(enabled) {
         if (enabled) window.reactor?.claimMapTool?.('lighting');
@@ -450,6 +465,8 @@ class LightingManager {
                 x += base.x;
                 y += base.y;
             }
+            const baseRadius = light.pulse ? light.radius : undefined;
+            const maxRadius = light.pulse ? light.radius * Math.max(1, light.pulse.max || 1) * (1 + (light.flicker ? light.flicker * 0.06 : 0)) : undefined;
             let radius = light.radius;
             let intensity = light.intensity;
             if (light.pulse) {
@@ -468,7 +485,7 @@ class LightingManager {
             out.push({
                 id: light.id, type: light.type, x, y, height: light.height,
                 radius, intensity, angle: light.angle, width: light.width, yaw: light.yaw, pitch: light.pitch,
-                priorityRadius, priorityIntensity,
+                priorityRadius, priorityIntensity, baseRadius, maxRadius,
                 colour: this._colourNumber(light.color), occlude: light.occlude,
                 shadow: light.shadow,
                 animated: !!(light.pulse || light.flicker),
@@ -508,7 +525,7 @@ class LightingManager {
      * `countOpen` false asks only what the game does, the open tool aside.
      */
     lit(map = this.map(), modelLights = 0, threeD = false, countOpen = true) {
-        if (!map || typeof Reactor3D === 'undefined') return false;
+        if (!map || typeof Reactor3D === 'undefined' || (countOpen && this.previewLighting === false)) return false;
         const open = countOpen && this.active;
         if (!Reactor3D.mapLightingChoice) return open || modelLights > 0 || this.lights().length > 0;
         const said = Reactor3D.mapLightingChoice(map);
@@ -576,7 +593,19 @@ class LightingManager {
         overlay.addChild(glow);
         overlay.addChild(markers);
         container.addChild(overlay);
-        this._overlay = { root: overlay, darkness, glow, markers };
+        this._overlay = {
+            root: overlay,
+            darkness,
+            glow,
+            markers,
+            lightMapStage: null,
+            lightMapAmbient: null,
+            lightMapLights: null,
+            lightMapSprites: [],
+            lightMapTexture: null,
+            lightMapW: 0,
+            lightMapH: 0
+        };
         this._glowSprites = [];
         this._flatSprites = [];
     }
@@ -591,6 +620,19 @@ class LightingManager {
         }
         this._propGlowGroups.clear();
         const darkness = this._overlay.darkness;
+        if (darkness && !darkness.destroyed && typeof PIXI !== 'undefined' && darkness.texture !== PIXI.Texture.WHITE) {
+            darkness.texture = PIXI.Texture.WHITE;
+        }
+        if (this._overlay.lightMapStage) {
+            if (!this._overlay.lightMapStage.destroyed) {
+                this._overlay.lightMapStage.destroy({ children: true, texture: false, textureSource: false });
+            }
+            this._overlay.lightMapStage = null;
+        }
+        if (this._overlay.lightMapTexture) {
+            this._overlay.lightMapTexture.destroy(true);
+            this._overlay.lightMapTexture = null;
+        }
         if (!darkness.destroyed && darkness.parent !== this._overlay.root) darkness.destroy();
         const root = this._overlay.root;
         if (root.parent) root.parent.removeChild(root);
@@ -670,11 +712,14 @@ class LightingManager {
         const tw = this.tileSize();
 
         const ambient = this.ambient();
-        state.darkness.tint = Reactor3D.flatAmbientTint({
+        const ambientTint = Reactor3D.flatAmbientTint({
             intensity: ambient.ambient, colour: this._colourNumber(ambient.ambientColour)
         });
-        state.darkness.width = map.width * tw;
-        state.darkness.height = map.height * tw;
+        const mapW = map.width * tw;
+        const mapH = map.height * tw;
+        state.darkness.tint = ambientTint;
+        state.darkness.width = mapW;
+        state.darkness.height = mapH;
         const props = this.projectController?.modelPropsManager;
         const lights = this.resolvedLights(frame).concat(props?.preview2D?.lights || []);
         const enabled = this.lit(map, lights.length);
@@ -691,7 +736,7 @@ class LightingManager {
             else if (mapLayer.getChildIndex(state.darkness) !== index - 1) {
                 mapLayer.setChildIndex(state.darkness, index - (mapLayer.getChildIndex(state.darkness) < index ? 1 : 0));
             }
-            props.setAmbientTint(enabled ? state.darkness.tint : 0xffffff);
+            props.setAmbientTint(enabled ? ambientTint : 0xffffff);
         }
         for (const [id, group] of this._propGlowGroups) {
             if (id !== '$floor' && !props?._sprites.has(id)) {
@@ -703,9 +748,15 @@ class LightingManager {
         const parent = state.root.parent;
         if (parent && parent.children[parent.children.length - 1] !== state.root) parent.setChildIndex(state.root, parent.children.length - 1);
         // A 2D map's lights are drawn as its game draws them (`syncReactorFlatLights`): a round, cone or beam
-        // glow of the light's whole reach at its position, raised by its height, with no tilt and no prop
-        // shadows. The ground field below is the flat view of a 3D map, whose game lights its ground that way.
+        // light in the multiply lightmap (so darkness 0 still reveals the floor under lights) plus subtle
+        // additive haze on top. The ground field below is the flat view of a 3D map.
         const flat = !Reactor3D.isMap3D?.(map);
+        const renderer = this.tilemapManager?.app?.renderer || null;
+        const glLost = !!(renderer && renderer.gl && renderer.gl.isContextLost && renderer.gl.isContextLost());
+        const canLightMap = flat && !!enabled && ambientTint !== 0xffffff && !!renderer && !glLost
+            && typeof PIXI !== 'undefined' && !!PIXI.RenderTexture && typeof PIXI.RenderTexture.create === 'function';
+        const ambIntensity = Math.max(0, Math.min(1, Number(ambient.ambient) || 0));
+        const hazeScale = canLightMap ? (0.25 + 0.75 * ambIntensity) : 1;
         let used = 0, usedFlat = 0;
         for (const light of lights) {
             if (flat) {
@@ -716,8 +767,9 @@ class LightingManager {
                     this._flatSprites[usedFlat] = sprite;
                 }
                 if (sprite.parent !== state.glow) state.glow.addChild(sprite);
+                if (canLightMap) this._placeFlatLightMap(state, usedFlat, light, tw);
                 this._placeFlatLight(sprite, light, tw);
-                sprite.visible = !!enabled;
+                sprite.alpha *= hazeScale; sprite.visible = !!enabled;
                 usedFlat++;
                 continue;
             }
@@ -742,10 +794,60 @@ class LightingManager {
         }
         for (let i = used; i < this._glowSprites.length; i++) this._glowSprites[i].visible = false;
         for (let i = usedFlat; i < this._flatSprites.length; i++) this._flatSprites[i].visible = false;
+        if (state.lightMapSprites) {
+            for (let i = usedFlat; i < state.lightMapSprites.length; i++) state.lightMapSprites[i].visible = false;
+        }
+        if (canLightMap && usedFlat > 0 && state.lightMapStage) {
+            const scale = Math.min(0.5, 2048 / Math.max(mapW, mapH, 1));
+            const rw = Math.max(1, Math.ceil(mapW * scale));
+            const rh = Math.max(1, Math.ceil(mapH * scale));
+            if (!state.lightMapTexture || state.lightMapW !== rw || state.lightMapH !== rh) {
+                if (state.lightMapTexture) state.lightMapTexture.destroy(true);
+                state.lightMapTexture = PIXI.RenderTexture.create({ width: rw, height: rh, resolution: 1 });
+                state.lightMapW = rw;
+                state.lightMapH = rh;
+            }
+            state.lightMapStage.scale.set(rw / Math.max(1, mapW), rh / Math.max(1, mapH));
+            state.lightMapAmbient.width = mapW;
+            state.lightMapAmbient.height = mapH;
+            state.lightMapAmbient.tint = ambientTint;
+            renderer.render({ container: state.lightMapStage, target: state.lightMapTexture, clear: true });
+            if (state.darkness.texture !== state.lightMapTexture) state.darkness.texture = state.lightMapTexture;
+            state.darkness.tint = 0xffffff;
+            state.darkness.width = mapW;
+            state.darkness.height = mapH;
+        } else {
+            if (typeof PIXI !== 'undefined' && state.darkness.texture !== PIXI.Texture.WHITE) {
+                state.darkness.texture = PIXI.Texture.WHITE;
+            }
+            state.darkness.tint = ambientTint;
+            state.darkness.width = mapW;
+            state.darkness.height = mapH;
+        }
 
         state.markers.clear();
         if (this.active) this._renderMarkers(state.markers, tw);
         this.tilemapManager?.app?.requestRender?.();
+    }
+
+    _placeFlatLightMap(state, index, light, tw) {
+        if (!state.lightMapStage) {
+            state.lightMapStage = new PIXI.Container();
+            state.lightMapAmbient = new PIXI.Sprite(PIXI.Texture.WHITE);
+            state.lightMapLights = new PIXI.Container();
+            state.lightMapStage.addChild(state.lightMapAmbient);
+            state.lightMapStage.addChild(state.lightMapLights);
+        }
+        let lmSprite = state.lightMapSprites[index];
+        if (!lmSprite || lmSprite.destroyed) {
+            lmSprite = new PIXI.Sprite();
+            lmSprite.blendMode = 'add';
+            state.lightMapLights.addChild(lmSprite);
+            state.lightMapSprites[index] = lmSprite;
+        }
+        this._placeFlatLight(lmSprite, light, tw);
+        lmSprite.alpha = Math.max(0, Math.min(1, Number(light.intensity ?? 1)));
+        lmSprite.visible = true;
     }
 
     /**
@@ -1545,6 +1647,8 @@ class LightingManager {
         const map3d = this.mapEditor3D();
         const scene = map3d?.mapScene;
         if (!map3d?.isEnabled?.() || !scene || typeof Reactor3D === 'undefined' || !Reactor3D.extensionsLoaded?.()) return;
+        const map = this.map();
+        map3d.applyAtmosphere?.(map, this.previewLighting !== false);
         const ambient = this.ambient();
         // Lights that placed models carry (a light-type model effect), resolved by the 3D view each frame.
         const modelLights = Array.isArray(Reactor3D._editorEffectLights) ? Reactor3D._editorEffectLights : [];
@@ -1556,7 +1660,9 @@ class LightingManager {
             if (this._unlitScene !== scene) {
                 this._unlitScene = scene;
                 scene.syncLights?.(null);
+                if (!this.previewLighting) Reactor3D.packLightUniforms?.([], null);
             }
+            if (!this.previewLighting) this._update3DRing(scene);
             return;
         }
         this._unlitScene = null;
@@ -1571,10 +1677,10 @@ class LightingManager {
             id: light.id, type: light.type, x: light.x, y: light.y, height: light.height,
             radius: light.radius, colour: light.colour, intensity: light.intensity,
             priorityRadius: light.priorityRadius, priorityIntensity: light.priorityIntensity,
+            baseRadius: light.baseRadius, maxRadius: light.maxRadius,
             angle: light.angle, width: light.width, yaw: -light.yaw, pitch: light.pitch, occlude: light.occlude, daylight: light.daylight,
             shadow: light.shadow
         })).concat(modelLights));
-        const map = this.map();
         const focus = map ? { x: map.width / 2, y: map.height / 2 } : null;
         scene.syncLights?.(focus);
         this._update3DRing(scene);
@@ -1596,7 +1702,7 @@ class LightingManager {
      * always while the panel works, and while any placed light animates.
      */
     wants3DFrames() {
-        return this.hasAnimatedLights();
+        return this.previewLighting && this.hasAnimatedLights();
     }
 
     /** Feed the compositor and have the 3D view draw what it now holds. */
@@ -1631,7 +1737,7 @@ class LightingManager {
             const geometry = new THREE.RingGeometry(0.42, 0.55, 40);
             const material = new THREE.MeshBasicMaterial({
                 color: 0xffd34d, transparent: true, opacity: 0.95,
-                side: THREE.DoubleSide, depthTest: false
+                side: THREE.DoubleSide, depthTest: false, fog: false
             });
             this._ring3d = new THREE.Mesh(geometry, material);
             this._ring3d.rotation.x = -Math.PI / 2;
@@ -1767,6 +1873,8 @@ class LightingManager {
         this._listHost = null;
         this._listMeta = null;
         this._propsHost = null;
+        this._ambientControls = null;
+        this._fogControls = null;
         this._gesture = false;
     }
 
@@ -2035,6 +2143,11 @@ class LightingManager {
         }
         box.appendChild(presets);
         this._ambientControls = { level, readout, colour };
+        this._fogControls = null;
+        if (typeof Reactor3D !== 'undefined' && Reactor3D.normalizeMapFog) {
+            this._buildFogControls(box);
+            this._syncFogControls();
+        }
         return card.section;
     }
 
@@ -2048,6 +2161,12 @@ class LightingManager {
         // (Kept with its map: a gesture left open, as by Escape in the colour picker, never carries to another.)
         if (this._ambientBefore?.map !== map) this._ambientBefore = { map, snapshot: RRMapLights.snapshot(map) };
         RRMapLights.setAmbient(map, values);
+        if (values && 'fog' in values) {
+            const ed = this.mapEditor3D();
+            if (ed && typeof MapEditor3D !== 'undefined' && MapEditor3D.PROBE_SETTLE_FACES) {
+                ed._probeOwed = MapEditor3D.PROBE_SETTLE_FACES;
+            }
+        }
         if (done) {
             const before = this._ambientBefore.snapshot;
             this._ambientBefore = null;
@@ -2056,6 +2175,71 @@ class LightingManager {
         this._syncAmbientControls();
         this.render();
         this._sync3D();
+    }
+
+    _buildFogControls(box) {
+        const mode = this._el('select', 'lit-select');
+        mode.setAttribute('aria-label', this._k('lit.fog'));
+        for (const [value, key] of [['none', 'lit.fogNone'], ['linear', 'lit.fogLinear'], ['exponential', 'lit.fogExponential']]) {
+            const option = this._el('option', '', this._k(key));
+            option.value = value;
+            mode.appendChild(option);
+        }
+        const save = (change, done = true) => {
+            const next = Reactor3D.normalizeMapFog({ ...this._mapFog(), ...change });
+            this._setAmbient({ fog: next.mode === 'none' ? null : next }, done);
+        };
+        mode.addEventListener('change', () => save({ mode: mode.value }));
+        const modeRow = this._row(this._k('lit.fog'), mode);
+        box.appendChild(modeRow);
+        const color = this._colour(this._mapFog().color, value => save({ color: value }, false), value => save({ color: value }));
+        const colorRow = this._row(this._k('lit.color'), color);
+        box.appendChild(colorRow);
+        const fields = {};
+        for (const [key, label, min, max, step] of [
+            ['near', 'lit.fogNear', 0, 4095, 1],
+            ['far', 'lit.fogFar', 1, 4096, 1],
+            ['density', 'lit.fogDensity', 0, 2, 0.005]
+        ]) {
+            const input = this._el('input', 'lit-input');
+            input.type = 'number';
+            Object.assign(input, { min, max, step });
+            input.setAttribute('aria-label', this._k(label));
+            input.addEventListener('input', () => {
+                if (input.value === '' || !Number.isFinite(Number(input.value))) return;
+                save({ [key]: input.value }, false);
+            });
+            input.addEventListener('change', () => save({ [key]: input.value }, true));
+            const row = this._row(this._k(label), input);
+            box.appendChild(row);
+            fields[key] = { input, row };
+        }
+        this._fogControls = { mode, modeRow, color, colorRow, ...fields };
+    }
+
+    _mapFog() {
+        return Reactor3D.normalizeMapFog(this.map()?.reactor3d?.lighting?.fog);
+    }
+
+    _syncFogControls() {
+        const controls = this._fogControls;
+        if (!controls) return;
+        const is3D = typeof Reactor3D !== 'undefined' && !!Reactor3D.isMap3D?.(this.map());
+        controls.modeRow.hidden = !is3D;
+        if (!is3D) {
+            controls.colorRow.hidden = true;
+            for (const key of ['near', 'far', 'density']) controls[key].row.hidden = true;
+            return;
+        }
+        const fog = this._mapFog();
+        controls.mode.value = fog.mode;
+        controls.colorRow.hidden = fog.mode === 'none';
+        if (controls.color.setValue) controls.color.setValue(fog.color); else controls.color.value = fog.color;
+        const focused = typeof document !== 'undefined' ? document.activeElement : null;
+        for (const key of ['near', 'far', 'density']) {
+            if (controls[key].input !== focused) controls[key].input.value = fog[key];
+            controls[key].row.hidden = fog.mode !== (key === 'density' ? 'exponential' : 'linear');
+        }
     }
 
     /** Preset buttons arm click placement or start a drag onto the visible map. */
@@ -2270,6 +2454,7 @@ class LightingManager {
         level.__rrPaint?.();
         readout.textContent = level.value + '%';
         if (colour.setValue) colour.setValue(ambient.ambientColour); else colour.value = ambient.ambientColour;
+        this._syncFogControls();
     }
 
     _typeLabel(type) {
@@ -2466,9 +2651,11 @@ class LightingManager {
         }
 
         // Where it stands: X and Y in tiles (offsets from the carrier when
-        // attached), Z the height off the ground.
-        const position = this._group(body, this._k('lit.position'), 'position');
+        // attached, and the heading says so), Z the height off the ground.
         const attached = !!light.attach;
+        const positionTitle = !attached ? 'lit.position'
+            : light.attach.player ? 'lit.offsetPlayer' : 'lit.offsetEvent';
+        const position = this._group(body, this._k(positionTitle), 'position');
         const spanX = attached ? [-10, 10] : [0, Math.max(1, map.width || 1)];
         const spanY = attached ? [-10, 10] : [0, Math.max(1, map.height || 1)];
         position.appendChild(this._row(this._k('lit.x'), this._slider('x', light.x, spanX[0], spanX[1], 0.05, { numberMin: -10000, numberMax: 10000 })));

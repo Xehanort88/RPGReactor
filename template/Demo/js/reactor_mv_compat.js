@@ -216,6 +216,8 @@
             return contents;
         };
         JsonEx.parse.__mvCompatWrapped = true;
+        // Outside an MV game nothing is added to what makeDeepCopy's direct copy gives.
+        JsonEx.parse._rrPlain = !mvGameSemantics && !!originalParse._rrPlain;
 
         // MV-format ENCODER (ported verbatim from MV rpg_core.js). Our
         // parse above faithfully restores MV saves' CIRCULAR references
@@ -3561,6 +3563,8 @@
         if (!P.remove) {
             P.remove = function() {
                 if (this.parent && this.parent.removeChild(this)) {
+                    // Its flash and its Hide Target end with it, in the shared record of who holds them too.
+                    ReactorTargetFlash.finishTargets(this);
                     var targets = this._targets && this._targets.length
                         ? this._targets
                         : (this._target ? [this._target] : []);
@@ -4202,6 +4206,53 @@
             };
             MVCompatFilter.prototype = Object.create(OriginalFilter.prototype);
             MVCompatFilter.prototype.constructor = MVCompatFilter;
+            // A plugin's own `apply` written on a filter measures the input as v5 sized it. v5 handed a filter a
+            // pooled texture as large as the pool made it (a power of two), and its `width` and `height` were that
+            // size: the size vTextureCoord runs over. v8's pooled texture says the size of its frame, smaller, while
+            // vTextureCoord still runs over the whole texture (uInputSize is the source's size). Sang Hendrix's 3D
+            // Light and Shadow places a mask in vTextureCoord from `input.width`: on v8 it fell short and the mask
+            // came out scaled down, hiding a whole tile of a tree behind another tree where only the front tree's
+            // outline should go (template "Isolated issue", 2026-12-14). While that `apply` runs, the input says the
+            // size v5 said; the filter is drawn with the same texture as before.
+            const runWithV5InputSize = function(input, run) {
+                const source = input && input.source;
+                if (!source || !(source.width > 0) || !(source.height > 0) ||
+                    (source.width === input.width && source.height === input.height)) return run();
+                const own = { width: Object.getOwnPropertyDescriptor(input, "width"), height: Object.getOwnPropertyDescriptor(input, "height") };
+                try {
+                    Object.defineProperty(input, "width", { value: source.width, configurable: true, writable: true });
+                    Object.defineProperty(input, "height", { value: source.height, configurable: true, writable: true });
+                } catch (e) {
+                    return run();
+                }
+                try {
+                    return run();
+                } finally {
+                    for (const key of ["width", "height"]) {
+                        if (own[key]) Object.defineProperty(input, key, own[key]);
+                        else delete input[key];
+                    }
+                }
+            };
+            Object.defineProperty(MVCompatFilter.prototype, "apply", {
+                configurable: true,
+                get: function() {
+                    return this.__mvCompatOwnApply || OriginalFilter.prototype.apply;
+                },
+                set: function(fn) {
+                    // A subclass's prototype (an ES5 `MyFilter.prototype.apply = ...`) keeps a plain method, as before;
+                    // only a filter's own `apply` is measured as v5 measured it.
+                    if (!Object.prototype.hasOwnProperty.call(this, "resources") || typeof fn !== "function") {
+                        Object.defineProperty(this, "apply", { value: fn, writable: true, configurable: true, enumerable: true });
+                        return;
+                    }
+                    const wrapped = function(filterManager, input, output, clearMode) {
+                        return runWithV5InputSize(input, () => fn.call(this, filterManager, input, output, clearMode));
+                    };
+                    wrapped.__mvCompatOriginal = fn;
+                    Object.defineProperty(this, "__mvCompatOwnApply", { value: wrapped, writable: true, configurable: true, enumerable: false });
+                }
+            });
             Object.setPrototypeOf(MVCompatFilter, OriginalFilter);
             PIXI.Filter = MVCompatFilter;
             PIXI.Filter.__mvCompatWrapped = true;
@@ -5498,6 +5549,9 @@
         // stock body's event itself — a runtime that muted its own feed
         // on MV-authored games would be a gap, not a compatibility choice.
         BattleManager.endAction = function() {
+            if (typeof ReactorCommonEventHooks !== "undefined") {
+                ReactorCommonEventHooks.run("postAction", { subject: this._subject, action: this._action });
+            }
             ReactorEvents.emit("actionEnd", { subject: this._subject });
             this._logWindow.endAction(this._subject);
             this._phase = "turn";

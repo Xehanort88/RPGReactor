@@ -23,7 +23,8 @@
             const a = I[t] * 3, b = I[t + 1] * 3, c = I[t + 2] * 3;
             const ux = P[b] - P[a], uy = P[b + 1] - P[a + 1], uz = P[b + 2] - P[a + 2];
             const vx = P[c] - P[a], vy = P[c + 1] - P[a + 1], vz = P[c + 2] - P[a + 2];
-            const area = 0.5 * Math.hypot(uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx) / 3;
+            const cx = uy * vz - uz * vy, cy = uz * vx - ux * vz, cz = ux * vy - uy * vx;
+            const area = 0.5 * Math.sqrt(cx * cx + cy * cy + cz * cz) / 3;
             A[I[t]] += area; A[I[t + 1]] += area; A[I[t + 2]] += area;
         }
         return A;
@@ -69,9 +70,9 @@
             list.push(i);
         }
         const r2max = o.radius * o.radius;
-        const pass = weight => {
+        const pass = (weight, step) => {
             const out = new Float32Array(total);
-            for (let i = 0; i < total; i++) {
+            for (let i = 0; i < total; i += step) {
                 const px = pos[i * 3], py = pos[i * 3 + 1], pz = pos[i * 3 + 2];
                 const nx = nrm[i * 3], ny = nrm[i * 3 + 1], nz = nrm[i * 3 + 2];
                 const cx = Math.floor(px * inv), cy = Math.floor(py * inv), cz = Math.floor(pz * inv);
@@ -92,7 +93,7 @@
                         let ce = -(nrm[j * 3] * dx + nrm[j * 3 + 1] * dy + nrm[j * 3 + 2] * dz) / d;
                         if (two[j]) ce = Math.abs(ce);
                         else ce = Math.max(0, ce) * 0.75 + 0.25;
-                        const solid = 1 - 1 / Math.sqrt(1 + area[j] * o.step / (Math.PI * d2));
+                        const solid = 1 - 1 / Math.sqrt(1 + area[j] * o.step / (Math.PI * (d2 + 0.00004)));
                         // Fade toward the radius, so the grid's reach leaves no edge.
                         const fade = 1 - d2 / r2max;
                         occ += solid * ce * Math.min(1, 4 * cr) * fade * (weight ? weight[j] : 1);
@@ -102,16 +103,90 @@
             }
             return out;
         };
-        const first = pass(null);
-        const lit = first.map(x => Math.max(0, 1 - x * o.strength));
-        const second = pass(lit);
+        const first = pass(null, o.step);
+        const lit = new Float32Array(total);
+        for (let i = 0; i < total; i += o.step) lit[i] = Math.max(0, 1 - first[i] * o.strength);
+        const second = pass(lit, 1);
         const result = {};
         parts.forEach((p, k) => {
             const n = p.positions.length / 3, ao = new Float32Array(n);
             for (let v = 0; v < n; v++) ao[v] = Math.max(o.floor, Math.min(1, 1 - second[starts[k] + v] * o.strength));
+            // Smooth AO across coarse cloth/garment triangles (normal-aware & UV-seam welded) so shadow boundaries
+            // under lapels, jacket hems, pockets, and collars transition softly instead of stepping along triangle edges.
+            if (p.doubleSided && p.index && p.index.length && n > 3) smoothPartAO(p, ao, 2);
             result[k] = ao;
         });
         return result;
+    }
+
+    /** Normal-aware, seam-welded Laplacian AO smoothing for double-sided cloth/garment parts. */
+    function smoothPartAO(part, ao, passes) {
+        const P = part.positions, N = part.normals, I = part.index, n = ao.length;
+        if (!P || !N || !I || n <= 3) return;
+        // Weld coincident vertices (UV seams) via 0.2 mm integer buckets so smoothing crosses chart seams cleanly.
+        const posKey = new Map();
+        const canon = new Int32Array(n);
+        let nc = 0;
+        for (let v = 0; v < n; v++) {
+            const v3 = v * 3;
+            const kx = Math.round(P[v3] * 5000), ky = Math.round(P[v3 + 1] * 5000), kz = Math.round(P[v3 + 2] * 5000);
+            const k = ((kx + 32768) * 65536 + (ky + 32768)) * 65536 + (kz + 32768);
+            let id = posKey.get(k);
+            if (id === undefined) { id = nc++; posKey.set(k, id); }
+            canon[v] = id;
+        }
+        // Build unique canonical adjacency edges weighted by vertex normal agreement (keeps sharp folds/hems crisp).
+        const cAO = new Float32Array(nc), cCnt = new Float32Array(nc);
+        const cNx = new Float32Array(nc), cNy = new Float32Array(nc), cNz = new Float32Array(nc);
+        for (let v = 0; v < n; v++) {
+            const id = canon[v], v3 = v * 3;
+            cAO[id] += ao[v]; cCnt[id]++;
+            cNx[id] += N[v3]; cNy[id] += N[v3 + 1]; cNz[id] += N[v3 + 2];
+        }
+        for (let c = 0; c < nc; c++) {
+            const inv = 1 / (cCnt[c] || 1);
+            cAO[c] *= inv;
+            const nx0 = cNx[c], ny0 = cNy[c], nz0 = cNz[c];
+            const nl = Math.sqrt(nx0 * nx0 + ny0 * ny0 + nz0 * nz0) || 1;
+            cNx[c] /= nl; cNy[c] /= nl; cNz[c] /= nl;
+        }
+        const adjCount = new Int32Array(nc);
+        const tl = I.length;
+        for (let t = 0; t < tl; t += 3) {
+            const a = canon[I[t]], b = canon[I[t + 1]], c = canon[I[t + 2]];
+            if (a !== b) { adjCount[a]++; adjCount[b]++; }
+            if (b !== c) { adjCount[b]++; adjCount[c]++; }
+            if (c !== a) { adjCount[c]++; adjCount[a]++; }
+        }
+        const off = new Int32Array(nc + 1);
+        for (let c = 0; c < nc; c++) off[c + 1] = off[c] + adjCount[c];
+        const nb = new Int32Array(off[nc]);
+        const cur = off.slice(0, nc);
+        for (let t = 0; t < tl; t += 3) {
+            const a = canon[I[t]], b = canon[I[t + 1]], c = canon[I[t + 2]];
+            if (a !== b) { nb[cur[a]++] = b; nb[cur[b]++] = a; }
+            if (b !== c) { nb[cur[b]++] = c; nb[cur[c]++] = b; }
+            if (c !== a) { nb[cur[c]++] = a; nb[cur[a]++] = c; }
+        }
+        let src = cAO, dst = new Float32Array(nc);
+        for (let pass = 0; pass < passes; pass++) {
+            for (let c = 0; c < nc; c++) {
+                const s0 = off[c], s1 = off[c + 1];
+                const nx = cNx[c], ny = cNy[c], nz = cNz[c];
+                let sum = src[c] * 1.25, wsum = 1.25;
+                for (let q = s0; q < s1; q++) {
+                    const u = nb[q];
+                    const nd = nx * cNx[u] + ny * cNy[u] + nz * cNz[u];
+                    if (nd <= 0.65) continue;
+                    const w = (nd - 0.65) * 2.857;
+                    sum += src[u] * w;
+                    wsum += w;
+                }
+                dst[c] = sum / wsum;
+            }
+            const tmp = src; src = dst; dst = tmp;
+        }
+        for (let v = 0; v < n; v++) ao[v] = src[canon[v]];
     }
 
     /**
@@ -146,6 +221,20 @@
         return shaded;
     }
 
+    function bodyFirstIdx(pack) {
+        if (pack._bodyFirstIdx) return pack._bodyFirstIdx;
+        const src = pack.body.source;
+        let count = pack.vertexCount;
+        if (!(count > 0)) {
+            count = 0;
+            for (let i = 0; i < src.length; i++) if (src[i] >= count) count = src[i] + 1;
+        }
+        const first = new Int32Array(count).fill(-1);
+        for (let i = 0; i < src.length; i++) { const v = src[i]; if (first[v] < 0) first[v] = i; }
+        pack._bodyFirstIdx = first;
+        return first;
+    }
+
     /**
      * Smooth and deepen the body's underside shade, whether or not it has a
      * fine chest patch. The patch inherits that same field: shading its
@@ -154,16 +243,14 @@
     function chestFromBody(parts, ao, pack) {
         const bodyAt = parts.findIndex(p => p.name === 'Body'), chestAt = parts.findIndex(p => p.chestDetail && !p.decal);
         if (!pack || bodyAt < 0 || !ao[bodyAt]) return;
-        const at = new Map(), under = ao[bodyAt];
-        pack.body.source.forEach((v, i) => { if (!at.has(v)) at.set(v, i); });
+        const at = bodyFirstIdx(pack), under = ao[bodyAt];
         // Filter the coarse underside's occlusion before transferring it to
         // the detail patch. Otherwise its alternating dark rows survive the
         // normal smoothing as a segmented band under a fuller bust.
         const Body = root.RRHumanBody;
         if (Body?.bustShadingMask) {
             const field = new Float32Array(pack.vertexCount * 3), mask = Body.bustShadingMask(pack);
-            for (let v = 0; v < pack.vertexCount; v++) field[v * 3] = 1;
-            for (const [v, i] of at) field[v * 3] = under[i];
+            for (let v = 0; v < pack.vertexCount; v++) { const i = at[v]; field[v * 3] = i >= 0 ? under[i] : 1; }
             const soft = Body.bustGradient(pack, Body.relax(pack, field, 6));
             pack.body.source.forEach((v, i) => {
                 // Deepen the same continuous field, with extra occlusion on
@@ -179,7 +266,7 @@
         const { offsets, vertices, weights } = parts[chestAt].interpolation;
         for (let i = 0; i + 1 < offsets.length; i++) {
             let sum = 0, weight = 0;
-            for (let j = offsets[i]; j < offsets[i + 1]; j++) { const k = at.get(vertices[j]); if (k !== undefined && k < under.length) { sum += under[k] * weights[j]; weight += weights[j]; } }
+            for (let j = offsets[i]; j < offsets[i + 1]; j++) { const k = at[vertices[j]]; if (k >= 0 && k < under.length) { sum += under[k] * weights[j]; weight += weights[j]; } }
             if (weight > 0) ao[chestAt][i] = sum / weight;
         }
     }
@@ -189,11 +276,10 @@
         swappedHeadFromBody(parts, ao, pack);
         const bodyAt = parts.findIndex(p => p.name === 'Body'), headAt = parts.findIndex(p => p.name === 'Head skin');
         if (!pack || bodyAt < 0 || headAt < 0 || !ao[bodyAt] || !ao[headAt] || !parts[headAt].edge) return;
-        const at = new Map(), { offsets, vertices, weights } = parts[headAt].interpolation, under = ao[bodyAt], edge = parts[headAt].edge;
-        pack.body.source.forEach((v, i) => { if (!at.has(v)) at.set(v, i); });
+        const at = bodyFirstIdx(pack), { offsets, vertices, weights } = parts[headAt].interpolation, under = ao[bodyAt], edge = parts[headAt].edge;
         for (let i = 0; i + 1 < offsets.length; i++) {
             let sum = 0, weight = 0;
-            for (let j = offsets[i]; j < offsets[i + 1]; j++) { const k = at.get(vertices[j]); if (k !== undefined && k < under.length) { sum += under[k] * weights[j]; weight += weights[j]; } }
+            for (let j = offsets[i]; j < offsets[i + 1]; j++) { const k = at[vertices[j]]; if (k >= 0 && k < under.length) { sum += under[k] * weights[j]; weight += weights[j]; } }
             // Soften only the sculpt's own shade. Softening the inherited
             // body shade after blending left a lighter, jagged patch edge.
             const own = 1 - (1 - ao[headAt][i]) * 0.45;
@@ -211,13 +297,12 @@
     function swappedHeadFromBody(parts, ao, pack) {
         const bodyAt = parts.findIndex(p => p.name === 'Body'), headAt = parts.findIndex(p => p.name === 'Head' && p.seamShade);
         if (!pack || bodyAt < 0 || headAt < 0 || !ao[bodyAt] || !ao[headAt]) return;
-        const { offsets, vertices, weights, fade } = parts[headAt].seamShade, under = ao[bodyAt], own = ao[headAt], at = new Map();
+        const { offsets, vertices, weights, fade } = parts[headAt].seamShade, under = ao[bodyAt], own = ao[headAt], at = bodyFirstIdx(pack);
         if (offsets.length !== own.length + 1) return;
-        pack.body.source.forEach((v, i) => { if (!at.has(v)) at.set(v, i); });
         for (let i = 0; i < own.length; i++) {
             if (!(fade[i] > 0)) continue;
             let sum = 0, weight = 0;
-            for (let j = offsets[i]; j < offsets[i + 1]; j++) { const k = at.get(vertices[j]); if (k !== undefined && k < under.length && weights[j] > 0) { sum += under[k] * weights[j]; weight += weights[j]; } }
+            for (let j = offsets[i]; j < offsets[i + 1]; j++) { const k = at[vertices[j]]; if (k >= 0 && k < under.length && weights[j] > 0) { sum += under[k] * weights[j]; weight += weights[j]; } }
             if (weight > 0) own[i] += (sum / weight - own[i]) * fade[i];
         }
     }

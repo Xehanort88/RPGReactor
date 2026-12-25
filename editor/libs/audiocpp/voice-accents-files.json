@@ -1,0 +1,16 @@
+{
+ "version": "v2",
+ "source": "CSTR VCTK (CC-BY-4.0), GLOBE_V2 (Mozilla Common Voice, CC0-1.0), VoxPopuli en_accented (CC0-1.0), and Google FLEURS (CC-BY-4.0). Speaker metadata and byte offsets in voices.json.",
+ "files": [
+  {
+   "path": "voices.bin",
+   "size": 43645237,
+   "sha256": "a34daea5c44f2b892f2877147502954dd63dc7aec2f2edd843d300507494234a"
+  },
+  {
+   "path": "voices.json",
+   "size": 238702,
+   "sha256": "b247fb39d708d7d1fb97e7d8ba789d9618e5bae78442952042844377eeaa573d"
+  }
+ ]
+}

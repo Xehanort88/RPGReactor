@@ -171,6 +171,57 @@ String.prototype.padZero = function(length) {
     return this.padStart(length, "0");
 };
 
+/**
+ * Number.toLocaleString builds a new Intl.NumberFormat for every call when it is
+ * given options, and that costs far more than writing the number. A plugin that
+ * groups digits in all text (VisuMZ_0_CoreEngine) does it for every number drawn.
+ * The format is kept per language and options instead: the language defines
+ * toLocaleString as exactly that format, so the text is the same. Anything but a
+ * language name with plain options goes the usual way.
+ *
+ * @memberof JsExtensions
+ */
+Number.keepLocaleFormats = function() {
+    const real = Number.prototype.toLocaleString;
+    if (real._rrKeeps || typeof Intl !== "object" || !Intl.NumberFormat) return false;
+    const kept = new Map();
+    const keyOf = function(locale, options) {
+        if (typeof locale !== "string") return "";
+        if (options === undefined) return locale;
+        if (!options || Object.getPrototypeOf(options) !== Object.prototype) return "";
+        let key = locale;
+        for (const name in options) {
+            const value = options[name];
+            const type = typeof value;
+            if (type !== "string" && type !== "boolean" && !Number.isFinite(value)) return "";
+            key += "\n" + name + "\t" + type + "\t" + value;
+        }
+        return key;
+    };
+    const quick = function(locale, options) {
+        "use strict";
+        const key = Number.KEEP_LOCALE_FORMATS && typeof this === "number" ? keyOf(locale, options) : "";
+        if (!key) return real.apply(this, arguments);
+        let format = kept.get(key);
+        if (!format) {
+            format = new Intl.NumberFormat(locale, options);
+            if (kept.size >= 100) kept.clear();
+            kept.set(key, format);
+        }
+        return format.format(this);
+    };
+    quick._rrKeeps = true;
+    Object.defineProperty(Number.prototype, "toLocaleString", {
+        value: quick, writable: true, configurable: true, enumerable: false
+    });
+    return true;
+};
+
+/** False builds the format anew for every number, as the browser does. */
+Number.KEEP_LOCALE_FORMATS = true;
+
+Number.keepLocaleFormats();
+
 //-----------------------------------------------------------------------------
 /**
  * The static class that defines utility methods.
@@ -1529,8 +1580,10 @@ Graphics.FramePacing = {
     readPose(node, into, k) {
         const p = node.position, q = node.quaternion, s = node.scale;
         into[k] = p.x; into[k + 1] = p.y; into[k + 2] = p.z;
-        into[k + 3] = q?.x || 0; into[k + 4] = q?.y || 0; into[k + 5] = q?.z || 0; into[k + 6] = q?.w ?? 1;
-        into[k + 7] = s?.x ?? 1; into[k + 8] = s?.y ?? 1; into[k + 9] = s?.z ?? 1;
+        if (q) { into[k + 3] = q.x; into[k + 4] = q.y; into[k + 5] = q.z; into[k + 6] = q.w; }
+        else { into[k + 3] = 0; into[k + 4] = 0; into[k + 5] = 0; into[k + 6] = 1; }
+        if (s) { into[k + 7] = s.x; into[k + 8] = s.y; into[k + 9] = s.z; }
+        else { into[k + 7] = 1; into[k + 8] = 1; into[k + 9] = 1; }
     },
     /** Whether the draw under way shows a model at a place between two updates (swapPoses moved one). */
     movedNow() {
@@ -1542,37 +1595,50 @@ Graphics.FramePacing = {
     /** A draw's local transforms, then the authoritative transforms restored before any game update. */
     swapPoses(alpha, into) {
         const prev = this._posePrev, live = this._poseLive, nodes = this._poses, ends = this._poseEnds, moved = this._poseMoved;
-        let root = 0;
-        if (into) for (let r = 0; r < ends.length; r++) moved[r] = false;
-        for (let i = 0; i < nodes.length; i++) {
-            const node = nodes[i], k = i * 10;
-            while (root < ends.length - 1 && i >= ends[root]) root++;
-            if (into) {
-                this.readPose(node, live, k);
+        const changed = this._poseChanged || (this._poseChanged = []);
+        if (into) {
+            changed.length = 0;
+            for (let r = 0; r < ends.length; r++) moved[r] = false;
+            let root = 0;
+            const jump = this.JUMP;
+            for (let i = 0, n = nodes.length; i < n; i++) {
+                const node = nodes[i], k = i * 10;
+                while (root < ends.length - 1 && i >= ends[root]) root++;
+                const p = node.position, q = node.quaternion, s = node.scale;
+                const px = p.x, py = p.y, pz = p.z;
+                const qx = q ? q.x : 0, qy = q ? q.y : 0, qz = q ? q.z : 0, qw = q ? q.w : 1;
+                const sx = s ? s.x : 1, sy = s ? s.y : 1, sz = s ? s.z : 1;
                 // A part the update left where it was has nothing to blend, and its model's matrices stand.
-                let same = true;
-                for (let j = 0; j < 10; j++) if (live[k + j] !== prev[k + j]) { same = false; break; }
-                if (same) continue;
+                if (px === prev[k] && py === prev[k + 1] && pz === prev[k + 2]
+                    && qx === prev[k + 3] && qy === prev[k + 4] && qz === prev[k + 5] && qw === prev[k + 6]
+                    && sx === prev[k + 7] && sy === prev[k + 8] && sz === prev[k + 9]) continue;
                 moved[root] = true;
                 if (node.matrixAutoUpdate === false) continue;
-                if (Math.abs(live[k] - prev[k]) > this.JUMP || Math.abs(live[k + 1] - prev[k + 1]) > this.JUMP || Math.abs(live[k + 2] - prev[k + 2]) > this.JUMP) continue;
-                node.position.set(prev[k] + (live[k] - prev[k]) * alpha, prev[k + 1] + (live[k + 1] - prev[k + 1]) * alpha, prev[k + 2] + (live[k + 2] - prev[k + 2]) * alpha);
-                if (node.quaternion) {
-                    const sign = prev[k + 3] * live[k + 3] + prev[k + 4] * live[k + 4] + prev[k + 5] * live[k + 5] + prev[k + 6] * live[k + 6] < 0 ? -1 : 1;
-                    let x = prev[k + 3] * sign + (live[k + 3] - prev[k + 3] * sign) * alpha;
-                    let y = prev[k + 4] * sign + (live[k + 4] - prev[k + 4] * sign) * alpha;
-                    let z = prev[k + 5] * sign + (live[k + 5] - prev[k + 5] * sign) * alpha;
-                    let w = prev[k + 6] * sign + (live[k + 6] - prev[k + 6] * sign) * alpha;
-                    const length = Math.hypot(x, y, z, w) || 1;
-                    node.quaternion.set(x / length, y / length, z / length, w / length);
+                if (Math.abs(px - prev[k]) > jump || Math.abs(py - prev[k + 1]) > jump || Math.abs(pz - prev[k + 2]) > jump) continue;
+                live[k] = px; live[k + 1] = py; live[k + 2] = pz;
+                live[k + 3] = qx; live[k + 4] = qy; live[k + 5] = qz; live[k + 6] = qw;
+                live[k + 7] = sx; live[k + 8] = sy; live[k + 9] = sz;
+                changed.push(i);
+                p.set(prev[k] + (px - prev[k]) * alpha, prev[k + 1] + (py - prev[k + 1]) * alpha, prev[k + 2] + (pz - prev[k + 2]) * alpha);
+                if (q) {
+                    const sign = prev[k + 3] * qx + prev[k + 4] * qy + prev[k + 5] * qz + prev[k + 6] * qw < 0 ? -1 : 1;
+                    const x = prev[k + 3] * sign + (qx - prev[k + 3] * sign) * alpha;
+                    const y = prev[k + 4] * sign + (qy - prev[k + 4] * sign) * alpha;
+                    const z = prev[k + 5] * sign + (qz - prev[k + 5] * sign) * alpha;
+                    const w = prev[k + 6] * sign + (qw - prev[k + 6] * sign) * alpha;
+                    const inv = 1 / (Math.hypot(x, y, z, w) || 1);
+                    q.set(x * inv, y * inv, z * inv, w * inv);
                 }
-                if (node.scale) node.scale.set(prev[k + 7] + (live[k + 7] - prev[k + 7]) * alpha, prev[k + 8] + (live[k + 8] - prev[k + 8]) * alpha, prev[k + 9] + (live[k + 9] - prev[k + 9]) * alpha);
-            } else {
-                if (!moved[root]) continue;
+                if (s) s.set(prev[k + 7] + (sx - prev[k + 7]) * alpha, prev[k + 8] + (sy - prev[k + 8]) * alpha, prev[k + 9] + (sz - prev[k + 9]) * alpha);
+            }
+        } else {
+            for (let c = 0, cn = changed.length; c < cn; c++) {
+                const i = changed[c], node = nodes[i], k = i * 10;
                 node.position.set(live[k], live[k + 1], live[k + 2]);
                 if (node.quaternion) node.quaternion.set(live[k + 3], live[k + 4], live[k + 5], live[k + 6]);
                 if (node.scale) node.scale.set(live[k + 7], live[k + 8], live[k + 9]);
             }
+            changed.length = 0;
         }
         this._poseApplied = into;
         // The viewport caches the rest of the scene's matrices by logic tick.
@@ -2216,7 +2282,8 @@ Graphics.GpuPace = {
         // frames faster than its card finishes them: the limit paces it, and marking its frames as well gave an
         // RTX 5070 held to 180 about 52 frames a second, 22 ms apart (a marker is looked for only on a tick the
         // limit lets through; 2026-11-14). A 60 Hz monitor's 16.7 ms is also over UNDER_MS on any machine.
-        if (typeof Graphics !== "undefined" && Graphics.FrameLimit && Graphics.FrameLimit.spare()) return false;
+        const fl = typeof Graphics !== "undefined" ? Graphics.FrameLimit : null;
+        if (fl && ((fl.spare && fl.spare()) || (fl.vsync && fl.vsync()))) return false;
         if (now < this._armedUntil) {
             // Paced, frames come as fast as the card finishes them: one that finishes over 200 a second for a
             // second running was not what stopped (a fast machine's stops as a map arrives), and is let go.
@@ -3748,9 +3815,15 @@ Graphics._restoreEffekseerContext = function() {
         const context = effekseer.createContext();
         if (!context) return;
         context.init(gl, this._overlayEffekseerSettings());
+        const old = this._effekseer;
+        const loadAgain = typeof Sprite_Animation !== "undefined"
+            ? Sprite_Animation.overlayReplaced(globalThis.SceneManager?._scene, old) : null;
         this._effekseer = context;
         if (typeof EffectManager !== "undefined") EffectManager._cache = {};
+        // The old one's memory is Effekseer's own (WebAssembly): nothing else frees it.
+        try { if (old) effekseer.releaseContext(old); } catch (e) { /* its GL objects went with the context */ }
         this.rearmEffekseerState();
+        loadAgain?.();
     } catch (e) {
         console.error("Graphics._restoreEffekseerContext failed:", e);
     }
@@ -4496,6 +4569,7 @@ Bitmap.prototype.destroy = function() {
     this._revokeObjectUrl();
     this._animation = null;
     if (this._baseTexture) {
+        Bitmap.releaseDecoded(this._baseTexture.source, false);
         this._baseTexture.destroy();
         this._baseTexture = null;
     }
@@ -5475,10 +5549,150 @@ Bitmap.prototype._onLoad = function() {
         this._requestBytes(this._url);
         return;
     }
+    if (this._decodeInBackground()) return;
+    this._finishLoad(null);
+};
+// A plugin that wraps _onLoad may use the texture as soon as the original returns: then nothing is held back.
+Bitmap._ownOnLoad = Bitmap.prototype._onLoad;
+
+/** The picture is ready to draw; `decoded` is its pixels already unpacked (an ImageBitmap), or null. */
+Bitmap.prototype._finishLoad = function(decoded) {
     this._revokeObjectUrl();
     this._loadingState = "loaded";
     this._createBaseTexture(this._image);
+    if (decoded) Bitmap._holdDecoded(this._baseTexture.source, decoded);
     this._callLoadListeners();
+};
+
+//-----------------------------------------------------------------------------
+// Pictures unpacked in the background.
+//
+// A loaded <img> still holds its file packed. The browser unpacks it on the
+// main thread, inside the first draw that sends it to the graphics card: a
+// 2048 x 1024 picture held one frame for 40 ms (i7-6700K, GTX 1080). The image
+// worker (Reactor3D.ImageWorker) unpacks it instead, and the bitmap counts as
+// loading until that is done, so a scene that waits for its pictures waits for
+// this too. The unpacked pixels are kept beside the texture source, used by
+// its first upload (pixi_compat's image uploader) or by the tile atlas
+// (Tilemap.Layer._paintV8Atlas) and let go; `image` stays
+// the <img>, so drawing from it, later uploads and plugins see no difference.
+// No worker, a picture already in the browser's memory, an animated, vector,
+// small or oversized one, a 3D map, a battle being set up, a one-core machine
+// or a full budget: loaded as before.
+
+/** False unpacks every picture in its first draw, as before. */
+Bitmap.BACKGROUND_DECODE = true;
+// A smaller picture unpacks in a fraction of a millisecond.
+Bitmap.DECODE_MIN_PIXELS = 128 * 128;
+// In a running scene nothing waits for a picture and it shows a frame or two later (a character's running sheet
+// went missing for them): only one whose unpacking would hold the game up is worth that.
+Bitmap.DECODE_MIN_PIXELS_RUNNING = 1024 * 512;
+// A picture the worker has not answered for by then is loaded without it.
+Bitmap.DECODE_PATIENCE_MS = 1000;
+// Unpacked pixels in memory at once, being made or waiting for their first draw, and how long they wait for it.
+Bitmap.DECODE_HELD_BYTES = 256 * 1024 * 1024;
+Bitmap.DECODE_HELD_BYTES_LOW_MEMORY = 64 * 1024 * 1024;
+Bitmap.DECODE_HELD_MS = 10000;
+Bitmap.decodeStats = { asked: 0, used: 0, unused: 0, failed: 0 };
+Bitmap._decodeBytes = 0;
+Bitmap._decodedHeld = new Set();
+Bitmap._decodedTimer = null;
+
+Bitmap.prototype._canDecodeInBackground = function() {
+    const image = this._image;
+    if (!Bitmap.BACKGROUND_DECODE || Bitmap.prototype._onLoad !== Bitmap._ownOnLoad) return false;
+    if (!image || this._animation || Bitmap._mimeType(this._url) === "image/svg+xml") return false;
+    // _startLoading takes the handler away when the browser still had the file: whoever asked finds the picture
+    // ready at once, so none is late in a running scene. A scene being set up waits for all its pictures anyway,
+    // and most of a map's come this way after the first visit.
+    if (!image.onload && !Bitmap._sceneWaitsForPictures()) return false;
+    if (typeof PIXI === "undefined" || !PIXI.TextureSource || !PIXI.glUploadImageResource || !PIXI.glUploadImageResource.__reactorDecoded) return false;
+    if (typeof Reactor3D === "undefined" || !Reactor3D.ImageWorker) return false;
+    if (typeof window !== "undefined" && window.reactor && window.reactor.projectController) return false;
+    // On a 3D map the pictures go to the 3D renderer, which unpacks its own.
+    if (typeof $dataMap !== "undefined" && $dataMap && Reactor3D.isMap3D && Reactor3D.isMap3D($dataMap)) return false;
+    // With one core there is no other to unpack on: the pictures only came later (a map change 1.6 s for 1.25).
+    if (typeof navigator !== "undefined" && navigator.hardwareConcurrency === 1) return false;
+    const waits = Bitmap._sceneWaitsForPictures();
+    // A battle uses few of the pictures it asks for as it starts, and its first frame gained nothing.
+    if (waits && typeof Scene_Battle === "function" && SceneManager._scene instanceof Scene_Battle) return false;
+    const width = image.naturalWidth, height = image.naturalHeight, side = Math.max(width, height);
+    if (!(width * height >= (waits ? Bitmap.DECODE_MIN_PIXELS : Bitmap.DECODE_MIN_PIXELS_RUNNING)) || (side > 2048 && side > Bitmap.textureLimit())) return false;
+    const low = typeof Reactor3D.lowMemory === "function" && Reactor3D.lowMemory();
+    return Bitmap._decodeBytes + width * height * 4 <= (low ? Bitmap.DECODE_HELD_BYTES_LOW_MEMORY : Bitmap.DECODE_HELD_BYTES);
+};
+
+Bitmap._sceneWaitsForPictures = function() {
+    const scene = typeof SceneManager !== "undefined" ? SceneManager._scene : null;
+    return !!scene && typeof scene.isStarted === "function" && !scene.isStarted();
+};
+
+/** Has the image worker unpack this loaded picture and finishes the load afterwards; false when it is not to. */
+Bitmap.prototype._decodeInBackground = function() {
+    if (!this._canDecodeInBackground()) return false;
+    const image = this._image, handler = image.onload, bytes = image.naturalWidth * image.naturalHeight * 4;
+    // Alpha as the graphics card wants it: the upload is then a plain copy.
+    const job = Reactor3D.ImageWorker.bitmap(image, { premultiplyAlpha: "premultiply" });
+    if (!job) return false;
+    Bitmap.decodeStats.asked++;
+    Bitmap._decodeBytes += bytes;
+    let settled = false;
+    const settle = decoded => {
+        if (settled) {
+            if (decoded) decoded.close();
+            return;
+        }
+        settled = true;
+        clearTimeout(timer);
+        Bitmap._decodeBytes -= bytes;
+        if (decoded && (decoded.width !== image.naturalWidth || decoded.height !== image.naturalHeight)) {
+            decoded.close();
+            decoded = null;
+        }
+        if (!decoded) Bitmap.decodeStats.failed++;
+        // Loaded again meanwhile, or given up (its handler taken away).
+        if (this._image !== image || image.onload !== handler || this._loadingState !== "loading") {
+            if (decoded) decoded.close();
+            return;
+        }
+        this._finishLoad(decoded);
+    };
+    const timer = setTimeout(() => settle(null), Bitmap.DECODE_PATIENCE_MS);
+    job.then(settle, () => settle(null));
+    return true;
+};
+
+Bitmap._holdDecoded = function(source, decoded) {
+    if (!source) {
+        decoded.close();
+        return;
+    }
+    const held = { source, decoded, bytes: decoded.width * decoded.height * 4, until: performance.now() + Bitmap.DECODE_HELD_MS };
+    source.__rrDecoded = held;
+    Bitmap._decodedHeld.add(held);
+    Bitmap._decodeBytes += held.bytes;
+    if (Bitmap._decodedTimer === null) Bitmap._decodedTimer = setTimeout(Bitmap._sweepDecoded, Bitmap.DECODE_HELD_MS);
+};
+
+/** Lets a source's unpacked pixels go: after its first upload (`used`), or when nothing drew it. */
+Bitmap.releaseDecoded = function(source, used) {
+    const held = source && source.__rrDecoded;
+    if (!held) return;
+    source.__rrDecoded = null;
+    Bitmap._decodedHeld.delete(held);
+    Bitmap._decodeBytes -= held.bytes;
+    Bitmap.decodeStats[used ? "used" : "unused"]++;
+    held.decoded.close();
+};
+
+Bitmap._sweepDecoded = function() {
+    const now = performance.now();
+    let next = Infinity;
+    for (const held of [...Bitmap._decodedHeld]) {
+        if (held.until <= now) Bitmap.releaseDecoded(held.source, false);
+        else next = Math.min(next, held.until);
+    }
+    Bitmap._decodedTimer = next < Infinity ? setTimeout(Bitmap._sweepDecoded, next - now + 1) : null;
 };
 
 Bitmap._mimeType = function(url) {

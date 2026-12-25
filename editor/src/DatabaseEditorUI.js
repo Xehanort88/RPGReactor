@@ -65,6 +65,8 @@ class DatabaseEditorUI {
         this.steamEditor = typeof DatabaseSteamEditor !== 'undefined' ? new DatabaseSteamEditor(databaseManager) : null;
         this.characterCreationEditor = typeof DatabaseCharacterCreationEditor !== 'undefined' ? new DatabaseCharacterCreationEditor(databaseManager) : null;
         this.system2Editor = new DatabaseSystem2Editor(databaseManager, { getCurrentProject: () => this.currentProject }, this.commonUI, this);
+        this.elementsEditor = typeof DatabaseElementsEditor !== 'undefined'
+            ? new DatabaseElementsEditor(databaseManager, { getCurrentProject: () => this.currentProject }, this.commonUI) : null;
         this.featuresEditor = typeof DatabaseFeaturesEditor !== 'undefined'
             ? new DatabaseFeaturesEditor(databaseManager, { getCurrentProject: () => this.currentProject }, this.commonUI, this) : null;
         this.controlsEditor = typeof DatabaseControlsEditor !== 'undefined' ? new DatabaseControlsEditor(databaseManager, { getCurrentProject: () => this.currentProject }, this.commonUI, this) : null;
@@ -166,7 +168,7 @@ class DatabaseEditorUI {
      * tab keeps the name as typed.
      */
     paintDatabaseListName(span, text, type) {
-        if (type === 'quests' && window.RRIconCodes) window.RRIconCodes.paint(span, text);
+        if ((type === 'quests' || type === 'elements') && window.RRIconCodes) window.RRIconCodes.paint(span, text);
         else span.textContent = text;
     }
 
@@ -483,9 +485,7 @@ class DatabaseEditorUI {
         const detailEl = document.getElementById('database-detail');
         const showListPanel = options.showListPanel !== false;
 
-        if (navEl && navEl.children.length === 0) {
-            this.setupDatabaseNavigation();
-        }
+        if (navEl) this.syncDatabaseNavigation(navEl);
 
         this.cleanupDatabaseListChrome();
         this.setActiveDatabaseNav(type);
@@ -1054,6 +1054,12 @@ class DatabaseEditorUI {
                 this.refreshDatabaseSections();
                 return;
             }
+            case 'elements': {
+                const { detailEl } = this.prepareDatabaseSection('elements', this._dbTitle('elements', 'Elements'), { showListPanel: false });
+                this.elementsEditor?.show(detailEl, { select });
+                this.refreshDatabaseSections();
+                return;
+            }
             case 'types': {
                 this.prepareDatabaseSection('types', this._dbTitle('types', 'Types'), { showListPanel: false });
                 // Types editor uses System.json - delegate to callback
@@ -1097,7 +1103,7 @@ class DatabaseEditorUI {
         let selectionAnchorId = null;
         let focusedId = null;
 
-        if (navEl && navEl.children.length === 0) this.setupDatabaseNavigation();
+        if (navEl) this.syncDatabaseNavigation(navEl);
         this._databasePage = type;
         navEl?.querySelectorAll('.database-nav-item').forEach(item => {
             item.classList.toggle('active', item.dataset.type === type);
@@ -1151,6 +1157,59 @@ class DatabaseEditorUI {
         });
         searchInput.addEventListener('blur', () => { searchInput.style.borderColor = 'var(--color-border-input)'; });
         searchContainer.appendChild(searchInput);
+
+        // Folder filter + sort controls (stored editor-only in Database.folders.json)
+        let folderFilter = '';
+        let sortBy = 'id';
+        const collapsedFolders = new Set();
+        const organizeBar = document.createElement('div');
+        organizeBar.className = 'database-organize-bar';
+        organizeBar.style.cssText = 'display:flex;gap:6px;margin-top:6px;align-items:center;';
+        const folderSelect = document.createElement('select');
+        folderSelect.className = 'rr-db-folder-filter';
+        folderSelect.setAttribute('aria-label', tt('Folder'));
+        folderSelect.style.cssText = 'flex:1;min-width:0;padding:3px 6px;background-color:var(--color-bg-panel);border:1px solid var(--color-border-input);border-radius:3px;color:var(--color-text);font-size:11px;';
+        const sortSelect = document.createElement('select');
+        sortSelect.className = 'rr-db-sort-select';
+        sortSelect.setAttribute('aria-label', tt('Sort:'));
+        sortSelect.style.cssText = 'min-width:108px;flex:0 0 auto;padding:3px 6px;background-color:var(--color-bg-panel);border:1px solid var(--color-border-input);border-radius:3px;color:var(--color-text);font-size:11px;';
+        for (const [val, label] of [['id', 'By ID'], ['name', 'By Name'], ['folder', 'By Folder']]) {
+            const opt = document.createElement('option');
+            opt.value = val;
+            opt.textContent = tt(label);
+            sortSelect.appendChild(opt);
+        }
+        const syncFolderFilter = () => {
+            const validIds = data.map(e => e?.id).filter(Boolean);
+            const folders = this.databaseManager.getSectionFolders?.(type, validIds) || [];
+            const prev = folderFilter;
+            folderSelect.innerHTML = '';
+            const allOpt = document.createElement('option');
+            allOpt.value = '';
+            allOpt.textContent = tt('All Folders');
+            folderSelect.appendChild(allOpt);
+            for (const name of folders) {
+                const opt = document.createElement('option');
+                opt.value = name;
+                opt.textContent = name;
+                opt.setAttribute('data-rr-i18n-skip', '');
+                folderSelect.appendChild(opt);
+            }
+            if (folders.length > 0) {
+                const noneOpt = document.createElement('option');
+                noneOpt.value = globalThis.RREditorFolders?.UNASSIGNED || '__none__';
+                noneOpt.textContent = tt('Uncategorized');
+                folderSelect.appendChild(noneOpt);
+            }
+            const validValues = new Set(['', ...folders, ...(folders.length > 0 ? [globalThis.RREditorFolders?.UNASSIGNED || '__none__'] : [])]);
+            folderFilter = validValues.has(prev) ? prev : '';
+            folderSelect.value = folderFilter;
+        };
+        syncFolderFilter();
+        organizeBar.appendChild(folderSelect);
+        organizeBar.appendChild(sortSelect);
+        searchContainer.appendChild(organizeBar);
+
         if(type==='actionSequences'){
             const starters=document.createElement('button');starters.type='button';starters.className='rr-btn-secondary';starters.style.cssText='width:100%;margin-top:6px';starters.textContent=tt('Add Starter Sequences');
             starters.onclick=()=>{snapshotForUndo();const added=ReactorBattleData.addStarters(this.databaseManager.data.actionSequences);if(!added.length)return;this.databaseManager.mutationGeneration++;listSession.mutationGeneration++;refreshData();refreshList();selectIds([added[0].id]);};searchContainer.append(starters);
@@ -1172,7 +1231,16 @@ class DatabaseEditorUI {
                 if (remove) remove.disabled = !data.some(entry => !entry.stockVehicle && selectedIds.has(entry.id));
             }
         };
-        const getSelectedEntries = () => filteredData
+        let activeGroups = null;
+        const getVisibleEntries = () => {
+            if (!activeGroups) return filteredData;
+            const visible = [];
+            for (const group of activeGroups) {
+                if (!collapsedFolders.has(group.folder || '__none__')) visible.push(...group.items);
+            }
+            return visible;
+        };
+        const getSelectedEntries = () => getVisibleEntries()
             .filter(entry => selectedIds.has(entry.id) && !entry.stockVehicle)
             .map(entry => this.databaseManager.data[type]?.[entry.id] || entry);
         const selectIds = (ids, focusId = null, showDetail = true) => {
@@ -1187,35 +1255,159 @@ class DatabaseEditorUI {
             else { this.cleanupDatabaseDetail(); detailEl.innerHTML = this._selectEntryMarkup(type); }
         };
         const selectRange = (toId) => {
-            const anchorIndex = filteredData.findIndex(entry => entry.id === selectionAnchorId);
-            const targetIndex = filteredData.findIndex(entry => entry.id === toId);
+            const visible = getVisibleEntries();
+            const anchorIndex = visible.findIndex(entry => entry.id === selectionAnchorId);
+            const targetIndex = visible.findIndex(entry => entry.id === toId);
             if (anchorIndex < 0 || targetIndex < 0) return;
             selectedIds.clear();
             const start = Math.min(anchorIndex, targetIndex);
             const end = Math.max(anchorIndex, targetIndex);
-            filteredData.slice(start, end + 1).forEach(entry => selectedIds.add(entry.id));
+            visible.slice(start, end + 1).forEach(entry => selectedIds.add(entry.id));
         };
 
         // Keep one continuous list, appending in batches for large databases.
+        const renderEntryItem = entry => {
+            const labels = this.databaseEntryLabels(entry, type);
+            const entryFolder = this.databaseManager.getEntryFolder?.(type, entry.id) || '';
+            const item = document.createElement('div');
+            item.className = 'database-list-item';
+            item.dataset.entryId = String(entry.id);
+            item.dataset.entryName = labels.primary;
+            if (entryFolder) item.dataset.folder = entryFolder;
+            item.setAttribute('role', 'option');
+            item.setAttribute('aria-selected', String(selectedIds.has(entry.id)));
+            if (selectedIds.has(entry.id)) item.classList.add('selected');
+
+            const nameSpan = document.createElement('span');
+            nameSpan.className = 'database-list-name';
+            this.paintDatabaseListName(nameSpan, labels.primary, type);
+            const idSpan = document.createElement('span');
+            idSpan.className = 'database-list-id';
+            idSpan.textContent = entry.stockVehicle ? '' : `#${entry.id}`;
+            if (this.listIconTypes.includes(type)) {
+                const iconSpan = document.createElement('span');
+                iconSpan.className = 'database-list-icon';
+                this.applyListIcon(iconSpan, entry, type);
+                item.appendChild(iconSpan);
+            }
+            item.appendChild(nameSpan);
+            if (labels.secondary) {
+                const altSpan = document.createElement('span');
+                altSpan.className = 'database-list-alt';
+                altSpan.textContent = labels.secondary;
+                item.appendChild(altSpan);
+            }
+            if (entryFolder && sortBy !== 'folder') {
+                const folderSpan = document.createElement('span');
+                folderSpan.className = 'database-list-folder';
+                folderSpan.textContent = entryFolder;
+                folderSpan.setAttribute('data-rr-i18n-skip', '');
+                folderSpan.style.cssText = 'font-size:10px;padding:1px 5px;border-radius:3px;background:var(--color-bg-menubar);color:var(--color-text-muted);margin-left:auto;margin-right:4px;max-width:84px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex-shrink:0;';
+                item.appendChild(folderSpan);
+            }
+            item.appendChild(idSpan);
+
+            item.addEventListener('click', event => {
+                listEl.focus();
+                if (event.shiftKey && selectionAnchorId !== null) {
+                    selectRange(entry.id);
+                } else if (event.ctrlKey || event.metaKey) {
+                    if (selectedIds.has(entry.id)) selectedIds.delete(entry.id);
+                    else selectedIds.add(entry.id);
+                    selectionAnchorId = entry.id;
+                } else {
+                    selectedIds.clear();
+                    selectedIds.add(entry.id);
+                    selectionAnchorId = entry.id;
+                }
+                focusedId = selectedIds.has(entry.id)
+                    ? entry.id
+                    : (getSelectedEntries().at(-1)?.id ?? null);
+                applySelection();
+                const focusedEntry = this.databaseManager.data[type]?.[focusedId] || data.find(entry => entry.id === focusedId);
+                if (focusedEntry) this.showDatabaseDetail(focusedEntry, type, { reuse: true });
+                else { this.cleanupDatabaseDetail(); detailEl.innerHTML = this._selectEntryMarkup(type); }
+            });
+            item.addEventListener('contextmenu', event => {
+                event.preventDefault();
+                listEl.focus();
+                if (!selectedIds.has(entry.id)) {
+                    selectedIds.clear();
+                    selectedIds.add(entry.id);
+                    selectionAnchorId = entry.id;
+                }
+                focusedId = entry.id;
+                applySelection();
+                this.showDatabaseDetail(this.databaseManager.data[type]?.[entry.id] || entry, type, { reuse: true });
+                if (!entry.stockVehicle) this.showListContextMenu(event.clientX, event.clientY, entry, data, type, populateList, searchInput, detailEl);
+            });
+            return item;
+        };
+
         const populateList = (filterText = '', append = false, options = {}) => {
             const previousScrollTop = listEl.scrollTop;
             const previousRenderedCount = renderedCount;
             if (!append) {
+                syncFolderFilter();
                 listEl.innerHTML = '';
                 renderedCount = 0;
                 const query = filterText.toLowerCase();
-                filteredData = query ? data.filter(entry => {
+                const matched = query ? data.filter(entry => {
                     const name = (entry.name || this._t('common.unnamed')).toLowerCase();
                     const editorName = this.getEditorName(type, entry.id).toLowerCase();
+                    const folderName = (this.databaseManager.getEntryFolder?.(type, entry.id) || '').toLowerCase();
                     return name.includes(query) || editorName.includes(query)
+                        || folderName.includes(query)
                         || String(entry.id || '').includes(query);
                 }) : data;
+                if (globalThis.RREditorFolders) {
+                    const organized = globalThis.RREditorFolders.groupAndSort(matched, {
+                        getId: entry => entry.id,
+                        getName: entry => this.databaseEntryLabels(entry, type).primary,
+                        getFolder: entry => this.databaseManager.getEntryFolder?.(type, entry.id) || '',
+                        sortBy,
+                        folderFilter
+                    });
+                    filteredData = organized.items;
+                    activeGroups = folderFilter ? null : organized.groups;
+                } else {
+                    filteredData = matched;
+                    activeGroups = null;
+                }
                 if (options.resetSelection) {
                     selectedIds.clear();
                     selectionAnchorId = null;
                     focusedId = null;
                 }
             }
+
+            if (activeGroups && !append) {
+                for (const group of activeGroups) {
+                    const key = group.folder || '__none__';
+                    const collapsed = collapsedFolders.has(key);
+                    const header = document.createElement('div');
+                    header.className = 'database-folder-header';
+                    header.dataset.folder = key;
+                    header.setAttribute('data-rr-i18n-skip', '');
+                    header.style.cssText = 'display:flex;align-items:center;gap:6px;padding:5px 8px;font-size:11px;font-weight:600;color:var(--color-text-muted);background:var(--color-bg-menubar);border-bottom:1px solid var(--color-border);cursor:pointer;user-select:none;';
+                    header.textContent = `${collapsed ? '▸' : '▾'} ${group.folder || tt('Uncategorized')} (${group.items.length})`;
+                    header.addEventListener('click', () => {
+                        if (collapsedFolders.has(key)) collapsedFolders.delete(key);
+                        else collapsedFolders.add(key);
+                        populateList(searchInput.value, false, { preserveScroll: true });
+                    });
+                    listEl.appendChild(header);
+                    if (!collapsed) {
+                        for (const entry of group.items) {
+                            listEl.appendChild(renderEntryItem(entry));
+                        }
+                    }
+                }
+                renderedCount = filteredData.length;
+                if (options.preserveScroll) listEl.scrollTop = previousScrollTop;
+                return;
+            }
+
             let requiredIndex = focusedId === null ? -1 : filteredData.findIndex(entry => entry.id === focusedId);
             const targetCount = type === 'animations'
                 ? filteredData.length
@@ -1225,76 +1417,22 @@ class DatabaseEditorUI {
             const end = Math.min(targetCount, filteredData.length);
             const visibleData = filteredData.slice(renderedCount, end);
 
-            visibleData.forEach(entry => {
-                const labels = this.databaseEntryLabels(entry, type);
-                const item = document.createElement('div');
-                item.className = 'database-list-item';
-                item.dataset.entryId = String(entry.id);
-                item.dataset.entryName = labels.primary;
-                item.setAttribute('role', 'option');
-                item.setAttribute('aria-selected', String(selectedIds.has(entry.id)));
-                if (selectedIds.has(entry.id)) item.classList.add('selected');
-
-                const nameSpan = document.createElement('span');
-                nameSpan.className = 'database-list-name';
-                this.paintDatabaseListName(nameSpan, labels.primary, type);
-                const idSpan = document.createElement('span');
-                idSpan.className = 'database-list-id';
-                idSpan.textContent = entry.stockVehicle ? '' : `#${entry.id}`;
-                if (this.listIconTypes.includes(type)) {
-                    const iconSpan = document.createElement('span');
-                    iconSpan.className = 'database-list-icon';
-                    this.applyListIcon(iconSpan, entry, type);
-                    item.appendChild(iconSpan);
-                }
-                item.appendChild(nameSpan);
-                if (labels.secondary) {
-                    const altSpan = document.createElement('span');
-                    altSpan.className = 'database-list-alt';
-                    altSpan.textContent = labels.secondary;
-                    item.appendChild(altSpan);
-                }
-                item.appendChild(idSpan);
-
-                item.addEventListener('click', event => {
-                    listEl.focus();
-                    if (event.shiftKey && selectionAnchorId !== null) {
-                        selectRange(entry.id);
-                    } else if (event.ctrlKey || event.metaKey) {
-                        if (selectedIds.has(entry.id)) selectedIds.delete(entry.id);
-                        else selectedIds.add(entry.id);
-                        selectionAnchorId = entry.id;
-                    } else {
-                        selectedIds.clear();
-                        selectedIds.add(entry.id);
-                        selectionAnchorId = entry.id;
-                    }
-                    focusedId = selectedIds.has(entry.id)
-                        ? entry.id
-                        : (getSelectedEntries().at(-1)?.id ?? null);
-                    applySelection();
-                    const focusedEntry = this.databaseManager.data[type]?.[focusedId] || data.find(entry => entry.id === focusedId);
-                    if (focusedEntry) this.showDatabaseDetail(focusedEntry, type, { reuse: true });
-                    else { this.cleanupDatabaseDetail(); detailEl.innerHTML = this._selectEntryMarkup(type); }
-                });
-                item.addEventListener('contextmenu', event => {
-                    event.preventDefault();
-                    listEl.focus();
-                    if (!selectedIds.has(entry.id)) {
-                        selectedIds.clear();
-                        selectedIds.add(entry.id);
-                        selectionAnchorId = entry.id;
-                    }
-                    focusedId = entry.id;
-                    applySelection();
-                    this.showDatabaseDetail(this.databaseManager.data[type]?.[entry.id] || entry, type, { reuse: true });
-                    if (!entry.stockVehicle) this.showListContextMenu(event.clientX, event.clientY, entry, data, type, populateList, searchInput, detailEl);
-                });
-                listEl.appendChild(item);
-            });
+            visibleData.forEach(entry => listEl.appendChild(renderEntryItem(entry)));
             renderedCount = end;
             if (!append && options.preserveScroll) listEl.scrollTop = previousScrollTop;
         };
+
+        folderSelect.addEventListener('change', () => {
+            folderFilter = folderSelect.value;
+            populateList(searchInput.value, false, { resetSelection: false });
+            if (focusedId !== null && !filteredData.some(entry => entry.id === focusedId)) {
+                selectIds([], null, true);
+            }
+        });
+        sortSelect.addEventListener('change', () => {
+            sortBy = sortSelect.value;
+            populateList(searchInput.value, false, { preserveScroll: false });
+        });
 
         const refreshData = () => {
             data.length = 0;
@@ -1311,7 +1449,7 @@ class DatabaseEditorUI {
             get focusedId() { return focusedId; },
             getSelectedEntries,
             selectIds,
-            selectAll: () => selectIds(filteredData.map(entry => entry.id), focusedId, false),
+            selectAll: () => selectIds(getVisibleEntries().map(entry => entry.id), focusedId, false),
             refresh: () => { refreshData(); refreshList(); },
             // Select one entry and put it on screen. The list renders in
             // batches, so an entry past the rendered window has no row to
@@ -1319,6 +1457,10 @@ class DatabaseEditorUI {
             // it does off focusedId, set by selectIds just above.
             reveal: (id) => {
                 if (!filteredData.some(entry => entry.id === id)) return false;
+                if (activeGroups) {
+                    const group = activeGroups.find(g => g.items.some(e => e.id === id));
+                    if (group) collapsedFolders.delete(group.folder || '__none__');
+                }
                 selectIds([id], id);
                 populateList(searchInput.value, false, { preserveScroll: true });
                 listEl.querySelector(`[data-entry-id="${id}"]`)?.scrollIntoView({ block: 'center' });
@@ -1336,6 +1478,7 @@ class DatabaseEditorUI {
         const snapshotForUndo = () => { undoStack.push({
             entries: DatabaseEditorUI.carryStructureMemory(type, this.databaseManager.data[type], JSON.parse(JSON.stringify(this.databaseManager.data[type]))),
             editorNames: JSON.parse(JSON.stringify(this.databaseManager.data.editorNames)),
+            editorFolders: JSON.parse(JSON.stringify(this.databaseManager.data.editorFolders || null)),
             battlePresentation: JSON.parse(JSON.stringify(this.databaseManager.data.battlePresentation||null)),
             // Clearing an interface also takes it off System's scenes; a tileset carries its 3D classes.
             interfaceAssignments: type === 'userInterfaces' ? this.interfaceAssignments() : null,
@@ -1369,6 +1512,7 @@ class DatabaseEditorUI {
             const snapshot = undoStack.pop();
             this.databaseManager.data[type] = snapshot.entries;
             this.databaseManager.data.editorNames = snapshot.editorNames;
+            if (snapshot.editorFolders !== undefined) this.databaseManager.data.editorFolders = snapshot.editorFolders;
             this.databaseManager.data.battlePresentation = snapshot.battlePresentation;
             if (snapshot.interfaceAssignments && this.databaseManager.data.system) Object.assign(this.databaseManager.data.system, snapshot.interfaceAssignments);
             if (snapshot.tileset3d !== undefined) this.databaseManager.data.tileset3d = snapshot.tileset3d;
@@ -1534,15 +1678,16 @@ class DatabaseEditorUI {
             if (this._keyFollowsDetailClick(event, detailEl)) return;
             const key = event.key.toLowerCase();
             if (key === 'arrowup' || key === 'arrowdown') {
-                if (filteredData.length === 0) return;
+                const visible = getVisibleEntries();
+                if (visible.length === 0) return;
                 event.preventDefault();
                 event.stopPropagation();
-                const currentIndex = filteredData.findIndex(entry => entry.id === focusedId);
+                const currentIndex = visible.findIndex(entry => entry.id === focusedId);
                 const delta = key === 'arrowup' ? -1 : 1;
                 const nextIndex = currentIndex < 0
-                    ? (delta > 0 ? 0 : filteredData.length - 1)
-                    : Math.max(0, Math.min(filteredData.length - 1, currentIndex + delta));
-                const next = filteredData[nextIndex];
+                    ? (delta > 0 ? 0 : visible.length - 1)
+                    : Math.max(0, Math.min(visible.length - 1, currentIndex + delta));
+                const next = visible[nextIndex];
                 if (!next || next.id === focusedId) return;
                 if (event.shiftKey && selectionAnchorId !== null) {
                     selectRange(next.id);
@@ -1553,7 +1698,8 @@ class DatabaseEditorUI {
                     selectIds([next.id], next.id);
                 }
                 listEl.focus({ preventScroll: true });
-                while (nextIndex >= renderedCount) populateList(searchInput.value, true);
+                const fullIndex = filteredData.findIndex(entry => entry.id === next.id);
+                while (fullIndex >= renderedCount) populateList(searchInput.value, true);
                 listEl.querySelector(`[data-entry-id="${next.id}"]`)?.scrollIntoView({ block: 'nearest' });
                 return;
             }
@@ -1645,11 +1791,64 @@ class DatabaseEditorUI {
                 if (session?.type === type) session.selectAll();
             }, enabled: true },
         ];
+        if (globalThis.RREditorFolders) {
+            const ids = selectedEntries.map(e => e?.id).filter(Boolean);
+            const currentFolder = ids.length ? (this.databaseManager.getEntryFolder?.(type, ids[0]) || '') : '';
+            const anyFolder = ids.some(id => !!this.databaseManager.getEntryFolder?.(type, id));
+            const listSession = this._activeDatabaseList?.type === type ? this._activeDatabaseList : null;
+            items.push({ separator: true });
+            items.push({
+                label: window.I18n ? window.I18n.tText('Set Folder...') : 'Set Folder...',
+                action: async () => {
+                    const tt = text => window.I18n ? window.I18n.tText(text) : text;
+                    const validIds = data.map(e => e?.id).filter(Boolean);
+                    const existing = this.databaseManager.getSectionFolders?.(type, validIds) || [];
+                    const foldersApi = globalThis.RREditorFolders;
+                    const result = typeof foldersApi?.pickFolder === 'function'
+                        ? await foldersApi.pickFolder({
+                            existing,
+                            current: currentFolder,
+                            title: 'Set Folder...',
+                            message: 'Folder',
+                            doc: menu.ownerDocument || document
+                        })
+                        : await RRDialog.prompt(tt('Folder name (leave blank to remove):') + (existing.length ? `\n\n${tt('Folder')}: ${existing.join(', ')}` : ''), {
+                            title: tt('Set Folder...'),
+                            value: currentFolder
+                        });
+                    if (result === null) return;
+                    if (listSession && this._activeDatabaseList !== listSession) return;
+                    this._snapshotForUndo?.();
+                    if (listSession) listSession.mutationGeneration++;
+                    this.databaseManager.setEntriesFolder(type, ids, result);
+                    populateList(searchInput.value, false, { preserveScroll: true });
+                },
+                enabled: ids.length > 0
+            });
+            if (anyFolder) {
+                items.push({
+                    label: window.I18n ? window.I18n.tText('Remove from Folder') : 'Remove from Folder',
+                    action: () => {
+                        if (listSession && this._activeDatabaseList !== listSession) return;
+                        this._snapshotForUndo?.();
+                        if (listSession) listSession.mutationGeneration++;
+                        this.databaseManager.setEntriesFolder(type, ids, '');
+                        populateList(searchInput.value, false, { preserveScroll: true });
+                    },
+                    enabled: true
+                });
+            }
+        }
         if (DatabaseReferenceFinder.targetTypes.includes(type)) {
             items.push({ separator: true });
             items.push({
                 label: window.I18n ? window.I18n.tText('Referenced by') : 'Referenced by',
                 action: () => this.showReferencesModal(this.databaseManager.data[type]?.[entry.id] || entry, type),
+                enabled: true
+            });
+            items.push({
+                label: window.I18n ? window.I18n.tText('Replace References...') : 'Replace References...',
+                action: () => this.promptReplaceReferences(this.databaseManager.data[type]?.[entry.id] || entry, type),
                 enabled: true
             });
         }
@@ -1698,9 +1897,14 @@ class DatabaseEditorUI {
             ? window.I18n.tEventCommandName(reference.where)
             : tt(reference.where);
         const references = this.referenceFinder.findReferences(type, entry?.id);
+        const mapOptions = this._referenceMapOptions();
+        const mapReferences = this.referenceFinder.findMapReferences
+            ? this.referenceFinder.findMapReferences(type, entry?.id, mapOptions)
+            : [];
+        const totalRefs = references.length + mapReferences.length;
         // Group order follows the database navigation, so the modal reads in
         // the same order as the sidebar the rows jump into.
-        const order = [...DatabaseReferenceFinder.targetTypes, 'system'];
+        const order = [...DatabaseReferenceFinder.targetTypes, 'elements', 'system'];
         references.sort((a, b) => (order.indexOf(a.type) - order.indexOf(b.type)) || (a.id - b.id));
 
         const overlay = document.createElement('div');
@@ -1712,7 +1916,7 @@ class DatabaseEditorUI {
         const header = document.createElement('div');
         header.className = 'rr-modal-header';
         header.innerHTML = `
-            <div class="rr-modal-title">${rrEscapeHtml(tt('Referenced by'))}${references.length ? ` (${references.length})` : ''}</div>
+            <div class="rr-modal-title">${rrEscapeHtml(tt('Referenced by'))}${totalRefs ? ` (${totalRefs})` : ''}</div>
             <button class="rr-modal-close" type="button">&times;</button>
         `;
 
@@ -1739,10 +1943,12 @@ class DatabaseEditorUI {
             close();
         };
 
-        if (references.length === 0) {
+        if (totalRefs === 0) {
             const empty = document.createElement('div');
             empty.style.cssText = 'padding: 28px 4px; text-align: center; color: var(--color-text-muted); font-size: 13px;';
-            empty.textContent = tt('Nothing in the database references this entry.');
+            empty.textContent = tt(mapOptions.projectPath || mapOptions.currentMap
+                ? 'Nothing in the database or maps references this entry.'
+                : 'Nothing in the database references this entry.');
             body.appendChild(empty);
         } else {
             let group = null;
@@ -1758,10 +1964,30 @@ class DatabaseEditorUI {
                 }
                 body.appendChild(this._referenceRow(reference, translateWhere, close));
             });
+            if (mapReferences.length > 0) {
+                const heading = document.createElement('div');
+                heading.style.cssText = 'margin: 14px 0 4px; font-size: 11px; font-weight: 700; letter-spacing: 0.5px; text-transform: uppercase; color: var(--color-accent-bright);';
+                heading.textContent = tt('Maps');
+                body.appendChild(heading);
+                mapReferences.forEach(reference => {
+                    body.appendChild(this._mapReferenceRow(reference, translateWhere, close));
+                });
+            }
         }
 
         const footer = document.createElement('div');
         footer.className = 'rr-modal-footer';
+        if (totalRefs > 0 && this.referenceFinder.remapReferences) {
+            const replaceBtn = document.createElement('button');
+            replaceBtn.type = 'button';
+            replaceBtn.className = 'rr-btn-secondary rr-references-replace-btn';
+            replaceBtn.textContent = tt('Replace References...');
+            replaceBtn.addEventListener('click', () => {
+                close();
+                this.promptReplaceReferences(entry, type);
+            });
+            footer.appendChild(replaceBtn);
+        }
         const closeBtn = document.createElement('button');
         closeBtn.type = 'button';
         closeBtn.className = 'rr-btn-secondary';
@@ -1781,7 +2007,9 @@ class DatabaseEditorUI {
 
     /** One clickable row of the Referenced by list. */
     _referenceRow(reference, translateWhere, close) {
-        const source = this.databaseManager.data?.[reference.type]?.[reference.id] || null;
+        // An element is a name in System.json's list, not a record.
+        const source = reference.type === 'elements' ? { id: reference.id, name: this.databaseManager.getSystem?.()?.elements?.[reference.id] || '' }
+            : this.databaseManager.data?.[reference.type]?.[reference.id] || null;
         const row = document.createElement('div');
         row.className = 'database-list-item rr-reference-row';
         row.style.cssText = 'border-bottom: 1px solid var(--color-bg-menubar); border-radius: 3px;';
@@ -1843,6 +2071,147 @@ class DatabaseEditorUI {
             open();
         });
         return row;
+    }
+
+    _referenceMapOptions() {
+        const reactor = typeof window !== 'undefined' ? window.reactor : null;
+        const pc = reactor?.projectController;
+        const project = pc?.getCurrentProject ? pc.getCurrentProject() : null;
+        const eventManager = reactor?.eventManager || pc?.eventManager;
+        return {
+            projectPath: project?.path || this.databaseManager?.projectPath || null,
+            currentMap: eventManager?.currentMap || null
+        };
+    }
+
+    _mapReferenceRow(reference, translateWhere, close) {
+        const tt = text => window.I18n ? window.I18n.tText(text) : text;
+        const row = document.createElement('div');
+        row.className = 'database-list-item rr-reference-row rr-map-reference-row';
+        row.style.cssText = 'border-bottom: 1px solid var(--color-bg-menubar); border-radius: 3px;';
+        row.dataset.mapId = String(reference.mapId);
+        if (reference.eventId) row.dataset.eventId = String(reference.eventId);
+
+        const pad = (n, w = 3) => String(n).padStart(w, '0');
+        const mapLabel = reference.mapName || `${tt('Map')} ${pad(reference.mapId)}`;
+        const nameSpan = document.createElement('span');
+        nameSpan.className = 'database-list-name';
+        nameSpan.textContent = reference.eventId
+            ? `${mapLabel} › ${pad(reference.eventId)} ${reference.eventName || tt('Unnamed Event')}`
+            : mapLabel;
+        row.appendChild(nameSpan);
+
+        const whereSpan = document.createElement('span');
+        whereSpan.className = 'rr-reference-where';
+        whereSpan.style.cssText = 'margin: 0 10px; color: var(--color-text-muted); font-size: 11px; white-space: nowrap;';
+        const parts = [translateWhere(reference)];
+        if (reference.page) parts.push(`${tt('Page')} ${reference.page}`);
+        if (reference.count > 1) parts.push(`×${reference.count}`);
+        whereSpan.textContent = parts.join(' · ');
+        row.appendChild(whereSpan);
+
+        const open = () => {
+            close();
+            const go = typeof window !== 'undefined' ? window.RRGlobalSearch?.navigate : null;
+            if (go && window.rrGlobalSearch) {
+                const target = reference.eventId
+                    ? {
+                        kind: 'mapEvent',
+                        mapId: reference.mapId,
+                        eventId: reference.eventId,
+                        page: reference.page ? reference.page - 1 : 0,
+                        command: Number.isInteger(reference.commandIndex) ? reference.commandIndex : null
+                    }
+                    : { kind: 'map', mapId: reference.mapId };
+                go(window.rrGlobalSearch, target);
+            }
+        };
+        row.tabIndex = 0;
+        row.setAttribute('role', 'button');
+        row.addEventListener('click', open);
+        row.addEventListener('keydown', event => {
+            if (event.key !== 'Enter' && event.key !== ' ') return;
+            event.preventDefault();
+            open();
+        });
+        return row;
+    }
+
+    /** Prompt for a replacement ID and remap all structured Database + Map references to `entry`. */
+    async promptReplaceReferences(entry, type) {
+        if (!entry || !this.referenceFinder?.remapReferences) return;
+        const tt = text => window.I18n ? window.I18n.tText(text) : text;
+        const format = (text, vars) => window.I18n?.formatText
+            ? window.I18n.formatText(text, vars)
+            : text.replace(/\{(\w+)\}/g, (_, k) => String(vars[k] ?? ''));
+        const listSession = this._activeDatabaseList;
+        const maxId = this.databaseManager.getMaxEntries?.(type) || (this.databaseManager.data?.[type]?.length || 1) - 1;
+        const raw = await RRDialog.prompt(
+            tt('Enter the new ID to update all references to this entry across the database and maps:'),
+            { title: tt('Replace References...'), value: String(entry.id) }
+        );
+        if (raw === null) return;
+        if (listSession && this._activeDatabaseList !== listSession) return;
+        const trimmed = String(raw).trim();
+        const targetId = /^\d+$/.test(trimmed) ? Number(trimmed) : NaN;
+        if (targetId === entry.id) return;
+        if (!Number.isInteger(targetId) || targetId <= 0 || targetId > maxId || !this.databaseManager.data?.[type]?.[targetId]) {
+            await RRDialog.alert(
+                format(tt('Enter a valid ID between 1 and {max}.'), { max: maxId }),
+                { title: tt('Replace References...'), kind: 'warning' }
+            );
+            return;
+        }
+        const mapOpts = { ...this._referenceMapOptions(), includeMaps: true };
+        const preview = this.referenceFinder.remapReferences(type, entry.id, targetId, { ...mapOpts, dryRun: true });
+        const total = preview.databaseChanges + preview.mapChanges;
+        if (total === 0) {
+            await RRDialog.alert(tt('No references found to update.'), { title: tt('Replace References...') });
+            return;
+        }
+        const currentMapId = Number(mapOpts.currentMap?.id) || 0;
+        const hasDiskMaps = preview.mapsTouched.some(id => id !== currentMapId);
+        const confirmBody = format(tt('Update {dbCount} database reference(s) and {mapCount} map reference(s) from #{fromId} to #{toId}?'), {
+            dbCount: preview.databaseChanges,
+            mapCount: preview.mapChanges,
+            fromId: entry.id,
+            toId: targetId
+        }) + (hasDiskMaps ? '\n\n' + tt('Map files on disk will be updated immediately and cannot be undone by Cancel.') : '');
+        const ok = await RRDialog.confirm(confirmBody, { title: tt('Replace References...'), ok: tt('Replace') });
+        if (!ok) return;
+        if (listSession && this._activeDatabaseList !== listSession) return;
+        const result = this.referenceFinder.remapReferences(type, entry.id, targetId, mapOpts);
+        if (result.databaseChanges > 0) {
+            if (listSession) listSession.mutationGeneration++;
+            const focusedId = this._activeDatabaseList?.focusedId;
+            if (focusedId) {
+                const activeEntry = this.databaseManager.data?.[this._activeDatabaseList.type]?.[focusedId];
+                if (activeEntry) this.showDatabaseDetail(activeEntry, this._activeDatabaseList.type, { reuse: true });
+            }
+        }
+        const reactor = typeof window !== 'undefined' ? window.reactor : null;
+        const eventManager = reactor?.eventManager || reactor?.projectController?.eventManager;
+        if (currentMapId && result.mapsTouched.includes(currentMapId)) {
+            if (eventManager?.eventEditor?.isOpen?.()) {
+                eventManager.eventEditor.renderCurrentPage?.();
+            }
+            if (type === 'tilesets' && typeof document !== 'undefined' && typeof CustomEvent === 'function') {
+                document.dispatchEvent(new CustomEvent('rr-tileset-saved', { detail: { tilesetId: null } }));
+            }
+        }
+        let summary = format(tt('Updated {dbCount} database reference(s) and {mapCount} map reference(s).'), {
+            dbCount: result.databaseChanges,
+            mapCount: result.mapChanges
+        });
+        if (result.failedMaps?.length) {
+            summary += '\n\n' + format(tt('Some map files could not be saved: {maps}.'), {
+                maps: result.failedMaps.map(id => `Map${String(id).padStart(3, '0')}.json`).join(', ')
+            });
+        }
+        await RRDialog.alert(summary, {
+            title: tt('Replace References...'),
+            kind: result.failedMaps?.length ? 'warning' : undefined
+        });
     }
 
     /**
@@ -2293,7 +2662,7 @@ class DatabaseEditorUI {
                 { name: 'Actors', type: 'actors' }, { name: 'Classes', type: 'classes' }, { name: 'Skills', type: 'skills' },
                 { name: 'Items', type: 'items' }, { name: 'Weapons', type: 'weapons' }, { name: 'Armors', type: 'armors' }] },
             { name: 'Battle', pages: [
-                { name: 'Enemies', type: 'enemies' }, { name: 'Troops', type: 'troops' }, { name: 'States', type: 'states' },
+                { name: 'Enemies', type: 'enemies' }, { name: 'Troops', type: 'troops' }, { name: 'States', type: 'states' }, { name: 'Elements', type: 'elements', feature: 'hitAnimations' },
                 { name: 'Animations', type: 'animations' }, { name: 'Action Sequences', type: 'actionSequences' }] },
             { name: 'World', pages: [
                 { name: 'Tilesets', type: 'tilesets' }, { name: '3D Models', type: 'reactor3d' },
@@ -2308,6 +2677,21 @@ class DatabaseEditorUI {
         ];
     }
 
+    /** The pages the sidebar has now: one of a feature turned off in Database › Reactor Features is left out (its data is kept). */
+    databaseNavigationPages() {
+        return DatabaseEditorUI.NAV_SECTIONS.flatMap(section => section.pages)
+            .filter(page => !page.feature || this.featureOn(page.feature)).map(page => page.type);
+    }
+
+    /**
+     * The sidebar is first drawn before a project is open, when no project has answered which features are on:
+     * it is drawn again when its pages are not the ones of the project open now.
+     */
+    syncDatabaseNavigation(navEl) {
+        const drawn = Array.from(navEl.querySelectorAll('.database-nav-item'), item => item.dataset.type);
+        if (drawn.join() !== this.databaseNavigationPages().join()) this.setupDatabaseNavigation();
+    }
+
     /**
      * Setup the database navigation sidebar
      */
@@ -2318,6 +2702,7 @@ class DatabaseEditorUI {
         const activeType = navEl.querySelector('.database-nav-item.active')?.dataset.type;
         navEl.innerHTML = '';
 
+        const pages = this.databaseNavigationPages();
         // The sidebar in sections; the editor's Database menu lists the same sections (index.html).
         for (const section of DatabaseEditorUI.NAV_SECTIONS) {
             const heading = document.createElement('div');
@@ -2329,8 +2714,7 @@ class DatabaseEditorUI {
             heading.textContent = this._tt(title);
             navEl.appendChild(heading);
             for (const category of section.pages) {
-                // A page of a feature turned off in Database › Reactor Features is left out (its data is kept).
-                if (category.feature && !this.featureOn(category.feature)) continue;
+                if (!pages.includes(category.type)) continue;
                 const item = document.createElement('div');
                 item.className = 'database-nav-item';
                 if (category.type === activeType) item.classList.add('active');
@@ -2699,6 +3083,7 @@ class DatabaseEditorUI {
             for (const field of Object.keys(assigned)) if (Number(assigned[field]) === id) this.databaseManager.data.system[field] = 0;
         }
         this.setEditorName(type, id, '');
+        this.databaseManager?.setEntryFolder?.(type, id, '');
         this._markDatabaseMutation();
         return blank;
     }
@@ -4217,6 +4602,7 @@ class DatabaseEditorUI {
         for (let index = oldLength; index < data.length; index++) {
             data[index] = '';
         }
+        if (category === 'elements' && typeof DatabaseElementsEditor !== 'undefined') DatabaseElementsEditor.trim(system);
         return true;
     }
 

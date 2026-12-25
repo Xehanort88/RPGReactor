@@ -1,7 +1,7 @@
 {
   "model": "sa3m",
-  "styleId": "",
-  "prompt": "intense boss battle music, choir, pounding drums, dark brass, urgent strings, dramatic",
+  "styleId": "my-mxp52r9d",
+  "prompt": "dark synthwave, space battle theme, driving analog bass, sweeping melody, epic synths, double-kick drums",
   "lyrics": " [instrumental]",
   "instrumental": true,
   "seconds": 60,
@@ -25,8 +25,25 @@
     }
   },
   "vocals": "any",
-  "name": "Psychronic - Clash of Steel",
+  "name": "Psychronic - Dark Horizon",
   "folder": "bgm",
-  "format": "ogg",
-  "quality": 9
+  "takeFolder": "__all__",
+  "format": "mp3",
+  "quality": 9,
+  "mix": {
+    "normalize": false,
+    "volume": 0,
+    "speed": 1,
+    "bass": 0,
+    "mid": 0,
+    "treble": 0,
+    "lowpass": 0,
+    "highpass": 0,
+    "reverb": 0,
+    "reverbSize": 45,
+    "width": 100,
+    "fadeIn": 0,
+    "fadeOut": 0
+  },
+  "mixOpen": true
 }

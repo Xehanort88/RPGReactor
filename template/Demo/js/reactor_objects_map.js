@@ -57,7 +57,8 @@ Game_Map.prototype.setup = function(mapId) {
 };
 
 Game_Map.prototype.isEventRunning = function() {
-    return this._interpreter.isRunning() || this.isAnyEventStarting();
+    return this._interpreter.isRunning() || this.isAnyEventStarting()
+        || (typeof ReactorCommonEventHooks !== "undefined" && ReactorCommonEventHooks.hasPending(false));
 };
 
 Game_Map.prototype.tileWidth = function() {
@@ -944,6 +945,9 @@ Game_Map.prototype.changeParallax = function(name, loopX, loopY, sx, sy) {
 };
 
 Game_Map.prototype.updateInterpreter = function() {
+    if (typeof ReactorCommonEventHooks !== "undefined" && ReactorCommonEventHooks.updatePending(false)) {
+        return;
+    }
     for (;;) {
         this._interpreter.update();
         if (this._interpreter.isRunning()) {
@@ -3271,10 +3275,12 @@ Game_Player.prototype.enterOpening = function(end, body) {
     this._openingPending = null;
     if (typeof $gameTemp !== "undefined" && $gameTemp) $gameTemp.clearDestination();
     O.stats.crossed++;
-    // (The sound of going through, and the animation played on whoever comes out where the opening has none: the
-    // gun's, when the leader carries one that has them.)
-    const spec = this.openingGunSpec();
-    if (spec && spec.through && typeof ReactorPhysics !== "undefined" && ReactorPhysics.playSe) ReactorPhysics.playSe(spec.through);
+    // The sound of going through and the animation played on whoever comes out: the opening's own; through the gun's
+    // ends, the gun's where it says none. A custom opening is only ever what its settings say (owner, 2026-12-14: an
+    // animation and a sound played through one set to none, the gun's, carried by the leader).
+    const spec = end.gun ? this.openingGunSpec() : null;
+    const sound = exit.sound || (spec && spec.through) || null;
+    if (sound && typeof ReactorPhysics !== "undefined" && ReactorPhysics.playSe) ReactorPhysics.playSe(sound);
     if (!exit.animation && spec && spec.throughAnimation > 0) exit.animation = spec.throughAnimation;
     if (O.flare) O.flare(end.id);
     if (exit.map === here) { this.arriveByOpening(exit); return true; }
@@ -3574,8 +3580,18 @@ Game_Player.prototype.arriveThroughLevel = function(level) {
     // stood over the opening's nearest tile, at the height it had.
     const back = level.side === "below" ? "above" : "below", mine = Reactor3D.levelsOf($dataMap)[back];
     const x = tx, y = ty;
+    // Register the map just left before querying ladders through it (L.adopt runs later during spriteset creation),
+    // so `Reactor3D.ladderAt` immediately sees the lower map's ladder and `queueLadder` queues straggling followers
+    // instead of starting a redundant background read of the departed map.
+    const N = Reactor3D.Neighbors;
+    if (N && cross && cross.from > 0 && N.leftMap && N.played) {
+        const kept = N.records && N.records.get ? N.records.get(cross.from) : null;
+        if (!kept || kept.state !== "ready") N.played(cross.from, N.leftMap);
+    }
     const opening = mine && mine.openings ? mine.openings.find(o => x >= o.x && x < o.x + o.w && y >= o.y && y < o.y + o.h) : null;
     this._followers.rrShift(-ox, -oy, level.rise, opening || null);
+    // Crossed on a ladder: the followers not on it yet come after the player down (or up) it in turn, not over the hole.
+    if (typeof ReactorPhysics !== "undefined" && ReactorPhysics.queueLadder) ReactorPhysics.queueLadder(this, level.side);
 };
 
 // Arrived over a border without a break: the party is where it was, in the entered map's own tiles. The

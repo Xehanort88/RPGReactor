@@ -259,6 +259,7 @@ class DatabaseAnimationEditor {
                         duration: Number.isFinite(timing.flashDuration) ? timing.flashDuration : 0
                     };
                     if (timing.flashScope === 2 || timing.flashScope === 3) entry.scope = timing.flashScope;
+                    else if (timing.advancedFlash) entry.advancedFlash = timing.advancedFlash;
                     return entry;
                 });
 
@@ -292,7 +293,8 @@ class DatabaseAnimationEditor {
             flashScope: row.flashIndex >= 0 ? (row.flashScope === 2 || row.flashScope === 3 ? row.flashScope : 1) : 0,
             flashColor: row.flashIndex >= 0
                 ? DatabaseAnimationEditor.normalizeFlashColor(row.flashColor) : [0, 0, 0, 0],
-            flashDuration: Number.isFinite(row.flashDuration) ? row.flashDuration : 0
+            flashDuration: Number.isFinite(row.flashDuration) ? row.flashDuration : 0,
+            ...(row.advancedFlash ? { advancedFlash: row.advancedFlash } : {})
         }));
 
         delete animation.effectName;
@@ -497,6 +499,50 @@ class DatabaseAnimationEditor {
         this._detailCleanups.push(fn);
     }
 
+    /**
+     * The Effekseer preview's canvas, WebGL context and Effekseer context, kept
+     * from the last animation shown. Making the three compiles every shader of
+     * Effekseer, which was two thirds of the wait at each step through the
+     * animation list. Null where there is none, or it cannot be used here.
+     */
+    _takeEffekseerStage(doc) {
+        const stage = this._parkedEffekseerStage;
+        if (!stage) return null;
+        clearTimeout(stage.timer);
+        this._parkedEffekseerStage = null;
+        // A lost context cannot draw again; a canvas of another window belongs to its page.
+        if (stage.canvas.ownerDocument === doc && !stage.gl.isContextLost() && stage.context.nativeptr !== null) return stage;
+        this._releaseEffekseerStage(stage);
+        return null;
+    }
+
+    /** Keeps the preview's contexts for the next animation, and frees them when none came. */
+    _parkEffekseerStage(stage) {
+        if (this._parkedEffekseerStage) this._releaseEffekseerStage(this._parkedEffekseerStage);
+        this._parkedEffekseerStage = null;
+        if (!DatabaseAnimationEditor.KEEP_EFFEKSEER_STAGE || stage.gl.isContextLost()) {
+            this._releaseEffekseerStage(stage);
+            return;
+        }
+        try { stage.context.stopAll(); } catch (e) {}
+        // The HDR light buffers are large and the next effect may need none.
+        RRHdrPreview.release(stage.gl);
+        this._parkedEffekseerStage = stage;
+        stage.timer = setTimeout(() => {
+            if (this._parkedEffekseerStage !== stage) return;
+            this._parkedEffekseerStage = null;
+            this._releaseEffekseerStage(stage);
+        }, DatabaseAnimationEditor.EFFEKSEER_STAGE_MS);
+    }
+
+    _releaseEffekseerStage({ gl, context: effekseerContext }) {
+        try { effekseer.releaseContext(effekseerContext); } catch (e) {}
+        if (!gl.getExtension) return;
+        RRHdrPreview.release(gl);
+        const lose = gl.getExtension('WEBGL_lose_context');
+        if (lose) { try { lose.loseContext(); } catch (e) {} }
+    }
+
     _runDetailCleanups() {
         const fns = this._detailCleanups || [];
         this._detailCleanups = [];
@@ -509,6 +555,7 @@ class DatabaseAnimationEditor {
         this._previewFlash = {
             target: [0, 0, 0, 0],
             targetDuration: 0,
+            targetMode: null,
             screen: [0, 0, 0, 0],
             screenDuration: 0,
             hideDuration: 0
@@ -524,7 +571,14 @@ class DatabaseAnimationEditor {
         const sourceColor = timing?.flashColor || timing?.color;
         const color = DatabaseAnimationEditor.normalizeFlashColor(sourceColor)
             .map(value => Math.max(0, Math.min(255, value)));
-        if (scope === 1) {
+        if (scope === 1 && timing.advancedFlash) {
+            // A flash with a mode runs as the game runs it (reactor_target_flash.js), off the same code.
+            const next = ReactorTargetFlash.start(color, timing.flashDuration ?? timing.duration, timing.advancedFlash, rate);
+            this._previewFlash.targetMode = ReactorTargetFlash.retrigger(this._previewFlash.targetMode, next);
+            this._previewFlash.target = [0, 0, 0, 0];
+            this._previewFlash.targetDuration = this._previewFlash.targetMode.duration;
+        } else if (scope === 1) {
+            this._previewFlash.targetMode = null;
             this._previewFlash.target = color;
             this._previewFlash.targetDuration = duration;
         } else if (scope === 2) {
@@ -545,7 +599,12 @@ class DatabaseAnimationEditor {
             this._previewFlash[colorKey][3] *= (duration - 1) / duration;
             if (duration === 1) this._previewFlash[colorKey][3] = 0;
         };
-        decay('target', 'targetDuration');
+        const mode = this._previewFlash.targetMode;
+        if (mode) {
+            ReactorTargetFlash.step(mode);
+            this._previewFlash.targetDuration = mode.duration;
+            if (!(mode.duration > 0)) this._previewFlash.targetMode = null;
+        } else decay('target', 'targetDuration');
         decay('screen', 'screenDuration');
         if (this._previewFlash.hideDuration > 0) this._previewFlash.hideDuration--;
         return this._previewFlashActive();
@@ -558,9 +617,17 @@ class DatabaseAnimationEditor {
 
     _seedSpritePreviewFlash(animation, frameIndex) {
         this._resetPreviewFlash();
-        for (const timing of animation?.timings || []) {
-            if (timing?.frame === frameIndex) this._firePreviewFlashTiming(timing, 4);
+        const fire = frame => {
+            for (const timing of animation?.timings || []) {
+                if (timing?.frame === frame) this._firePreviewFlashTiming(timing, 4);
+            }
+        };
+        // A flash that began on an earlier frame is as far along as it would be in play.
+        for (let frame = 0; frame < frameIndex; frame++) {
+            fire(frame);
+            for (let tick = 0; tick < 4; tick++) this._stepPreviewFlash();
         }
+        fire(frameIndex);
     }
 
     _refreshStaticAnimationPreview(animation) {
@@ -1146,12 +1213,22 @@ class DatabaseAnimationEditor {
             }
         }
 
+        // Fit to Target (Database › Reactor Features): the preview shows its target's size.
+        this.animationFitField = window.RRAnimationFit?.mount(container, {
+            animation, databaseManager: this.databaseManager, onChange: () => this._effekseerFieldsChanged?.({})
+        });
+
         // Set up preview background & target controls
         this.setupPreviewControls(animation);
         this._loadPreviewImages();
 
         // Set up SE & Flash Timing modal
         this.setupTimingModal(animation, container);
+        // Hit Frames (Database › Reactor Features): the frames the hits land on, counted as the timings below it.
+        this.hitFramesField = window.RRHitFrames?.mount(container.querySelector('#timings-list'), {
+            animation, databaseManager: this.databaseManager, base: DatabaseAnimationEditor.timingFrameBase(animation),
+            beside: container.querySelector('#animation-pause-btn') || container.querySelector('#animation-stop-btn')
+        });
 
         // Populate timings list
         this.populateTimingsList(animation);
@@ -1745,7 +1822,8 @@ class DatabaseAnimationEditor {
         const target = this._previewTargetRect(canvas);
         if (!target || this._previewFlash?.hideDuration > 0) return;
         const color = this._previewFlash?.target;
-        if (!color || color[3] <= 0 || typeof document === 'undefined') {
+        const mode = this._previewFlash?.targetMode, flash = mode ? ReactorTargetFlash.current(mode) : null;
+        if (!(flash ? flash.strength > 0 : color && color[3] > 0) || typeof document === 'undefined') {
             this._drawPreviewTarget(ctx, target);
             return;
         }
@@ -1756,10 +1834,22 @@ class DatabaseAnimationEditor {
             scratch.width = canvas.width;
             scratch.height = canvas.height;
         }
-        const scratchCtx = scratch.getContext('2d');
-        scratchCtx.imageSmoothingEnabled = false;
+        const scratchCtx = scratch.getContext('2d', { willReadFrequently: true });
+        // A mode's colours go on the battler as it is drawn at rest, so nothing but its colours changes.
+        scratchCtx.imageSmoothingEnabled = flash ? ctx.imageSmoothingEnabled : false;
         scratchCtx.clearRect(0, 0, scratch.width, scratch.height);
         this._drawPreviewTarget(scratchCtx, target);
+        if (flash) {
+            const left = Math.max(0, Math.floor(target.x)), top = Math.max(0, Math.floor(target.y));
+            const right = Math.min(scratch.width, Math.ceil(target.x + target.width)), bottom = Math.min(scratch.height, Math.ceil(target.y + target.height));
+            if (right > left && bottom > top) {
+                const pixels = scratchCtx.getImageData(left, top, right - left, bottom - top);
+                ReactorTargetFlash.applyToPixels(pixels.data, flash);
+                scratchCtx.putImageData(pixels, left, top);
+            }
+            ctx.drawImage(scratch, 0, 0);
+            return;
+        }
         scratchCtx.save();
         scratchCtx.globalCompositeOperation = 'source-atop';
         scratchCtx.fillStyle = `rgba(${color[0]}, ${color[1]}, ${color[2]}, ${color[3] / 255})`;
@@ -1797,8 +1887,18 @@ class DatabaseAnimationEditor {
         }
     }
 
+    /** The size Fit to Target gives the previewed effect on the target shown, 1 with none; 0 for an effect that is not fitted. */
+    _previewFitScale(animation) {
+        const system = this.databaseManager?.getSystem?.();
+        if (typeof window === 'undefined' || !window.RRAnimationFit?.fits(animation, system)) return 0;
+        return window.RRAnimationFit.scaleFor(animation, system, this._previewTargetRect({ width: 0, height: 0 })?.height);
+    }
+
     _onPreviewImagesLoaded() {
         this._repaintPreview();
+        if (!this.animationFitField) return;
+        this.animationFitField.show(this._previewTargetRect({ width: 0, height: 0 })?.height);
+        this._effekseerFieldsChanged?.({});
     }
 
     populateTimingsList(animation) {
@@ -1837,7 +1937,8 @@ class DatabaseAnimationEditor {
         timingsData.forEach((timing, index) => {
             const flashTypeNames = [tt('None'), tt('Target'), tt('Screen'), tt('Hide Target')];
             const flashScope = timing.flashScope !== undefined ? timing.flashScope : (timing.flashColor ? 1 : 0);
-            const flashTypeName = flashTypeNames[flashScope] || tt('None');
+            const flashTypeName = (flashTypeNames[flashScope] || tt('None'))
+                + (flashScope === 1 && timing.advancedFlash ? ` · ${TargetFlashSection.modeName(timing.advancedFlash)}` : '');
             const seName = timing.se?.name || '';
             const flashColor = timing.flashColor || [0, 0, 0, 0];
             const [r, g, b, a] = flashColor;
@@ -2031,6 +2132,7 @@ class DatabaseAnimationEditor {
                 flashScope: timing.flashScope,
                 flashColor: timing.flashColor,
                 flashDuration: timing.flashDuration,
+                ...(timing.advancedFlash ? { advancedFlash: timing.advancedFlash } : {}),
                 timingIndex: index, soundIndex: -1, flashIndex: -1
             }));
         }
@@ -2059,6 +2161,7 @@ class DatabaseAnimationEditor {
                     flashColor: flash ? flash.color : undefined,
                     flashDuration: flash ? flash.duration : undefined,
                     flashScope: flash ? (flash.scope === 2 || flash.scope === 3 ? flash.scope : 1) : undefined,
+                    ...(flash?.advancedFlash ? { advancedFlash: flash.advancedFlash } : {}),
                     timingIndex: -1, soundIndex, flashIndex
                 });
             }
@@ -2094,6 +2197,7 @@ class DatabaseAnimationEditor {
                 // Target is the stock meaning; Screen and Hide Target ride
                 // along as a scope the runtime honours.
                 if (timing.flashScope === 2 || timing.flashScope === 3) entry.scope = timing.flashScope;
+                else if (timing.advancedFlash) entry.advancedFlash = timing.advancedFlash;
                 animation.flashTimings.push(entry);
             }
         } else {
@@ -2103,7 +2207,8 @@ class DatabaseAnimationEditor {
                 se: timing.se,
                 flashScope: timing.flashScope || 0,
                 flashColor: timing.flashColor || [0, 0, 0, 0],
-                flashDuration: timing.flashDuration || 0
+                flashDuration: timing.flashDuration || 0,
+                ...(timing.advancedFlash ? { advancedFlash: timing.advancedFlash } : {})
             });
         }
     }
@@ -2171,6 +2276,9 @@ class DatabaseAnimationEditor {
         document.getElementById('timing-blue-value').textContent = flashColor[2];
         document.getElementById('timing-intensity-value').textContent = flashColor[3];
 
+        this._targetFlashSection?.set(timingData.advancedFlash || null);
+        this._targetFlashSection?.setVisible(Number(flashScope) === 1);
+
         // Change button text to "Update Timing"
         saveBtn.textContent = tt('Update Timing');
 
@@ -2210,7 +2318,7 @@ class DatabaseAnimationEditor {
         // Create modal HTML
         const modalHTML = `
             <div id="timing-modal" class="rr-modal-overlay" style="display: none;">
-                <div class="rr-modal" style="width: 600px; max-width: 94vw;">
+                <div class="rr-modal" style="width: 640px; max-width: 94vw;">
                     <div class="rr-modal-header">
                         <div class="rr-modal-title">${tt('SE and Flash Timing')}</div>
                         <button id="timing-modal-close" class="rr-modal-close">&times;</button>
@@ -2307,6 +2415,9 @@ class DatabaseAnimationEditor {
                                 </div>
                             </div>
                         </div>
+
+                        <!-- How a flash on the target changes its colors (TargetFlashSection) -->
+                        <div id="timing-target-flash-host"></div>
                     </div>
 
                     </div>
@@ -2345,6 +2456,23 @@ class DatabaseAnimationEditor {
             document.getElementById('timing-blue-value').textContent = b;
             document.getElementById('timing-intensity-value').textContent = intensitySlider.value;
         };
+
+        const durationInput = document.getElementById('timing-duration');
+        const colorSliders = [redSlider, greenSlider, blueSlider, intensitySlider];
+        const flashSection = this._targetFlashSection = new TargetFlashSection(document.getElementById('timing-target-flash-host'), {
+            color: () => colorSliders.map(slider => Number(slider.value) || 0),
+            setColor: color => { colorSliders.forEach((slider, i) => { slider.value = color[i]; }); updateColorPreview(); },
+            duration: () => DatabaseAnimationEditor.readNumericInput('timing-duration', 8),
+            setDuration: frames => { durationInput.value = frames; },
+            target: () => this._previewTargetRect({ width: 0, height: 0 }),
+            frameScale: isSpriteAnimation ? 4 : 1
+        });
+        flashSection.setVisible(false);
+        container.querySelectorAll('input[name="flash-type"]').forEach(radio => {
+            radio.addEventListener('change', () => { if (radio.checked) flashSection.setVisible(radio.value === '1'); });
+        });
+        colorSliders.forEach(slider => slider.addEventListener('input', () => flashSection._refresh()));
+        durationInput.addEventListener('input', () => flashSection._refresh());
 
         redSlider?.addEventListener('input', updateColorPreview);
         greenSlider?.addEventListener('input', updateColorPreview);
@@ -2389,6 +2517,8 @@ class DatabaseAnimationEditor {
             // Reset flash type to None
             const noneRadio = document.querySelector('input[name="flash-type"][value="0"]');
             if (noneRadio) noneRadio.checked = true;
+            flashSection.set(null);
+            flashSection.setVisible(false);
 
             // Update color preview
             colorPreview.style.background = 'rgb(0, 0, 0)';
@@ -2427,6 +2557,8 @@ class DatabaseAnimationEditor {
             const blue = parseInt(blueSlider.value);
             const intensity = parseInt(intensitySlider.value);
             const duration = parseInt(document.getElementById('timing-duration').value) || 8;
+            // Nothing is stored for the stock flash, so an ordinary timing stays the one RPG Maker writes.
+            const advancedFlash = flashType === 1 ? flashSection.get() : null;
 
             // Check if we're in edit mode
             const isEditMode = saveBtn.dataset.editMode === 'true';
@@ -2475,6 +2607,7 @@ class DatabaseAnimationEditor {
                     };
                     // Screen (2) and Hide Target (3) are kept as the runtime reads them; without it every flash was a target's.
                     if (flashType === 2 || flashType === 3) flashData.scope = flashType;
+                    if (advancedFlash) flashData.advancedFlash = advancedFlash;
 
                     animation.flashTimings.push(flashData);
                 }
@@ -2493,7 +2626,8 @@ class DatabaseAnimationEditor {
                     } : { name: '', pan: 0, pitch: 100, volume: 90 },
                     flashScope: flashType,
                     flashColor: [red, green, blue, intensity],
-                    flashDuration: duration
+                    flashDuration: duration,
+                    ...(advancedFlash ? { advancedFlash } : {})
                 };
 
                 animation.timings.push(timingData);
@@ -3258,6 +3392,7 @@ class DatabaseAnimationEditor {
 
         // Reference to this for closures
         const editorSelf = this;
+        const hitFrames = this.hitFramesField;
 
         const ctx = canvas.getContext('2d');
         ctx.imageSmoothingEnabled = false;
@@ -3414,6 +3549,7 @@ class DatabaseAnimationEditor {
 
             editorSelf._drawPreviewScreenFlash(ctx, canvas);
             frameCounter.textContent = `${tt('Frame:')} ${frameIndex + 1} / ${animation.frames.length}`;
+            hitFrames?.show(frameIndex);
         };
         const renderStaticFrame = (frameIndex) => {
             editorSelf._seedSpritePreviewFlash(animation, frameIndex);
@@ -3868,6 +4004,7 @@ class DatabaseAnimationEditor {
             editorSelf._resetPreviewFlash();
             editorSelf._drawPreviewBackground(ctx, canvas);
             frameCounter.textContent = `${tt('Frame:')} 0 / ${animation.frames.length}`;
+            hitFrames?.show(null);
 
             playBtn.disabled = false;
             playBtn.style.opacity = '1';
@@ -4395,6 +4532,7 @@ class DatabaseAnimationEditor {
         const scrubber = document.getElementById('animation-scrub');
         const stepBackBtn = document.getElementById('animation-step-back-btn');
         const stepFwdBtn = document.getElementById('animation-step-fwd-btn');
+        const hitFrames = this.hitFramesField;
 
         const currentProject = this.projectManager.getCurrentProject();
         if (!canvasContainer || !playBtn || !stopBtn || !currentProject) return;
@@ -4487,9 +4625,12 @@ class DatabaseAnimationEditor {
         bgCanvas.style.cssText = 'position: absolute; top: 0; left: 0; width: 100%; height: 100%; image-rendering: pixelated;';
         wrapper.appendChild(bgCanvas);
 
-        // WebGL canvas on top (transparent so background shows through)
-        const canvas = document.createElement('canvas');
+        // WebGL canvas on top (transparent so background shows through): the
+        // last Effekseer animation's, with its context, where it still stands.
+        const kept = this._takeEffekseerStage(document);
+        const canvas = kept?.canvas || document.createElement('canvas');
         canvas.id = 'effekseer-preview-canvas';
+        // Also clears what a kept canvas last showed.
         canvas.width = 960;
         canvas.height = 540;
         canvas.style.cssText = 'position: absolute; top: 0; left: 0; width: 100%; height: 100%;';
@@ -4553,6 +4694,12 @@ class DatabaseAnimationEditor {
 
         // Initialize WebGL context
         const initWebGL = () => {
+            if (kept) {
+                gl = kept.gl;
+                effekseerContext = kept.context;
+                effekseerContext._makeContextCurrent?.();
+                return true;
+            }
             try {
                 gl = canvas.getContext('webgl', { premultipliedAlpha: false, alpha: true }) ||
                      canvas.getContext('experimental-webgl', { premultipliedAlpha: false, alpha: true });
@@ -4683,7 +4830,8 @@ class DatabaseAnimationEditor {
                         // Screen (2) and Hide Target (3) as the game plays them; anything else is the target.
                         flashScope: timing.scope === 2 || timing.scope === 3 ? timing.scope : 1,
                         flashColor: timing.color,
-                        flashDuration: timing.duration
+                        flashDuration: timing.duration,
+                        advancedFlash: timing.advancedFlash
                     }, 1);
                 }
             }
@@ -4726,12 +4874,14 @@ class DatabaseAnimationEditor {
             const place = editorSelf._effekseerPreviewPoint(animation, canvas, screenHeight);
             const view = editorSelf._effekseerPreviewViewport(place, canvas);
             const placeEffect = () => gl.viewport(view.x, view.y, view.side, view.side);
+            const projection = ReactorBattleData.effekseerProjection(view.side, view.side, screenHeight, canvas.height / screenHeight);
+            // Fit to Target moves the viewport too, so it comes before anything is drawn or copied through it.
+            ReactorBattleData.effekseerFit(projection, view, editorSelf._previewFitScale(animation), { x: 0, y: 0, w: canvas.width, h: canvas.height });
             // Distortion maps the backdrop across the effect's viewport, so it is captured there.
             if (composited && effekseerContext.captureBackground) {
                 editorSelf._capturePreviewBackdrop(gl, effekseerContext, view, canvas);
             }
 
-            const projection = ReactorBattleData.effekseerProjection(view.side, view.side, screenHeight, canvas.height / screenHeight);
             effekseerContext.setProjectionMatrix(projection);
 
             // Set camera matrix - RPG Maker MZ style (pass as ARRAY!)
@@ -4980,20 +5130,25 @@ class DatabaseAnimationEditor {
                 scrubber.max = String(last);
                 scrubber.value = String(currentFrame);
             }
-            // The timings' frames, as marks along the scrubber.
+            hitFrames?.show(isPlaying ? currentFrame : null);
+            // The timings' frames, as marks along the scrubber, and the hits', taller and red.
             const marks = document.getElementById('animation-scrub-marks');
             const span = Number(scrubber?.max) || 0;
-            const key = span + ':' + [...new Set(timingFrames())].sort((a, b) => a - b).join(',');
+            const hits = hitFrames ? window.RRHitFrames.read(animation) : [];
+            const key = [span, [...new Set(timingFrames())].sort((a, b) => a - b), hits].join(':');
             if (marks && span > 0 && marks.dataset.frames !== key) {
                 marks.dataset.frames = key;
-                marks.replaceChildren(...[...new Set(timingFrames())].filter(frame => frame <= span).map(frame => {
-                    const mark = document.createElement('div');
-                    mark.title = `${tt('Frame:')} ${frame}`;
-                    mark.style.cssText = `position:absolute;left:${frame / span * 100}%;top:2px;bottom:2px;width:2px;margin-left:-1px;background:var(--color-accent);opacity:0.8;border-radius:1px;`;
-                    return mark;
-                }));
+                const mark = (frame, hit) => {
+                    const line = document.createElement('div');
+                    line.title = `${tt('Frame:')} ${frame}`;
+                    line.style.cssText = `position:absolute;left:${frame / span * 100}%;top:${hit ? -2 : 2}px;bottom:${hit ? -2 : 2}px;width:2px;margin-left:-1px;background:var(${hit ? '--color-danger-bright' : '--color-accent'});opacity:${hit ? 1 : 0.8};border-radius:1px;`;
+                    return line;
+                };
+                marks.replaceChildren(...[...new Set(timingFrames())].filter(frame => frame <= span).map(frame => mark(frame, false)),
+                    ...hits.filter(frame => frame <= span).map(frame => mark(frame, true)));
             }
         };
+        if (hitFrames) hitFrames.onChange = updateCounter;
 
         const setEnabled = (button, enabled) => {
             if (!button) return;
@@ -5168,9 +5323,10 @@ class DatabaseAnimationEditor {
 
         // Initialize and load effect
         if (initWebGL()) {
-            // Release the context pair on animation switch — WebGL contexts
+            // Give the context pair back on animation switch — WebGL contexts
             // are capped per page (~16 in Chromium) and are not reclaimed
-            // just because their canvas left the DOM.
+            // just because their canvas left the DOM. The next Effekseer
+            // animation takes the same pair (_parkEffekseerStage).
             this._registerDetailCleanup(() => {
                 effekseerContext?._makeContextCurrent?.();
                 try { if (handle) handle.stop(); } catch (e) {}
@@ -5187,15 +5343,10 @@ class DatabaseAnimationEditor {
                 editorSelf._resetPreviewFlash();
                 if (effekseerContext) {
                     try { if (effect) effekseerContext.releaseEffect(effect); } catch (e) {}
-                    try { effekseer.releaseContext(effekseerContext); } catch (e) {}
+                    editorSelf._parkEffekseerStage({ canvas, gl, context: effekseerContext });
                     effekseerContext = null;
                     effect = null;
                     handle = null;
-                }
-                if (gl && gl.getExtension) {
-                    RRHdrPreview.release(gl);
-                    const lose = gl.getExtension('WEBGL_lose_context');
-                    if (lose) { try { lose.loseContext(); } catch (e) {} }
                     gl = null;
                 }
             });
@@ -5957,15 +6108,14 @@ class DatabaseAnimationEditor {
                         });
                         previewAnimationFrameId = requestAnimationFrame(render);
                     } else {
+                        const alive = !!(previewHandle && previewHandle.exists);
                         previewEffekseerContext.beginDraw();
-                        if (previewHandle && previewHandle.exists) {
-                            previewEffekseerContext.drawHandle(previewHandle);
-                            previewAnimationFrameId = requestAnimationFrame(render);
-                        } else {
-                            // Effect finished — replay the already-loaded effect
-                            startPlayback();
-                        }
+                        if (alive) previewEffekseerContext.drawHandle(previewHandle);
                         previewEffekseerContext.endDraw();
+                        // Effect finished — replay the already-loaded effect, on the next frame: one Effekseer
+                        // will not start (no instance left, nothing in it) has no handle at once, and played
+                        // again from here it called itself until the stack ran out.
+                        previewAnimationFrameId = requestAnimationFrame(alive ? render : startPlayback);
                         if (typeof RREffekseerStateGuard !== 'undefined') RREffekseerStateGuard.settle(previewEffekseerContext);
                     }
                 };
@@ -6058,6 +6208,7 @@ class DatabaseAnimationEditor {
                     try { previewEffekseerContext.releaseEffect(effect); } catch (e) {}
                 }
                 pendingEffects.clear();
+                if (typeof RREffekseerStateGuard !== 'undefined') RREffekseerStateGuard.release(previewEffekseerContext);
                 try { effekseer.releaseContext(previewEffekseerContext); } catch (e) {}
                 previewEffekseerContext = null;
             }
@@ -6161,6 +6312,12 @@ class DatabaseAnimationEditor {
         });
     }
 }
+
+/** False makes the Effekseer preview's contexts anew for every animation. */
+DatabaseAnimationEditor.KEEP_EFFEKSEER_STAGE = true;
+
+/** How long the contexts wait for the next Effekseer animation before they are freed, ms. */
+DatabaseAnimationEditor.EFFEKSEER_STAGE_MS = 15000;
 
 // Export
 if (typeof module !== 'undefined' && module.exports) {

@@ -127,21 +127,34 @@ const INCLUDE_FILES = [
 ];
 
 // ── File copying helpers ────────────────────────────────────────────
-function copyDirRecursive(src, dest) {
+function copyDirRecursive(src, dest, skip = null, relBase = '') {
     fs.mkdirSync(dest, { recursive: true });
     const entries = fs.readdirSync(src, { withFileTypes: true })
         .sort((a, b) => a.name.localeCompare(b.name));
     for (const entry of entries) {
+        const rel = relBase ? `${relBase}/${entry.name}` : entry.name;
+        if (skip && skip(rel, entry)) continue;
         const s = path.join(src, entry.name);
         const d = path.join(dest, entry.name);
         if (entry.isDirectory()) {
-            copyDirRecursive(s, d);
+            copyDirRecursive(s, d, skip, rel);
         } else if (entry.isSymbolicLink()) {
             fs.symlinkSync(fs.readlinkSync(s), d);
         } else {
             fs.copyFileSync(s, d);
         }
     }
+}
+
+/** Transient/cache files inside a bundled Demo project that never belong in a shipped editor package. */
+function isTransientTemplateEntry(relPath, entry) {
+    const normalized = String(relPath || '').replace(/\\/g, '/').replace(/^\/+/, '');
+    if (normalized === '.rpgreactor.lock') return true;
+    if (normalized === 'save' || normalized.startsWith('save/')) return true;
+    if (normalized === 'reactor-builder' || normalized.startsWith('reactor-builder/')) return true;
+    if (normalized === 'forge/voiceover_studio/revoice' || normalized.startsWith('forge/voiceover_studio/revoice/')) return true;
+    if (/^data\/Test_.*\.json$/.test(normalized)) return true;
+    return false;
 }
 
 function dependencyPath(packageName) {
@@ -1289,11 +1302,23 @@ function buildWeb(stageRoot, stagingDir) {
     }
     for (const pack of leftOutModels) logInfo(phrase('Left out: {name}, downloaded by its tool on first use', { name: phrase(pack.name) }));
 
+    // Skip unshipped model packs and local per-platform native engines during the copy so huge local caches
+    // (e.g. libs/kokoro/model) are never copied to staging only to be deleted right afterward.
+    const excludedStageDirs = new Set([
+        ...leftOutModels.map(pack => path.relative(appRoot, ForgeModels.shippedDir(pack, appRoot)).replace(/\\/g, '/')),
+        ...ForgeModels.PACKS.filter(p => p.ship === false).map(pack => path.relative(appRoot, ForgeModels.shippedDir(pack, appRoot)).replace(/\\/g, '/'))
+    ]);
+
     // Copy whitelisted top-level directories
     for (const dir of INCLUDE_DIRS) {
         const src = path.join(appRoot, dir);
         if (fs.existsSync(src)) {
-            copyDirRecursive(src, path.join(stageRoot, dir));
+            copyDirRecursive(src, path.join(stageRoot, dir), (rel, entry) => {
+                const fullRel = `${dir}/${rel}`;
+                if (excludedStageDirs.has(fullRel)) return true;
+                if (entry.isDirectory() && /^libs\/audiocpp\/[^/]+$/.test(fullRel) && entry.name !== 'web') return true;
+                return false;
+            });
         }
     }
     for (const pack of leftOutModels) fs.rmSync(ForgeModels.shippedDir(pack, stageRoot), { recursive: true, force: true });
@@ -1312,11 +1337,19 @@ function buildWeb(stageRoot, stagingDir) {
         const candidates = [path.join(appRoot, dir), path.join(appRoot, '..', dir)];
         const src = candidates.find(candidate => fs.existsSync(candidate));
         if (!src) throw new Error(`${dir}/ is required for distribution staging. This copy of RPG Reactor has no Demo project: untick Include the Demo project.`);
-        copyDirRecursive(src, path.join(stageRoot, dir));
-        // A project open in the editor at build time leaves a lock file and
-        // playtest saves behind; neither belongs in a shipped template.
+        copyDirRecursive(src, path.join(stageRoot, dir), isTransientTemplateEntry);
+        // Safety net: strip any lock file, playtest saves, playtest character-builder runtime,
+        // Battle Test snapshots, or Voiceover Studio reference WAV cache.
         fs.rmSync(path.join(stageRoot, dir, '.rpgreactor.lock'), { force: true });
         fs.rmSync(path.join(stageRoot, dir, 'save'), { recursive: true, force: true });
+        fs.rmSync(path.join(stageRoot, dir, 'reactor-builder'), { recursive: true, force: true });
+        fs.rmSync(path.join(stageRoot, dir, 'forge', 'voiceover_studio', 'revoice'), { recursive: true, force: true });
+        const stagedDataDir = path.join(stageRoot, dir, 'data');
+        if (fs.existsSync(stagedDataDir)) {
+            for (const name of fs.readdirSync(stagedDataDir)) {
+                if (/^Test_.*\.json$/.test(name)) fs.rmSync(path.join(stagedDataDir, name), { force: true });
+            }
+        }
         if (unusedFiles === 'all') {
             const analysis = unusedAssets.analyze(src);
             const removed = unusedAssets.prune(path.join(stageRoot, dir), analysis);
@@ -1419,11 +1452,11 @@ function buildWeb(stageRoot, stagingDir) {
     const runtimeSrc = runtimeCandidates.find(candidate => fs.existsSync(path.join(candidate, 'reactor_main.js')));
     if (runtimeSrc) {
         const requiredRuntimeFiles = [
-            'reactor_main.js', 'reactor_json.js', 'reactor_core.js', 'reactor_core_display.js', 'reactor_core_io.js', 'reactor_features.js', 'reactor_3d.js', 'reactor_3d_lighting.js', 'reactor_3d_models.js', 'reactor_3d_effects.js', 'reactor_3d_world.js', 'reactor_3d_speech.js', 'reactor_3d_foliage.js', 'reactor_3d_doors.js', 'reactor_3d_surround.js', 'reactor_3d_vehicles.js', 'reactor_3d_rider.js', 'reactor_managers.js', 'reactor_text.js',
+            'reactor_main.js', 'reactor_json.js', 'reactor_core.js', 'reactor_core_display.js', 'reactor_core_io.js', 'reactor_target_flash.js', 'reactor_features.js', 'reactor_3d.js', 'reactor_3d_lighting.js', 'reactor_3d_models.js', 'reactor_3d_effects.js', 'reactor_3d_world.js', 'reactor_3d_speech.js', 'reactor_3d_foliage.js', 'reactor_3d_doors.js', 'reactor_3d_surround.js', 'reactor_3d_vehicles.js', 'reactor_3d_rider.js', 'reactor_managers.js', 'reactor_text.js',
             'reactor_objects.js', 'reactor_objects_actions.js', 'reactor_objects_battlers.js', 'reactor_objects_map.js', 'reactor_objects_interpreter.js', 'reactor_objects_followers.js', 'reactor_objects_legacy.js',
             'reactor_hdr_overlay.js', 'reactor_scenes.js', 'reactor_sprites.js', 'reactor_picture_extensions.js', 'reactor_screen_fx.js',
             'reactor_media_surfaces.js', 'reactor_quests.js', 'reactor_steam.js', 'reactor_image_layers.js', 'reactor_controls.js', 'reactor_physics.js', 'reactor_rig_motions.js',
-            'reactor_battle_data.js', 'reactor_battle_room.js', 'reactor_battle_presentation.js', 'reactor_battle_events.js', 'reactor_fight_look.js', 'reactor_fight.js', 'reactor_fight_flow.js', 'reactor_fight_tactical.js', 'reactor_fight_stage.js', 'reactor_fight_camera.js', 'reactor_fight_action.js', 'reactor_fight_menu.js', 'reactor_fight_classic.js', 'reactor_speaker_face.js', 'reactor_character_creator.js', 'reactor_online.js', 'reactor_online_ui.js', 'reactor_online_voice.js', 'reactor_online_party.js', 'reactor_online_battle.js', 'reactor_online_classic.js', 'reactor_online_action.js', 'reactor_vehicles.js', 'reactor_vehicles_drive.js', 'reactor_vehicles_feel.js', 'reactor_vehicles_mount.js', 'reactor_vehicles_combat.js',
+            'reactor_battle_data.js', 'reactor_battle_room.js', 'reactor_battle_presentation.js', 'reactor_battle_events.js', 'reactor_enemy_foresight.js', 'reactor_hit_animations.js', 'reactor_hit_frames.js', 'reactor_fight_look.js', 'reactor_fight.js', 'reactor_fight_flow.js', 'reactor_fight_tactical.js', 'reactor_fight_stage.js', 'reactor_fight_camera.js', 'reactor_fight_action.js', 'reactor_fight_menu.js', 'reactor_fight_classic.js', 'reactor_speaker_face.js', 'reactor_character_creator.js', 'reactor_online.js', 'reactor_online_ui.js', 'reactor_online_voice.js', 'reactor_online_party.js', 'reactor_online_battle.js', 'reactor_online_classic.js', 'reactor_online_action.js', 'reactor_vehicles.js', 'reactor_vehicles_drive.js', 'reactor_vehicles_feel.js', 'reactor_vehicles_mount.js', 'reactor_vehicles_combat.js',
             'reactor_windows.js', 'reactor_ui_victory.js', 'reactor_ui_fight.js', 'reactor_ui_action.js', 'reactor_ui.js', 'reactor_mv_compat.js', 'reactor_plugins.js',
             path.join('libs', 'pixi.js'), path.join('libs', 'pixi_compat.js'),
             path.join('libs', 'pako.min.js'), path.join('libs', 'lz-string.js'), path.join('libs', 'localforage.min.js'),
@@ -1715,7 +1748,7 @@ function buildWeb(stageRoot, stagingDir) {
             fs.writeFileSync(path.join(appDir, 'RPGReactor.sh'), [
                 '#!/bin/bash',
                 'cd "$(dirname "${BASH_SOURCE[0]}")"',
-                './nwjs-linux/nw .',
+                './nwjs-linux/nw . "$@"',
                 '',
             ].join('\n'));
             fs.chmodSync(path.join(appDir, 'RPGReactor.sh'), '755');
@@ -1728,13 +1761,13 @@ function buildWeb(stageRoot, stagingDir) {
                 + 'if /i "%RR_ANGLE%"=="gl" set "RR_ANGLE_ARGS=--use-angle=gl --rr-editor-angle=gl"\r\n'
                 + 'if /i "%RR_ANGLE%"=="d3d11on12" set "RR_ANGLE_ARGS=--use-angle=d3d11on12 --rr-editor-angle=d3d11on12"\r\n'
                 + 'if /i "%RR_ANGLE%"=="vulkan" set "RR_ANGLE_ARGS=--use-angle=vulkan --disable-direct-composition --disable-angle-features=supportsGraphicsPipelineLibrary,supportsSwapchainMaintenance1 --rr-editor-angle=vulkan"\r\n'
-                + 'start "" "nwjs-win\\nw.exe" . %RR_ANGLE_ARGS%\r\n');
+                + 'start "" "nwjs-win\\nw.exe" . %RR_ANGLE_ARGS% %*\r\n');
             logInfo('  RPGReactor.bat');
 
             fs.writeFileSync(path.join(appDir, 'RPGReactor.command'), [
                 '#!/bin/bash',
                 'cd "$(dirname "${BASH_SOURCE[0]}")"',
-                './nwjs-mac/nwjs.app/Contents/MacOS/nwjs .',
+                './nwjs-mac/nwjs.app/Contents/MacOS/nwjs . "$@"',
                 '',
             ].join('\n'));
             fs.chmodSync(path.join(appDir, 'RPGReactor.command'), '755');

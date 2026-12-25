@@ -937,6 +937,10 @@ Sprite_Battler.prototype.setHome = function(x, y) {
 };
 
 Sprite_Battler.prototype.update = function() {
+    if (!this._rrIdleFiltersKnown) {
+        this._rrIdleFiltersKnown = true;
+        Spriteset_Base.restIdleFilters(this._distortionSprite);
+    }
     Sprite_Clickable.prototype.update.call(this);
     if (this._battler) {
         this.updateMain();
@@ -946,6 +950,7 @@ Sprite_Battler.prototype.update = function() {
     } else {
         this.bitmap = null;
     }
+    ReactorTargetFlash.updateState(this);
 };
 
 Sprite_Battler.prototype.updateVisibility = function() {
@@ -1530,6 +1535,10 @@ Sprite_Enemy.prototype.setupEffect = function() {
 
 Sprite_Enemy.prototype.startEffect = function(effectType) {
     this.destroyParticleCollapse();
+    if (this._actFlash) {
+        this._actFlash = false;
+        this.clearHitFlash("act");
+    }
     // A body that is alive again gets up rather than fading in.
     if (effectType === "appear" && this._corpse > 0) {
         effectType = "corpseRise";
@@ -1590,7 +1599,13 @@ Sprite_Enemy.prototype.startDisappear = function() {
 };
 
 Sprite_Enemy.prototype.startWhiten = function() {
-    this._effectDuration = 16;
+    // The project's own flash for an enemy about to act (Database > System 1 > Battles), else the stock white.
+    const flash = ReactorTargetFlash.enemyActFlash();
+    this._effectDuration = flash ? Math.ceil(flash.duration) : 16;
+    this._actFlash = !!flash;
+    if (flash) {
+        this.setHitFlash(flash, "act");
+    }
 };
 
 Sprite_Enemy.prototype.startBlink = function() {
@@ -1683,6 +1698,9 @@ Sprite_Enemy.prototype.revertToNormal = function() {
 };
 
 Sprite_Enemy.prototype.updateWhiten = function() {
+    if (this._actFlash) {
+        return;
+    }
     const alpha = 128 - (16 - this._effectDuration) * 8;
     this.setBlendColor([255, 255, 255, alpha]);
 };
@@ -2743,6 +2761,8 @@ Sprite_Animation.prototype.initMembers = function() {
 Sprite_Animation.prototype.destroy = function(options) {
     globalThis.ReactorHdrOverlay?.release(this);
     Sprite_Animation.SceneLayer.release(this);
+    // Cut short: the targets keep none of its flash (reactor_target_flash.js).
+    ReactorTargetFlash.finishTargets(this);
     Sprite.prototype.destroy.call(this, options);
     if (this._handle) {
         this._handle.stop();
@@ -2802,8 +2822,9 @@ Sprite_Animation.prototype.update = function() {
                     if (this._hdrActive && this._companionEffect) {
                         this._companionHandle = context.play(this._companionEffect);
                         const seed = Math.floor(Math.random() * 0x7fffffff);
-                        this._handle.setRandomSeed(seed);
-                        this._companionHandle.setRandomSeed(seed);
+                        // Either is null when Effekseer has no instance left to play it with.
+                        this._handle?.setRandomSeed(seed);
+                        this._companionHandle?.setRandomSeed(seed);
                     }
                     // Place anchored in-scene effects on their world anchor immediately at spawn so
                     // Effekseer never steps a catch-up tick with particles emitting from (0, 0, 0).
@@ -2919,11 +2940,65 @@ Sprite_Animation.prototype.reactor3DScale = function() {
     return count ? total / count : 1;
 };
 
+/**
+ * Fit to Target (Database › Reactor Features › Fit Animations to Target, off
+ * by default): an animation ticked for it (`rrFitTarget`) is sized to the
+ * height of the enemy it plays on, over the project's Reference Height and
+ * between its Smallest and Largest (System.json `rrAnimationFit`). On actors
+ * only when the project says so: their side-view pictures are all one size.
+ * An animation shown at the center of the screen has nobody to fit.
+ */
+Sprite_Animation.FIT_DEFAULTS = { reference: 128, min: 50, max: 400, actors: false };
+
+Sprite_Animation.fitSettings = function() {
+    const own = (typeof $dataSystem !== "undefined" && $dataSystem && $dataSystem.rrAnimationFit) || {};
+    const base = Sprite_Animation.FIT_DEFAULTS;
+    const read = key => (Number(own[key]) >= 1 ? Number(own[key]) : base[key]);
+    const min = read("min");
+    return { reference: read("reference"), min, max: Math.max(min, read("max")), actors: own.actors === true };
+};
+
+/** Whether this animation is one the engine fits. A plugin that sizes animations itself asks this, to leave it alone. */
+Sprite_Animation.prototype.reactorFitsTarget = function() {
+    const animation = this._animation;
+    if (!animation || !animation.rrFitTarget) return false;
+    if (typeof ReactorFeatures === "undefined" || !ReactorFeatures.on("animationFit")) return false;
+    return animation.frames ? animation.position !== 3 : animation.displayType !== 2;
+};
+
+/** A battler's height as drawn, in game pixels; 0 while its picture is not there yet. */
+Sprite_Animation.prototype.reactorFitHeight = function(target) {
+    // A plugin that grows a battler inside its sprite answers mainSpriteHeight (VisuStella's Battle Core).
+    let height = typeof target.mainSpriteHeight === "function" ? Number(target.mainSpriteHeight()) : 0;
+    if (!(height > 1)) height = Number(target.height) || 0;
+    // A boss sinking out of sight is cut down row by row: it counts as tall as its whole picture.
+    if (target._effectType === "bossCollapse" && target.bitmap) height = Math.max(height, target.bitmap.height || 0);
+    height *= Math.abs(target.scale ? target.scale.y : 1);
+    return height > 1 ? height : 0;
+};
+
+/** The size Fit to Target gives, on top of the animation's own Scale: the targets' average height, 1 when it does not apply. */
+Sprite_Animation.prototype.reactorFitScale = function() {
+    if (!this.reactorFitsTarget()) return 1;
+    const fit = Sprite_Animation.fitSettings();
+    let total = 0;
+    let count = 0;
+    for (const target of this._targets || []) {
+        if (!(target instanceof Sprite_Enemy || (fit.actors && target instanceof Sprite_Actor))) continue;
+        const height = this.reactorFitHeight(target);
+        if (height > 0) { total += height; count++; }
+    }
+    if (!count) return 1;
+    return Math.max(fit.min, Math.min(fit.max, (100 * total) / count / fit.reference)) / 100;
+};
+
 Sprite_Animation.prototype.updateEffectGeometry = function() {
     // An effect drawn inside the 3D scene is placed by its anchor
     // (Reactor3D.EffekseerScene), not by this sprite.
     if (this._reactorInScene) return;
     const scale = (this._animation.scale / 100) * this.reactor3DScale();
+    // Fit to Target enlarges the picture, not the effect: the draws read it (ReactorBattleData.effekseerFit). 0: not fitted.
+    this._reactorFit = this.reactorFitsTarget() ? this.reactorFitScale() : 0;
     const r = Math.PI / 180;
     // The projection handles screen-space Y. Rotating 180 degrees around X
     // also reversed Z, breaking model facing, culling, and depth ordering.
@@ -2983,12 +3058,43 @@ Sprite_Animation.prototype.processFlashTimings = function() {
                 }
             } else if (timing.scope === 3) {
                 this._reactorHideDuration = Math.max(this._reactorHideDuration || 0, timing.duration);
+            } else if (timing.advancedFlash && globalThis.ReactorTargetFlash) {
+                ReactorTargetFlash.beginAnimation(this, timing.color, timing.duration, timing.advancedFlash);
             } else {
+                if (this._targetFlash) ReactorTargetFlash.endAnimation(this);
                 this._flashColor = timing.color.clone();
                 this._flashDuration = timing.duration;
             }
         }
     }
+};
+
+/**
+ * The overlay's Effekseer context is being replaced after a loss: the handles
+ * of `context` are never stepped again, so they would exist for ever and a
+ * battle waiting on one would never go on. What was playing ends; what had not
+ * started loads its effect again into the new context. `root` is the scene.
+ */
+Sprite_Animation.overlayReplaced = function(root, context) {
+    const waiting = [];
+    const visit = node => {
+        if (node instanceof Sprite_Animation && !node._effekseerInScene && !node._effectContext) {
+            if (node._handle?.context === context || node._companionHandle?.context === context) {
+                node._handle = node._companionHandle = node._companionEffect = null;
+                node._hdrActive = node._playing = node._started = false;
+            } else if (node._playing && !node._started && node._effect?.context === context) waiting.push(node);
+        }
+        for (const child of node.children || []) visit(child);
+    };
+    if (root) visit(root);
+    Sprite_Animation._pendingRenders = [];
+    return () => {
+        for (const sprite of waiting) {
+            sprite._companionEffect = null;
+            sprite._hdrActive = false;
+            sprite._effect = EffectManager.load(sprite._animation.effectName);
+        }
+    };
 };
 
 Sprite_Animation.prototype.checkEnd = function() {
@@ -3004,23 +3110,17 @@ Sprite_Animation.prototype.checkEnd = function() {
 };
 
 Sprite_Animation.prototype.updateFlash = function() {
-    if (this._flashDuration > 0) {
+    if (this._targetFlash) {
+        ReactorTargetFlash.updateAnimation(this);
+    } else if (this._flashDuration > 0) {
         const d = this._flashDuration--;
         this._flashColor[3] *= (d - 1) / d;
-        for (const target of this._targets) {
-            target.setBlendColor(this._flashColor);
-        }
+        ReactorTargetFlash.stockFrame(this);
     }
     if (this._reactorHideDuration > 0) {
         this._reactorHideDuration--;
-        for (const target of this._targets) {
-            if (target.hide) target.hide();
-        }
-        if (this._reactorHideDuration === 0) {
-            for (const target of this._targets) {
-                if (target.show) target.show();
-            }
-        }
+        ReactorTargetFlash.hideTargets(this);
+        if (this._reactorHideDuration === 0) ReactorTargetFlash.restoreTargets(this);
     }
 };
 
@@ -3214,7 +3314,10 @@ Sprite_Animation.SceneLayer = {
         this.drawn.delete(sprite);
     },
     /** An effect in the scene's context, loaded once. */
-    load(name, onError) {
+    load(name, onError, optional = false) {
+        // An empty handler set marks a speculative load. A real request joining
+        // it must get the normal error path, even after the wait has expired.
+        if (!optional && this.loadErrors.get(name)?.size === 0) this.loadErrors.delete(name);
         if (typeof onError === "function" && !this.cache.get(name)?.isLoaded) {
             if (!this.loadErrors.has(name)) this.loadErrors.set(name, new Set());
             this.loadErrors.get(name).add(onError);
@@ -3222,17 +3325,29 @@ Sprite_Animation.SceneLayer = {
         if (this.cache.has(name)) return this.cache.get(name);
         const context = this.ensureContext();
         const url = EffectManager.makeUrl(name);
+        if (optional) this.loadErrors.set(name, new Set());
         context._makeContextCurrent?.();
         try {
             // Its textures upload when their images arrive, outside any draw: PIXI is reset before the next render.
-            const effect = context.loadEffect(url, 1, () => { this.loadErrors.delete(name); this.dirty = true; Graphics.effekseer?._makeContextCurrent?.(); }, () => {
+            let failed = false, effect;
+            const stale = () => failed || (effect && this.cache.get(name) !== effect);
+            effect = context.loadEffect(url, 1, () => {
+                if (stale()) return;
+                this.loadErrors.delete(name);
+                this.dirty = true;
+                Graphics.effekseer?._makeContextCurrent?.();
+            }, () => {
+                if (stale()) return;
+                failed = true;
+                this.deadlines.delete(name);
                 this.cache.delete(name);
                 this.dirty = true;
                 const handlers = this.loadErrors.get(name);
                 this.loadErrors.delete(name);
-                if (handlers) { for (const failed of handlers) failed("effect load failed", url); }
+                if (handlers) { for (const notify of handlers) notify("effect load failed", url); }
                 else EffectManager.onError(url);
             });
+            if (failed || !effect) { this.loadErrors.delete(name); return null; }
             if (effect && typeof effect._update === "function") {
                 const update = effect._update, layer = this;
                 effect._update = function(...args) {
@@ -3241,6 +3356,10 @@ Sprite_Animation.SceneLayer = {
             }
             this.cache.set(name, effect);
             return effect;
+        } catch (error) {
+            this.loadErrors.delete(name);
+            if (!optional) throw error;
+            return null;
         } finally {
             Graphics.effekseer?._makeContextCurrent?.();
         }
@@ -3248,7 +3367,7 @@ Sprite_Animation.SceneLayer = {
     /** EffectManager.preload's in-scene counterpart: the scene waits for it, up to PRELOAD_WAIT_MS. */
     preload(name) {
         if (!name || this.cache.has(name)) return false;
-        const effect = this.load(name);
+        const effect = this.load(name, undefined, true);
         if (!effect) return false;
         this.deadlines.set(name, performance.now() + EffectManager.PRELOAD_WAIT_MS);
         return true;
@@ -3532,6 +3651,9 @@ Sprite_Animation.SceneLayer = {
             const projection = Sprite_Animation.effekseerProjection(height, rect.side, sprite._mirror).slice();
             // A target stored upside down: the effect is drawn upside down into it (its winding with it).
             if (view.flipped) for (const i of [1, 5, 9, 13]) projection[i] = -projection[i];
+            if (sprite._reactorFit > 0) {
+                ReactorBattleData.effekseerFit(projection, rect, sprite._reactorFit, inTarget ? view.vp : { x: 0, y: 0, w: view.vp.w * scale, h: view.vp.h * scale });
+            }
             // The scene beneath the effect, for its distortion layers: what this target holds now.
             if (inTarget) this.captureBackground(gl, context, rect, this.targetFramebuffer);
             context.setProjectionMatrix(projection);
@@ -3723,7 +3845,9 @@ Sprite_Animation.prototype.setProjectionMatrix = function(renderer) {
     // Its scale and depth are RPG Maker's (effekseerProjection), so an effect
     // is the size it is in RPG Maker on every screen.
     const canvas = Graphics._effekseerCanvas || renderer.view;
-    Graphics.effekseer.setProjectionMatrix(Sprite_Animation.effekseerProjection(canvas.height, Sprite_Animation.effekseerViewportSide(), this._mirror));
+    const projection = Sprite_Animation.effekseerProjection(canvas.height, Sprite_Animation.effekseerViewportSide(), this._mirror);
+    this.effekseerViewportRect(renderer, projection);
+    Graphics.effekseer.setProjectionMatrix(projection);
 };
 
 Sprite_Animation.prototype.setCameraMatrix = function(/*renderer*/) {
@@ -3736,15 +3860,21 @@ Sprite_Animation.prototype.setCameraMatrix = function(/*renderer*/) {
     ]);
 };
 
-Sprite_Animation.prototype.effekseerViewportRect = function(renderer) {
+// An effect fitted to its target takes its size, and the square's place on the screen, in `projection` too.
+Sprite_Animation.prototype.effekseerViewportRect = function(renderer, projection = null) {
     const canvas = Graphics._effekseerCanvas || renderer.view;
     const side = Sprite_Animation.effekseerViewportSide();
     const pos = this.effekseerScreenPosition(renderer);
-    return {
+    const rect = {
         x: Math.round(pos.x - side / 2),
         y: Math.round((canvas.height - pos.y) - side / 2),
         side
     };
+    if (this._reactorFit > 0) {
+        const matrix = projection || Sprite_Animation.effekseerProjection(canvas.height, side, this._mirror);
+        ReactorBattleData.effekseerFit(matrix, rect, this._reactorFit, { x: 0, y: 0, w: canvas.width, h: canvas.height });
+    }
+    return rect;
 };
 
 Sprite_Animation.prototype.setViewport = function(renderer) {
@@ -3923,8 +4053,18 @@ Sprite_AnimationMV.prototype.setup = function(
     }
 };
 
+// The project's Animation Frame Rate (Database › System 2 › Advanced Settings, System.json `advanced.animationFps`):
+// 15, 20, 30 or 60 pictures a second. With none set it is RPG Maker's 15 (a picture every 4 of the game's 60
+// frames), so an imported game's events, timed to its animations, keep their timing; new projects start at 30
+// (owner, 2026-12-16: 15 "looks really laggy"). A plugin that sets its own rate (YEP_CoreEngine's) still wins.
+Sprite_AnimationMV.FRAME_RATES = [15, 20, 30, 60];
+Sprite_AnimationMV.frameRate = function() {
+    const fps = Number(window.$dataSystem && $dataSystem.advanced && $dataSystem.advanced.animationFps);
+    return Sprite_AnimationMV.FRAME_RATES.includes(fps) ? fps : 15;
+};
+
 Sprite_AnimationMV.prototype.setupRate = function() {
-    this._rate = 4;
+    this._rate = 60 / Sprite_AnimationMV.frameRate();
 };
 
 // Draw the first frame the moment the sprite enters the tree (sheets are
@@ -3957,12 +4097,12 @@ Sprite_AnimationMV.prototype.update = function() {
 };
 
 Sprite_AnimationMV.prototype.updateFlash = function() {
-    if (this._flashDuration > 0) {
+    if (this._targetFlash) {
+        ReactorTargetFlash.updateAnimation(this);
+    } else if (this._flashDuration > 0) {
         const d = this._flashDuration--;
         this._flashColor[3] *= (d - 1) / d;
-        for (const target of this._targets) {
-            target.setBlendColor(this._flashColor);
-        }
+        ReactorTargetFlash.stockFrame(this);
     }
 };
 
@@ -4001,11 +4141,7 @@ Sprite_AnimationMV.prototype.absoluteY = function() {
 Sprite_AnimationMV.prototype.updateHiding = function() {
     if (this._hidingDuration > 0) {
         this._hidingDuration--;
-        if (this._hidingDuration === 0) {
-            for (const target of this._targets) {
-                target.show();
-            }
-        }
+        if (this._hidingDuration === 0) ReactorTargetFlash.restoreTargets(this);
     }
 };
 
@@ -4166,11 +4302,14 @@ Sprite_AnimationMV.prototype.updateCellSprite = function(sprite, cell) {
  * art would leave the parts of an explosion spread at flat distances.
  */
 Sprite_AnimationMV.prototype.reactor3DScale = Sprite_Animation.prototype.reactor3DScale;
+Sprite_AnimationMV.prototype.reactorFitsTarget = Sprite_Animation.prototype.reactorFitsTarget;
+Sprite_AnimationMV.prototype.reactorFitHeight = Sprite_Animation.prototype.reactorFitHeight;
+Sprite_AnimationMV.prototype.reactorFitScale = Sprite_Animation.prototype.reactorFitScale;
 
 Sprite_AnimationMV.prototype._reactor3dBaseUpdate = Sprite_AnimationMV.prototype.update;
 Sprite_AnimationMV.prototype.update = function() {
     Sprite_AnimationMV.prototype._reactor3dBaseUpdate.call(this);
-    const scale = this.reactor3DScale();
+    const scale = this.reactor3DScale() * this.reactorFitScale();
     this.scale.x = scale;
     this.scale.y = scale;
 };
@@ -4179,7 +4318,12 @@ Sprite_AnimationMV.prototype.processTimingData = function(timing) {
     const duration = timing.flashDuration * this._rate;
     switch (timing.flashScope) {
         case 1:
-            this.startFlash(timing.flashColor, duration);
+            if (timing.advancedFlash && globalThis.ReactorTargetFlash) {
+                ReactorTargetFlash.beginAnimation(this, timing.flashColor, timing.flashDuration, timing.advancedFlash, this._rate);
+            } else {
+                if (this._targetFlash) ReactorTargetFlash.endAnimation(this);
+                this.startFlash(timing.flashColor, duration);
+            }
             break;
         case 2:
             this.startScreenFlash(timing.flashColor, duration);
@@ -4208,19 +4352,20 @@ Sprite_AnimationMV.prototype.startScreenFlash = function(color, duration) {
 
 Sprite_AnimationMV.prototype.startHiding = function(duration) {
     this._hidingDuration = duration;
-    for (const target of this._targets) {
-        target.hide();
-    }
+    if (duration > 0) ReactorTargetFlash.hideTargets(this);
+    else ReactorTargetFlash.restoreTargets(this);
+};
+
+Sprite_AnimationMV.prototype.destroy = function(options) {
+    ReactorTargetFlash.finishTargets(this);
+    Sprite.prototype.destroy.call(this, options);
 };
 
 Sprite_AnimationMV.prototype.onEnd = function() {
+    ReactorTargetFlash.finishTargets(this);
     this._flashDuration = 0;
     this._screenFlashDuration = 0;
     this._hidingDuration = 0;
-    for (const target of this._targets) {
-        target.setBlendColor([0, 0, 0, 0]);
-        target.show();
-    }
 };
 
 //-----------------------------------------------------------------------------
@@ -4712,8 +4857,21 @@ Sprite_Gauge.prototype.flashingColor2 = function() {
     return [0, 0, 255, 48];
 };
 
+Sprite_Gauge.prototype.customPoolDef = function() {
+    if (typeof this._statusType === "string" && this._statusType.startsWith("pool:")) {
+        return typeof Game_BattlerBase !== "undefined"
+            ? Game_BattlerBase.customPoolDef(this._statusType.slice(5))
+            : null;
+    }
+    return null;
+};
+
 Sprite_Gauge.prototype.isValid = function() {
     if (this._battler) {
+        const pool = this.customPoolDef();
+        if (pool) {
+            return this._battler.hasPool(pool.id);
+        }
         if (this._statusType === "tp" && !this._battler.isPreserveTp()) {
             return $gameParty.inBattle();
         } else {
@@ -4725,6 +4883,10 @@ Sprite_Gauge.prototype.isValid = function() {
 
 Sprite_Gauge.prototype.currentValue = function() {
     if (this._battler) {
+        const pool = this.customPoolDef();
+        if (pool) {
+            return this._battler.pool(pool.id);
+        }
         switch (this._statusType) {
             case "hp":
                 return this._battler.hp;
@@ -4741,6 +4903,10 @@ Sprite_Gauge.prototype.currentValue = function() {
 
 Sprite_Gauge.prototype.currentMaxValue = function() {
     if (this._battler) {
+        const pool = this.customPoolDef();
+        if (pool) {
+            return this._battler.poolMax(pool.id);
+        }
         switch (this._statusType) {
             case "hp":
                 return this._battler.mhp;
@@ -4756,6 +4922,10 @@ Sprite_Gauge.prototype.currentMaxValue = function() {
 };
 
 Sprite_Gauge.prototype.label = function() {
+    const pool = this.customPoolDef();
+    if (pool) {
+        return pool.abbr || pool.name || "";
+    }
     switch (this._statusType) {
         case "hp":
             return TextManager.hpA;
@@ -4773,6 +4943,10 @@ Sprite_Gauge.prototype.gaugeBackColor = function() {
 };
 
 Sprite_Gauge.prototype.gaugeColor1 = function() {
+    const pool = this.customPoolDef();
+    if (pool) {
+        return (Array.isArray(pool.color) && pool.color[0]) || ColorManager.normalColor();
+    }
     switch (this._statusType) {
         case "hp":
             return ColorManager.hpGaugeColor1();
@@ -4788,6 +4962,10 @@ Sprite_Gauge.prototype.gaugeColor1 = function() {
 };
 
 Sprite_Gauge.prototype.gaugeColor2 = function() {
+    const pool = this.customPoolDef();
+    if (pool) {
+        return (Array.isArray(pool.color) && pool.color[1]) || ColorManager.normalColor();
+    }
     switch (this._statusType) {
         case "hp":
             return ColorManager.hpGaugeColor2();
@@ -4901,6 +5079,13 @@ Sprite_Gauge.prototype.setupLabelFont = function() {
 Sprite_Gauge.prototype.measureLabelWidth = function() {
     this.setupLabelFont();
     const labels = [TextManager.hpA, TextManager.mpA, TextManager.tpA];
+    if (typeof Game_BattlerBase !== "undefined" && Game_BattlerBase.customPools) {
+        for (const def of Game_BattlerBase.customPools()) {
+            if (def && (def.abbr || def.name)) labels.push(def.abbr || def.name);
+        }
+    }
+    const cur = this.label();
+    if (cur) labels.push(cur);
     const widths = labels.map(str => this.bitmap.measureTextWidth(str));
     return Math.ceil(Math.max(...widths));
 };
@@ -5444,6 +5629,103 @@ Sprite_Picture.prototype.loadBitmap = function() {
 };
 
 //-----------------------------------------------------------------------------
+// Sprite_PictureSlot
+//
+// Stands in for a picture that has not been shown yet. It holds the picture's
+// place in the picture container, and becomes a Sprite_Picture the first time
+// the picture exists. A scene has a hundred slots or more and most are never
+// used; what a plugin builds for every Sprite_Picture (VisuStella's Message
+// Core gives each one a text window) is then built only for those that are.
+
+function Sprite_PictureSlot() {
+    this.initialize(...arguments);
+}
+
+Sprite_PictureSlot.prototype = Object.create(Sprite.prototype);
+Sprite_PictureSlot.prototype.constructor = Sprite_PictureSlot;
+
+Sprite_PictureSlot.prototype.initialize = function(pictureId, owner) {
+    Sprite.prototype.initialize.call(this);
+    this._pictureId = pictureId;
+    this._pictureName = "";
+    // What holds the container: a spriteset, or a scene that borrowed
+    // createPictures. It may keep its own list of the picture sprites.
+    this._rrOwner = owner || null;
+    this.visible = false;
+};
+
+Sprite_PictureSlot.prototype.picture = function() {
+    return $gameScreen.picture(this._pictureId);
+};
+
+// A plugin may place the sprite of any picture that exists (VisuStella's
+// Movement Effects does, for pictures that follow the map).
+Sprite_PictureSlot.prototype.updatePosition = function() {
+    //
+};
+
+Sprite_PictureSlot.prototype.update = function() {
+    if (this.picture()) {
+        // The container has already passed this place: the new sprite would
+        // otherwise wait for the next frame.
+        const sprite = this.fill();
+        if (sprite) sprite.update();
+    } else if (this.children.length > 0) {
+        Sprite.prototype.update.call(this);
+    }
+};
+
+/**
+ * Puts the real sprite in this slot's place and returns it. The sprite is
+ * made while its picture is still empty, as every picture sprite was when a
+ * scene made them all at its start, so a plugin's own set-up of the sprite
+ * runs in the state it expects and the picture arrives with the next update.
+ */
+Sprite_PictureSlot.prototype.fill = function() {
+    const container = this.parent;
+    if (!container) return null;
+    const pictures = $gameScreen._pictures;
+    const realId = $gameScreen.realPictureId(this._pictureId);
+    const picture = pictures[realId];
+    let sprite;
+    if (picture) pictures[realId] = null;
+    try {
+        sprite = new Sprite_Picture(this._pictureId);
+    } finally {
+        if (picture) pictures[realId] = picture;
+    }
+    container.addChildAt(sprite, container.children.indexOf(this));
+    container.removeChild(this);
+    while (this.children.length > 0) sprite.addChild(this.children[0]);
+    const list = this._rrOwner && this._rrOwner._rrPictureSprites;
+    const index = list ? list.indexOf(this) : -1;
+    if (index >= 0) list[index] = sprite;
+    this._rrOwner = null;
+    this.destroy();
+    return sprite;
+};
+
+/**
+ * Called when a picture is shown, so that whatever looks its sprite up in the
+ * same frame (a plugin command right after Show Picture) finds the real one.
+ */
+Sprite_PictureSlot.fillShown = function(pictureId) {
+    const scene = typeof SceneManager !== "undefined" ? SceneManager._scene : null;
+    if (!scene) return;
+    for (const owner of [scene._spriteset, scene]) {
+        const children = owner && owner._pictureContainer && owner._pictureContainer.children;
+        if (!children) continue;
+        for (let i = 0; i < children.length; i++) {
+            const slot = children[i];
+            if (slot instanceof Sprite_PictureSlot && slot._pictureId === pictureId) {
+                if (slot.picture()) slot.fill();
+                return;
+            }
+        }
+    }
+};
+
+//-----------------------------------------------------------------------------
 // Sprite_Timer
 //
 // The sprite for displaying the timer.
@@ -5635,7 +5917,56 @@ Spriteset_Base.prototype.createUpperLayer = function() {
 };
 
 Spriteset_Base.HIDE_EMPTY_PICTURES = true;
+/**
+ * A filter left in place between its effects redraws its picture for nothing:
+ * VisuMZ_3_ActSeqImpact keeps a colour split, a motion blur and a zoom blur on
+ * every map and battle, and a motion blur on every battler, all at zero. Such a
+ * filter now answers that it is off while its values change nothing, so any way of
+ * starting an effect works, and the engine's own idle tint passes can be skipped
+ * too. What a plugin asks of `enabled` is kept, and still wins when it says off. Where
+ * see-through things lie over each other a pixel can come out one step of 255
+ * apart, because the picture is rounded once less. False runs them all the time.
+ *
+ * @type boolean
+ */
+Spriteset_Base.REST_IDLE_FILTERS = true;
+
+/** For the pixi-filters that do nothing at zero: whether this one is there. */
+Spriteset_Base.IDLE_FILTERS = {
+    RGBSplitFilter: f => Spriteset_Base._isZeroPoint(f.red) && Spriteset_Base._isZeroPoint(f.green) && Spriteset_Base._isZeroPoint(f.blue),
+    MotionBlurFilter: f => Spriteset_Base._isZeroPoint(f.velocity),
+    ZoomBlurFilter: f => f.strength === 0
+};
+
+Spriteset_Base._isZeroPoint = function(value) {
+    return !!value && (value[0] ?? value.x) === 0 && (value[1] ?? value.y) === 0;
+};
+
+/** Teaches the filters that `host` starts with to rest; see REST_IDLE_FILTERS. */
+Spriteset_Base.restIdleFilters = function(host) {
+    const known = typeof PIXI !== "undefined" && PIXI.TextureSource && PIXI.filters;
+    if (!known || !host || !host.filters) return;
+    for (const filter of host.filters) {
+        const name = Object.keys(this.IDLE_FILTERS).find(key => known[key] && filter.constructor === known[key]);
+        // One with drawing code of its own may do more than its values say.
+        if (!name || Object.prototype.hasOwnProperty.call(filter, "apply") || filter._rrRestsIdle) continue;
+        const isIdle = this.IDLE_FILTERS[name];
+        let asked = filter.enabled;
+        filter._rrRestsIdle = true;
+        Object.defineProperty(filter, "enabled", {
+            configurable: true,
+            enumerable: true,
+            get: () => asked && !(Spriteset_Base.REST_IDLE_FILTERS && isIdle(filter)),
+            set: value => { asked = value; }
+        });
+    }
+};
+
 Spriteset_Base.prototype.update = function() {
+    if (!this._rrIdleFiltersKnown) {
+        this._rrIdleFiltersKnown = true;
+        Spriteset_Base.restIdleFilters(this._baseSprite);
+    }
     if (Spriteset_Base.HIDE_EMPTY_PICTURES && this._pictureContainer && typeof $gameScreen !== "undefined" && $gameScreen && $gameScreen._pictures) {
         const pics = $gameScreen._pictures;
         let any = false;
@@ -5675,13 +6006,17 @@ Spriteset_Base.prototype.createBaseFilters = function() {
     this._baseSprite.filters = [this._baseColorFilter];
 };
 
+// A picture's sprite is made when the picture is first shown, not for all of
+// them as the scene starts. `false` makes every one at the start, as before.
+Spriteset_Base.PICTURE_SLOTS = true;
 Spriteset_Base.prototype.createPictures = function() {
     const rect = this.pictureContainerRect();
     this._pictureContainer = new PIXI.Container();
     this._pictureContainer.__rrUpdatesChildren = true;
     this._pictureContainer.setFrame(rect.x, rect.y, rect.width, rect.height);
     for (let i = 1; i <= $gameScreen.maxPictures(); i++) {
-        this._pictureContainer.addChild(new Sprite_Picture(i));
+        const empty = Spriteset_Base.PICTURE_SLOTS && !$gameScreen.picture(i);
+        this._pictureContainer.addChild(empty ? new Sprite_PictureSlot(i, this) : new Sprite_Picture(i));
     }
     this.addChild(this._pictureContainer);
 };
@@ -5784,6 +6119,7 @@ Spriteset_Base.prototype.createAnimation = function(request) {
     const mirror = request.mirror;
     let delay = this.animationBaseDelay();
     const nextDelay = this.animationNextDelay();
+    const first = this._animationSprites.length;
     if (this.isAnimationForEach(animation)) {
         for (const target of targets) {
             this.createAnimationSprite([target], animation, mirror, delay);
@@ -5792,6 +6128,8 @@ Spriteset_Base.prototype.createAnimation = function(request) {
     } else {
         this.createAnimationSprite(targets, animation, mirror, delay);
     }
+    // One nothing waits for (reactor_hit_animations.js): isAnimationPlaying leaves it out.
+    if (request.rrNoWait) for (const sprite of this._animationSprites.slice(first)) sprite._rrNoWait = true;
 };
 
 // prettier-ignore
@@ -6007,7 +6345,7 @@ Spriteset_Base.prototype.removeAllAnimations = function() {
 };
 
 Spriteset_Base.prototype.isAnimationPlaying = function() {
-    return this._animationSprites.length > 0;
+    return this._animationSprites.some(sprite => !sprite._rrNoWait);
 };
 
 //-----------------------------------------------------------------------------
@@ -6799,6 +7137,12 @@ Spriteset_Map.prototype.updateReactor3DWarm = function(job) {
     }
     state.warming = true;
     try { this.updateReactor3D(); } finally { state.warming = false; if (warmup) { warmup.COMPILES_PER_FRAME = pace; warmup.SERIAL_COMPILES_PER_FRAME = serial; } }
+    if (!job.drawn && Reactor3D.LightVolume && Reactor3D.LightVolume.warmAhead && state && state.viewport && state.viewport._renderer) {
+        try { Reactor3D.LightVolume.warmAhead(state.viewport._renderer); } catch (_) {}
+    }
+    if (!job.drawn && Reactor3D.GpuEffects && Reactor3D.GpuEffects.forViewport && state && state.viewport && typeof effekseer !== "undefined" && typeof Graphics !== "undefined" && Graphics._effekseerGL) {
+        try { Reactor3D.GpuEffects.forViewport(state.viewport); } catch (_) {}
+    }
     // (The wait is counted from the end of the first draw, which builds what cannot be built in the background.)
     const now = performance.now();
     if (!job.drawn++) job.warmFrom = now;
@@ -7062,12 +7406,13 @@ Spriteset_Map.prototype.updateReactor3DLights = function(state) {
 //-----------------------------------------------------------------------------
 // Flat lighting
 //
-// The same lighting model the 3D pass uses, composited in two dimensions: one
-// multiply sprite carrying the ambient level — darkness is a colour the world
-// is multiplied by, never a bitmap with holes punched through it — and a
-// container of additive light sprites above it, sharing the 3D pass's own
-// falloff pictures so a lamp reads the same in either renderer. Native lights
-// only: a lighting plugin's 2D overlay is its own and stays untouched.
+// The same lighting model the 3D pass uses, composited in two dimensions: a
+// multiply layer carrying the ambient level plus each light's illumination — so
+// darkness dims the world while lights reveal the floor and sprites beneath
+// them even at darkness 0 — and a container of additive haze sprites above it,
+// sharing the 3D pass's own falloff pictures so a lamp reads the same in either
+// renderer. Native lights only: a lighting plugin's 2D overlay is its own and
+// stays untouched.
 
 /** The falloff pictures as PIXI textures, shared across every spriteset. */
 function reactorFlatLightTexture(kind) {
@@ -7103,11 +7448,17 @@ Spriteset_Map.prototype.updateReactorLighting2D = function() {
         state.cameraZoom = cameraZoom;
     }
     const ambient = Reactor3D.ambientFor($dataMap);
-    state.darkness.tint = Reactor3D.flatAmbientTint(ambient);
+    const ambientTint = Reactor3D.flatAmbientTint(ambient);
     state.darkness.width = Graphics.width;
     state.darkness.height = Graphics.height;
 
-    this.syncReactorFlatLights(state, Reactor3D.nativeLights($dataMap).concat(Reactor3D.modelEffectLights()));
+    this.syncReactorFlatLights(
+        state,
+        Reactor3D.nativeLights($dataMap).concat(Reactor3D.modelEffectLights()),
+        ambient,
+        ambientTint,
+        cameraZoom
+    );
     this.keepReactorLighting2DOnTop();
 };
 
@@ -7125,12 +7476,35 @@ Spriteset_Map.prototype.createReactorLighting2D = function() {
     // the lights along with the world — the same parent the 3D pass chose.
     this.addChild(darkness);
     this.addChild(glow);
-    this._reactorFlatLights = { darkness, glow, sprites: [] };
+    this._reactorFlatLights = {
+        darkness,
+        glow,
+        sprites: [],
+        lightMapStage: null,
+        lightMapAmbient: null,
+        lightMapLights: null,
+        lightMapSprites: [],
+        lightMapTexture: null,
+        lightMapW: 0,
+        lightMapH: 0,
+        lightMapContextGen: -1
+    };
 };
 
 Spriteset_Map.prototype.destroyReactorLighting2D = function() {
     const state = this._reactorFlatLights;
     if (!state) return;
+    if (state.darkness && typeof PIXI !== "undefined" && state.darkness.texture !== PIXI.Texture.WHITE) {
+        state.darkness.texture = PIXI.Texture.WHITE;
+    }
+    if (state.lightMapStage) {
+        state.lightMapStage.destroy({ children: true, texture: false, textureSource: false });
+        state.lightMapStage = null;
+    }
+    if (state.lightMapTexture) {
+        state.lightMapTexture.destroy(true);
+        state.lightMapTexture = null;
+    }
     for (const part of [state.darkness, state.glow]) {
         if (part.parent) part.parent.removeChild(part);
         part.destroy({ children: true, texture: false, textureSource: false });
@@ -7142,14 +7516,25 @@ Spriteset_Map.prototype.destroyReactorLighting2D = function() {
  * Pool the light sprites and place this frame's lights into them.
  *
  * Sprites are reused in order and the leftovers hidden, so a steady map
- * allocates nothing per frame; every sprite shares one of two textures, so
- * hundreds of lights batch into a couple of draws. A light whose reach cannot
- * touch the screen is skipped before it costs a sprite at all.
+ * allocates nothing per frame; every sprite shares one of three textures, so
+ * hundreds of lights batch into a couple of draws. When ambient darkness is
+ * active, the same lights also render into a half-res multiply lightmap so
+ * lit areas reveal the floor and characters underneath even at darkness 0.
  */
-Spriteset_Map.prototype.syncReactorFlatLights = function(state, lights) {
+Spriteset_Map.prototype.syncReactorFlatLights = function(state, lights, ambient, ambientTint, cameraZoom) {
     const tw = $gameMap.tileWidth();
     const th = $gameMap.tileHeight();
     const margin = 96;
+    const modes = typeof PIXI !== "undefined" ? PIXI.BLEND_MODES : null;
+    const addMode = modes && modes.ADD !== undefined ? modes.ADD : "add";
+    const resolvedTint = ambientTint !== undefined ? ambientTint : 0xffffff;
+    const zoom = cameraZoom || 1;
+    const renderer = typeof Graphics !== "undefined" && Graphics._app ? Graphics._app.renderer : null;
+    const glLost = !!(renderer && renderer.gl && renderer.gl.isContextLost && renderer.gl.isContextLost());
+    const canLightMap = resolvedTint !== 0xffffff && !!renderer && !glLost
+        && typeof PIXI !== "undefined" && !!PIXI.RenderTexture && typeof PIXI.RenderTexture.create === "function";
+    const ambIntensity = Math.max(0, Math.min(1, Number(ambient && ambient.intensity) || 0));
+    const hazeScale = canLightMap ? (0.25 + 0.75 * ambIntensity) : 1;
     let used = 0;
     for (const light of lights) {
         const x = $gameMap.adjustX(light.x) * tw;
@@ -7160,14 +7545,15 @@ Spriteset_Map.prototype.syncReactorFlatLights = function(state, lights) {
         let sprite = state.sprites[used];
         if (!sprite) {
             sprite = new PIXI.Sprite();
-            const modes = PIXI.BLEND_MODES;
-            sprite.blendMode = modes && modes.ADD !== undefined ? modes.ADD : "add";
+            sprite.blendMode = addMode;
             state.glow.addChild(sprite);
             state.sprites.push(sprite);
         }
         const beam = light.type === Reactor3D.LIGHT_BEAM;
         const spot = light.type === Reactor3D.LIGHT_SPOT || beam;
-        sprite.texture = reactorFlatLightTexture(beam ? "beam" : spot ? "cone" : "round");
+        const texture = reactorFlatLightTexture(beam ? "beam" : spot ? "cone" : "round");
+        const tint = light.colour !== undefined ? light.colour : 0xffffff;
+        sprite.texture = texture;
         sprite.visible = true;
         if (spot) {
             // Source at the anchor, beam extending up the texture; yaw
@@ -7176,8 +7562,8 @@ Spriteset_Map.prototype.syncReactorFlatLights = function(state, lights) {
             // A beam is as wide at the far end as at the source.
             sprite.anchor.set(0.5, 1);
             const spread = ((light.angle || 45) * Math.PI) / 360;
-            const width = light.width === undefined ? Reactor3D.DEFAULT_BEAM_WIDTH : light.width;
-            sprite.width = Math.max(2, beam ? width * tw : 2 * Math.tan(spread) * reach);
+            const beamWidth = light.width === undefined ? Reactor3D.DEFAULT_BEAM_WIDTH : light.width;
+            sprite.width = Math.max(2, beam ? beamWidth * tw : 2 * Math.tan(spread) * reach);
             sprite.height = Math.max(2, reach);
             sprite.rotation = Math.PI - ((light.yaw || 0) * Math.PI) / 180;
         } else {
@@ -7186,12 +7572,75 @@ Spriteset_Map.prototype.syncReactorFlatLights = function(state, lights) {
             sprite.width = sprite.height = Math.max(2, reach * 2);
         }
         sprite.position.set(x, y);
-        sprite.tint = light.colour !== undefined ? light.colour : 0xffffff;
-        sprite.alpha = Reactor3D.flatLightOpacity(light);
+        sprite.tint = tint;
+        sprite.alpha = Reactor3D.flatLightOpacity(light) * hazeScale;
+
+        if (canLightMap) {
+            if (!state.lightMapStage) {
+                state.lightMapStage = new PIXI.Container();
+                state.lightMapStage.__rrUpdatesChildren = true;
+                state.lightMapAmbient = new PIXI.Sprite(PIXI.Texture.WHITE);
+                state.lightMapLights = new PIXI.Container();
+                state.lightMapLights.__rrUpdatesChildren = true;
+                state.lightMapStage.addChild(state.lightMapAmbient);
+                state.lightMapStage.addChild(state.lightMapLights);
+            }
+            let lmSprite = state.lightMapSprites[used];
+            if (!lmSprite) {
+                lmSprite = new PIXI.Sprite();
+                lmSprite.blendMode = addMode;
+                state.lightMapLights.addChild(lmSprite);
+                state.lightMapSprites.push(lmSprite);
+            }
+            lmSprite.texture = texture;
+            lmSprite.visible = true;
+            lmSprite.anchor.set(sprite.anchor.x, sprite.anchor.y);
+            lmSprite.width = sprite.width;
+            lmSprite.height = sprite.height;
+            lmSprite.rotation = sprite.rotation;
+            lmSprite.position.set(x, y);
+            lmSprite.tint = tint;
+            lmSprite.alpha = Math.max(0, Math.min(1, Number(light.intensity ?? 1)));
+        }
         used++;
     }
     for (let i = used; i < state.sprites.length; i++) {
         state.sprites[i].visible = false;
+    }
+    for (let i = used; i < state.lightMapSprites.length; i++) {
+        state.lightMapSprites[i].visible = false;
+    }
+
+    if (canLightMap && used > 0 && state.lightMapStage) {
+        const gw = Math.max(1, Graphics.width);
+        const gh = Math.max(1, Graphics.height);
+        const rw = Math.max(1, Math.ceil(gw / 2));
+        const rh = Math.max(1, Math.ceil(gh / 2));
+        const gen = Reactor3D.contextGeneration || 0;
+        if (!state.lightMapTexture || state.lightMapW !== rw || state.lightMapH !== rh || state.lightMapContextGen !== gen) {
+            if (state.lightMapTexture) state.lightMapTexture.destroy(true);
+            state.lightMapTexture = PIXI.RenderTexture.create({ width: rw, height: rh, resolution: 1 });
+            state.lightMapW = rw;
+            state.lightMapH = rh;
+            state.lightMapContextGen = gen;
+        }
+        state.lightMapStage.scale.set(rw / gw, rh / gh);
+        state.lightMapAmbient.width = gw;
+        state.lightMapAmbient.height = gh;
+        state.lightMapAmbient.tint = resolvedTint;
+        state.lightMapLights.scale.set(zoom, zoom);
+        renderer.render({ container: state.lightMapStage, target: state.lightMapTexture, clear: true });
+        if (state.darkness.texture !== state.lightMapTexture) state.darkness.texture = state.lightMapTexture;
+        state.darkness.tint = 0xffffff;
+        state.darkness.width = gw;
+        state.darkness.height = gh;
+    } else {
+        if (typeof PIXI !== "undefined" && state.darkness.texture !== PIXI.Texture.WHITE) {
+            state.darkness.texture = PIXI.Texture.WHITE;
+        }
+        state.darkness.tint = resolvedTint;
+        state.darkness.width = Graphics.width;
+        state.darkness.height = Graphics.height;
     }
 };
 
@@ -7266,23 +7715,41 @@ Spriteset_Map.prototype.keepReactor3DLightsOnTop = function() {
  * takes a bounded few, so the nearest come first.
  */
 Spriteset_Map.prototype.reactor3DCompany = function() {
-    const list = [];
     // Through the player's own eyes nobody is shown through a wall: the corridor opened for
     // someone behind it was a see-through band across the wall in front of the face.
-    if (typeof Reactor3D !== "undefined" && Reactor3D.Camera && Reactor3D.Camera.currentState && Reactor3D.Camera.currentState().mode === "firstPerson") return list;
+    const mode = typeof Reactor3D !== "undefined" && Reactor3D.Camera && Reactor3D.Camera.currentState ? Reactor3D.Camera.currentState().mode : "";
+    if (mode === "firstPerson") {
+        const empty = this._rrCompanyEmpty || (this._rrCompanyEmpty = []);
+        empty.length = 0;
+        return empty;
+    }
+    const tick = typeof Graphics !== "undefined" ? Graphics.frameCount : -1;
+    const px = $gamePlayer.x, py = $gamePlayer.y, pg = $gamePlayer._reactorGround;
+    const cache = this._rrCompanyCache;
+    if (cache && cache.map === $gameMap && cache.px === px && cache.py === py && cache.pg === pg && cache.mode === mode
+        && tick >= 0 && tick >= cache.at && tick - cache.at < 4) {
+        return cache.list;
+    }
+    const list = cache ? cache.list : [];
+    list.length = 0;
     if ($gamePlayer.followers) for (const follower of $gamePlayer.followers().visibleFollowers()) list.push(follower);
-    const px = $gamePlayer.x, py = $gamePlayer.y, reach = Reactor3D.CUTAWAY_COMPANY_REACH;
-    const events = [];
+    const reach = Reactor3D.CUTAWAY_COMPANY_REACH;
+    const propBase = (typeof Reactor3D !== "undefined" && Reactor3D.PROP_EVENT_BASE) || 10000;
+    const pairs = this._rrCompanyPairs || (this._rrCompanyPairs = []);
+    pairs.length = 0;
     for (const event of $gameMap.events()) {
+        if ((event._eventId || 0) >= propBase) continue;
         if (event.isTransparent() || (!event.characterName() && !event.tileId())) continue;
         const d = Math.abs(event.x - px) + Math.abs(event.y - py);
+        if (d > reach) continue;
         // Someone a floor or more below (in the house whose roof the player stands on) is not shown through it.
-        if (Number.isFinite(event._reactorGround) && Number.isFinite($gamePlayer._reactorGround)
-            && $gamePlayer._reactorGround - event._reactorGround > Reactor3D.CUTAWAY_COMPANY_BELOW) continue;
-        if (d <= reach) events.push([d, event]);
+        if (Number.isFinite(event._reactorGround) && Number.isFinite(pg)
+            && pg - event._reactorGround > Reactor3D.CUTAWAY_COMPANY_BELOW) continue;
+        pairs.push({ d, event });
     }
-    events.sort((a, b) => a[0] - b[0]);
-    for (const [, event] of events) list.push(event);
+    if (pairs.length > 1) pairs.sort((a, b) => a.d - b.d);
+    for (let i = 0; i < pairs.length; i++) list.push(pairs[i].event);
+    this._rrCompanyCache = { map: $gameMap, px, py, pg, mode, at: tick, list };
     return list;
 };
 

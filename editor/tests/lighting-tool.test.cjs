@@ -124,7 +124,7 @@ test('the tool is wired: Tools menu entry (no toolbar button: the Build bar open
     assert.ok(manager < main || main < 0, 'and the manager before main');
 
     assert.match(read('src/UIManager.js'), /case 'lighting-tool':/);
-    assert.match(read('src/main.js'), /new LightingManager\(this\.projectController\)/);
+    assert.match(read('src/main.js'), /new LightingManager\(this\.projectController, this\.optionsManager\.getShowLightingPreview\(\)\)/);
     assert.ok(fs.existsSync(path.join(editorRoot, 'images', 'icon-lighting.svg')));
 });
 
@@ -475,4 +475,120 @@ test('a click on a light that only selects it leaves no undo step, in 2D and in 
     assert.equal(manager._undo.length, before + 1);
     handlers.pointerup();
     assert.equal(manager._undo.length, before, 'the 3D click is no step either');
+});
+
+test('an attached light\'s X and Y are headed as an offset from what carries it, in every language', () => {
+    // Attached, X and Y are counted from the player or the event, not the map's corner:
+    // the group heading says so (owner, 2026-12-16: the Demo's torch read as a map position).
+    const manager = read('src/LightingManager.js');
+    assert.match(manager, /!attached \? 'lit\.position'\s*: light\.attach\.player \? 'lit\.offsetPlayer' : 'lit\.offsetEvent'/);
+    const strings = read('src/I18nManager.js');
+    for (const key of ['lit.offsetPlayer', 'lit.offsetEvent']) {
+        assert.equal((strings.match(new RegExp('"' + key.replace('.', '\\.') + '": "[^"]+"', 'g')) || []).length, 18, key + ' in all 18 languages');
+    }
+});
+
+test('fog saves with ambient light, survives undo, and configures the runtime scene', () => {
+    const Reactor3D = require(path.join(editorRoot, '..', 'runtime', 'reactor_3d.js'));
+    const map = { reactor3d: { mode: '3d' } };
+    const before = MapLights.snapshot(map);
+    const linear = Reactor3D.normalizeMapFog({ mode: 'linear', color: '#445566', near: 3, far: 15 });
+    MapLights.setAmbient(map, { fog: linear });
+    const saved = JSON.parse(JSON.stringify(map));
+    assert.deepEqual(saved.reactor3d.lighting.fog, linear);
+    assert.equal(MapLights.restore(map, before), true);
+    assert.equal(map.reactor3d.lighting, undefined);
+
+    class Fog {
+        constructor(color, near, far) { Object.assign(this, { color, near, far }); }
+    }
+    class FogExp2 {
+        constructor(color, density) { Object.assign(this, { color, density }); }
+    }
+    const originalThree = global.THREE;
+    global.THREE = { Fog, FogExp2 };
+    try {
+        const scene = Object.create(Reactor3D.MapScene.prototype);
+        scene._scene = { fog: null };
+        scene.setMapFog(saved.reactor3d.lighting.fog);
+        const firstFog = scene._scene.fog;
+        assert.deepEqual(firstFog, new Fog('#445566', 3, 15));
+        // Updating fields in place reuses the Three.js fog instance and responds to mutated inputs.
+        saved.reactor3d.lighting.fog.far = 25;
+        scene.setMapFog(saved.reactor3d.lighting.fog);
+        assert.equal(scene._scene.fog, firstFog, 'in-place update avoids reallocating THREE.Fog');
+        assert.equal(scene._scene.fog.far, 25);
+        const exponential = Reactor3D.normalizeMapFog({ mode: 'exponential', density: 0.08 });
+        scene.setMapFog(exponential);
+        assert.deepEqual(scene._scene.fog, new FogExp2('#8795a8', 0.08));
+        assert.ok(Reactor3D.normalizeMapFog({ near: 30, far: 2 }).far > 30);
+        scene.setMapFog(undefined);
+        assert.equal(scene._scene.fog, null);
+        // Setting fog back to none deletes the sidecar field instead of saving a mode:'none' stub.
+        MapLights.setAmbient(map, { fog: linear });
+        assert.ok(map.reactor3d.lighting.fog);
+        MapLights.setAmbient(map, { fog: { mode: 'none' } });
+        assert.equal(map.reactor3d.lighting.fog, undefined);
+    } finally {
+        if (originalThree === undefined) delete global.THREE;
+        else global.THREE = originalThree;
+    }
+});
+
+test('the editor Lighting toggle suppresses the preview and fog together without editing the map', () => {
+    const lights = [];
+    const ambient = [];
+    const { manager, map } = lightingStage({ Reactor3D: {
+        extensionsLoaded: () => true,
+        mapLightingChoice: () => true,
+        setLights: value => lights.push(value.length),
+        setAmbient: value => ambient.push(value),
+        packLightUniforms: () => {}
+    } });
+    const fog = { mode: 'linear', near: 1, far: 20 };
+    MapLights.setAmbient(map, { ambient: 0.22, fog });
+    const before = MapLights.snapshot(map);
+    const receivedFog = [];
+    manager.mapEditor3D = () => ({
+        isEnabled: () => true,
+        applyAtmosphere: (mapData, enabled) => receivedFog.push({ mapData, enabled }),
+        mapScene: { syncLights() {} }
+    });
+    manager._update3DRing = () => {};
+    manager._requestViews = () => {};
+    manager.setPreviewLighting(false);
+    manager.feed3D(0);
+    assert.deepEqual(lights, [0]);
+    assert.deepEqual(ambient, [null]);
+    assert.deepEqual(receivedFog, [{ mapData: map, enabled: false }]);
+    assert.equal(manager.lit(map, 0, true, false), true);
+    assert.equal(MapLights.snapshot(map), before);
+});
+
+test('MapEditor3D.syncBackdrop follows active map fog color and restores theme sky when fog is off', () => {
+    const MapEditor3D = require(path.join(editorRoot, 'src', 'MapEditor3D.js'));
+    const Reactor3D = require(path.join(editorRoot, '..', 'runtime', 'reactor_3d.js'));
+    const prevR3 = global.Reactor3D, prevThree = global.THREE;
+    global.Reactor3D = Reactor3D;
+    global.THREE = {
+        Color: class Color {
+            constructor(v) { this.value = v; }
+            set(v) { this.value = v; return this; }
+        }
+    };
+    try {
+        const scene = { background: new global.THREE.Color(0x1a1a1a) };
+        const ed = { mapScene: { scene: () => scene }, skyColour: () => 0x1a1a1a, syncBackdrop: MapEditor3D.prototype.syncBackdrop };
+        const firstBg = scene.background;
+        ed.syncBackdrop({ reactor3d: { lighting: { fog: { mode: 'linear', color: '#445566', near: 4, far: 20 } } } });
+        assert.equal(scene.background, firstBg, 'updates scene.background in place');
+        assert.equal(scene.background.value, '#445566');
+        ed.syncBackdrop({ reactor3d: { lighting: { fog: { mode: 'linear', color: '#445566' } } } }, false);
+        assert.equal(scene.background.value, 0x1a1a1a, 'the preview toggle hides the fog-colored backdrop');
+        ed.syncBackdrop({ reactor3d: { lighting: {} } });
+        assert.equal(scene.background.value, 0x1a1a1a, 'restores editor theme backdrop when fog is off');
+    } finally {
+        if (prevR3 === undefined) delete global.Reactor3D; else global.Reactor3D = prevR3;
+        if (prevThree === undefined) delete global.THREE; else global.THREE = prevThree;
+    }
 });

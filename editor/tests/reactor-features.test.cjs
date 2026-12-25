@@ -64,7 +64,7 @@ test('missing project flags use the registered defaults', () => {
             assert.equal(ReactorFeatures.on(f.id, system), f.default, f.id);
         }
     }
-    for (const id of ['classEquipSlots', 'quests', 'mapLighting2D', 'mapBattles', 'unsellableItems', 'enemyRanges', 'spriteTransforms', 'equipSlotLayouts']) {
+    for (const id of ['classEquipSlots', 'quests', 'mapLighting2D', 'mapBattles', 'unsellableItems', 'enemyRanges', 'spriteTransforms', 'commonEventHooks', 'customResourcePools', 'equipSlotLayouts']) {
         assert.equal(Features.on(id, {}), true, id);
     }
     // Higher Limits was an opt-in box (System 2 › Limits) before it was a feature: the same flag, still off unless ticked.
@@ -175,6 +175,28 @@ test('a feature turned off leaves the Database: the Quests page, the class slots
     assert.ok(!drawn({ rrFeatures: { quests: false } }).includes('quests'));
     assert.ok(drawn({ rrFeatures: { quests: false } }).includes('reactorFeatures'));
 
+    // First drawn before a project is open, when Hit Animations (off by default) counts as off: opening a page
+    // in a project that has it on draws the sidebar again, once, and one that has Quests off drops that page.
+    items = [];
+    nav.querySelectorAll = () => items.filter(item => item.dataset.type);
+    let system = {}, draws = 0;
+    const ui = Object.create(Editor.prototype);
+    Object.assign(ui, { databaseManager: { getSystem: () => system }, _tt: text => text, _dbTitle: (_type, fallback) => fallback });
+    const draw = ui.setupDatabaseNavigation;
+    ui.setupDatabaseNavigation = () => { draws++; items = []; draw.call(ui); };
+    const types = () => items.map(item => item.dataset.type).filter(Boolean);
+    ui.syncDatabaseNavigation(nav);
+    assert.ok(!types().includes('elements'));
+    system = { rrFeatures: { hitAnimations: true } };
+    ui.syncDatabaseNavigation(nav);
+    assert.ok(types().includes('elements'));
+    ui.syncDatabaseNavigation(nav);
+    assert.equal(draws, 2, 'the same pages are not drawn again');
+    system = { rrFeatures: { quests: false } };
+    ui.syncDatabaseNavigation(nav);
+    assert.ok(!types().includes('elements') && !types().includes('quests'));
+    assert.equal((source.match(/if \(navEl\) this\.syncDatabaseNavigation\(navEl\);/g) || []).length, 2, 'both ways a page opens ask');
+
     // The combat cards are all about battles on the map.
     const tactics = vm.runInNewContext(`${fs.readFileSync(path.join(editorRoot, 'src', 'database', 'TacticsSection.js'), 'utf8')}\nwindow.RRTactics;`,
         { window: { ReactorFeatures: Features }, console });
@@ -276,6 +298,21 @@ test('the five later additions turned off leave the game as MZ: selling, enemies
     for (const file of ['reactor_windows.js', 'reactor_ui.js']) {
         assert.match(fs.readFileSync(path.join(repoRoot, 'runtime', file), 'utf8'), /ReactorFeatures\.on\("unsellableItems"\)/, file);
     }
+
+    // Common Event Hooks: off suppresses all hook lookups cleanly.
+    const interpSource = fs.readFileSync(path.join(repoRoot, 'runtime', 'reactor_objects_interpreter.js'), 'utf8');
+    assert.match(interpSource, /ReactorFeatures\.on\("commonEventHooks"\)/);
+
+    // Custom Resource Pools: off hides custom pools and leaves skill costs as MZ.
+    sys.rrPools = [{ id: 'rage', name: 'Rage', abbr: 'RG', max: { kind: 'fixed', value: 100 }, start: 'empty' }];
+    sys.rrFeatures = {};
+    assert.equal(w.Game_BattlerBase.customPools().length, 1);
+    sys.rrFeatures = { customResourcePools: false };
+    assert.deepEqual(Array.from(w.Game_BattlerBase.customPools()), []);
+    assert.equal(actor.hasPool('rage'), false);
+    assert.equal(actor.canPaySkillCost({ mpCost: 0, tpCost: 0, rrCosts: [{ pool: 'rage', amount: 50 }] }), true);
+    delete sys.rrPools;
+    sys.rrFeatures = {};
 });
 
 test('multi-frame defaults apply to new and opened projects and both settings pages preserve explicit off', () => {

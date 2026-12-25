@@ -68,16 +68,25 @@
         return sum / total;
     }
     /** Cells repeating over the tile (n by n jittered points): the nearest's and the second's distance, in cells. */
+    const pcellsOut = { f1: 0, f2: 0, id: 0 };
     function pcells(u, v, n, seed, jitter) {
         const x = u * n, y = v * n, ix = Math.floor(x), iy = Math.floor(y), j = jitter ?? 0.8;
-        let f1 = 9, f2 = 9, id = 0;
-        for (let b = -1; b <= 1; b++) for (let a = -1; a <= 1; a++) {
-            const cx = ix + a, cy = iy + b, wx = mod(cx, n), wy = mod(cy, n);
-            const px = cx + 0.5 + (ihash(wx, wy, seed) - 0.5) * j, py = cy + 0.5 + (ihash(wx, wy, seed + 7) - 0.5) * j;
-            const d = Math.hypot(x - px, y - py);
-            if (d < f1) { f2 = f1; f1 = d; id = wy * n + wx; } else if (d < f2) f2 = d;
+        let f1 = 99, f2 = 99, id = 0;
+        for (let b = -1; b <= 1; b++) {
+            const cy = iy + b;
+            let wy = cy % n; if (wy < 0) wy += n;
+            const wyn = wy * n;
+            for (let a = -1; a <= 1; a++) {
+                const cx = ix + a;
+                let wx = cx % n; if (wx < 0) wx += n;
+                const dx = x - (cx + 0.5 + (ihash(wx, wy, seed) - 0.5) * j);
+                const dy = y - (cy + 0.5 + (ihash(wx, wy, seed + 7) - 0.5) * j);
+                const d2 = dx * dx + dy * dy;
+                if (d2 < f1) { f2 = f1; f1 = d2; id = wyn + wx; } else if (d2 < f2) f2 = d2;
+            }
         }
-        return { f1, f2, id };
+        pcellsOut.f1 = Math.sqrt(f1); pcellsOut.f2 = Math.sqrt(f2); pcellsOut.id = id;
+        return pcellsOut;
     }
     /** A round yarn's height across its width (0 at its sides, 1 on top); `d` from its middle, `w` half its width. */
     const yarn = (d, w) => { const q = Math.abs(d) / w; return q >= 1 ? 0 : Math.sqrt(1 - q * q); };
@@ -320,12 +329,12 @@
     const GARMENT_CLOTH = {
         denim: ['jeans', 'shorts', 'capri', 'flaredTrousers'],
         jersey: ['tshirt', 'tanktop', 'cropTop', 'offShoulder', 'polo', 'hoodie', 'leggings', 'sportsBra', 'briefs', 'boxers', 'tights', 'tennisDress', 'scrubs', 'smartShirt'],
-        rib: ['sweater', 'beanie', 'cardigan', 'socks'],
+        rib: ['sweater', 'foldoverSweater', 'beanie', 'cardigan', 'socks'],
         suiting: ['suitjacket', 'tailcoat', 'pencilSkirt', 'pleatedSkirt', 'skirt'],
-        felt: ['robe', 'hood', 'kilt', 'gown'],
+        felt: ['robe', 'hood', 'kilt', 'gown', 'overshirt'],
         poplin: ['shirt','circuitShirt'],
-        canvas: ['cargoTrousers','tacticalTrousers','coveralls','apron','fieldJacket','fieldCoat','duster'],
-        ripstop: ['starshipUniform', 'officerJacket', 'explorerSuit', 'tacvest', 'swimTrunks', 'techJacket', 'techSmock', 'cyberJoggers', 'cyberBomber'],
+        canvas: ['cargoTrousers','tacticalTrousers','coveralls','apron','fieldJacket','fieldCoat','duster','highTops'],
+        ripstop: ['starshipUniform', 'officerJacket', 'explorerSuit', 'tacvest', 'swimTrunks', 'techJacket', 'techSmock', 'cyberJoggers', 'cyberBomber', 'bomberJacket'],
         padded: ['evaSuit', 'spacesuit']
     };
     /** The Cyberpunk garments' own technical cloths, for their soft materials. */
@@ -334,7 +343,7 @@
     const CYBER_SOFT = new Set(['cloth', 'canvas', 'rubber', 'knit', 'denim', undefined]);
     const CLOTH_OF = new Map(Object.entries(GARMENT_CLOTH).flatMap(([kind, ids]) => ids.map(id => [id, kind])));
     const SUEDE = new Set(['vest', 'sash', 'loincloth']);
-    const RIBBED_KNIT = new Set(['sweater', 'beanie', 'cardigan', 'socks']);
+    const RIBBED_KNIT = new Set(['sweater', 'foldoverSweater', 'beanie', 'cardigan', 'socks']);
     const WORSTED = new Set(['suitjacket', 'tailcoat', 'pencilSkirt', 'pleatedSkirt', 'officerJacket', 'uniform']);
     const ARMOR = new Set(['breastplate', 'pauldrons', 'vambraces', 'gauntlets', 'tassets', 'greaves', 'sabatons', 'helm', 'greathelm', 'powerarmor', 'powergauntlets', 'powerhelm']);
 
@@ -380,35 +389,47 @@
         }
         // The relief's normals, from the heights a texel to either side (the tile wraps round).
         const tu = span[0] * 1000 / W, tv = span[1] * 1000 / H;
+        const inv2tu = 0.5 / tu, inv2tv = 0.5 / tv;
         const normal = new Uint8Array(n * 4);
-        for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
-            const i = y * W + x;
-            const dx = (height[y * W + (x + 1) % W] - height[y * W + (x + W - 1) % W]) / (2 * tu);
-            const dy = (height[((y + 1) % H) * W + x] - height[((y + H - 1) % H) * W + x]) / (2 * tv);
-            const l = Math.hypot(dx, dy, 1);
-            // glTF's convention: red along +u, green "up" the picture (against +v), blue out of the surface.
-            normal[i * 4] = Math.round(127.5 - 127.5 * dx / l);
-            normal[i * 4 + 1] = Math.round(127.5 + 127.5 * dy / l);
-            normal[i * 4 + 2] = Math.round(127.5 + 127.5 / l);
-            normal[i * 4 + 3] = 255;
+        for (let y = 0; y < H; y++) {
+            const y0 = y * W, ym = (y === 0 ? H - 1 : y - 1) * W, yp = (y === H - 1 ? 0 : y + 1) * W;
+            for (let x = 0; x < W; x++) {
+                const i4 = (y0 + x) * 4;
+                const xm = x === 0 ? W - 1 : x - 1, xp = x === W - 1 ? 0 : x + 1;
+                const dx = (height[y0 + xp] - height[y0 + xm]) * inv2tu;
+                const dy = (height[yp + x] - height[ym + x]) * inv2tv;
+                const invL = 127.5 / Math.sqrt(dx * dx + dy * dy + 1);
+                // glTF's convention: red along +u, green "up" the picture (against +v), blue out of the surface.
+                normal[i4] = Math.round(127.5 - dx * invL);
+                normal[i4 + 1] = Math.round(127.5 + dy * invL);
+                normal[i4 + 2] = Math.round(127.5 + invL);
+                normal[i4 + 3] = 255;
+            }
         }
         // Occlusion: how far each texel lies below the relief around it (a box about two thirds of a millimeter).
         const r = Math.max(2, Math.min(12, Math.round(0.6 / Math.min(tu, tv))));
         const blur = boxBlur(boxBlur(height, W, H, r, true), W, H, r, false);
-        let top = 0, sum = 0;
-        for (let i = 0; i < n; i++) { top = Math.max(top, rough[i]); sum += rough[i]; }
-        top = Math.min(1, Math.max(top, 0.05));
-        const orm = new Uint8Array(n * 4);
+        let top = 0, sum = 0, lo = Infinity, hi = -Infinity;
         for (let i = 0; i < n; i++) {
-            const ao = clamp01(1 - (def.cavity || 0) * Math.max(0, blur[i] - height[i])) * extra[i];
-            orm[i * 4] = Math.round(255 * ao);
-            orm[i * 4 + 1] = Math.round(255 * clamp01(rough[i] / top));
-            orm[i * 4 + 2] = Math.round(255 * clamp01(metal[i]));
-            orm[i * 4 + 3] = 255;
+            const rv = rough[i], hv = height[i];
+            if (rv > top) top = rv; sum += rv;
+            if (hv < lo) lo = hv; if (hv > hi) hi = hv;
         }
-        let lo=Infinity,hi=-Infinity;for(const h of height){lo=Math.min(lo,h);hi=Math.max(hi,h);}
-        const textile=!!DYE_PROFILES[kind],albedo=new Uint8Array(n*4);
-        for(let i=0;i<n;i++){const grain=Math.max(0,Math.min(255,Math.round(textile?238+15*(height[i]-lo)/Math.max(.001,hi-lo):242+7*Math.tanh(height[i]*2))));albedo.set([grain,grain,grain,255],i*4);}
+        top = Math.min(1, Math.max(top, 0.05));
+        const invTop = 1 / top, cavity = def.cavity || 0;
+        const orm = new Uint8Array(n * 4), albedo = new Uint8Array(n * 4);
+        const textile = !!DYE_PROFILES[kind], invRange = 15 / Math.max(0.001, hi - lo);
+        for (let i = 0; i < n; i++) {
+            const i4 = i * 4, hv = height[i], diff = blur[i] - hv;
+            const ao = clamp01(1 - cavity * (diff > 0 ? diff : 0)) * extra[i];
+            orm[i4] = Math.round(255 * ao);
+            orm[i4 + 1] = Math.round(255 * clamp01(rough[i] * invTop));
+            orm[i4 + 2] = Math.round(255 * clamp01(metal[i]));
+            orm[i4 + 3] = 255;
+            const gRaw = textile ? 238 + (hv - lo) * invRange : 242 + 7 * Math.tanh(hv * 2);
+            const grain = gRaw <= 0 ? 0 : gRaw >= 255 ? 255 : Math.round(gRaw);
+            albedo[i4] = grain; albedo[i4 + 1] = grain; albedo[i4 + 2] = grain; albedo[i4 + 3] = 255;
+        }
         const out = {
             kind, span, size: W,albedo:{name:'fabric-'+kind+'-albedo.png',width:W,height:H,data:albedo,repeat:true},
             normal: { name: 'fabric-' + kind + '-normal.png', width: W, height: H, data: normal, repeat: true },
@@ -459,20 +480,26 @@
         const P=part.positions,I=part.index,count=P.length/3;
         if(!I)return boxUvs(P,part.normals,span);
         const attrs=Object.entries(part).filter(([key,value])=>key!=='index'&&ArrayBuffer.isView(value)&&value.length>=count&&value.length%count===0&&value.length/count<=16);
-        const source=[],uv=[],index=new Uint32Array(I.length),vertices=new Map();
+        const source=[],uv=[],index=new Uint32Array(I.length),vertices=new Int32Array(count*4).fill(-1);
+        const invS0=1/span[0],invS1=-1/span[1],U=existing;
         for(let t=0;t<I.length;t+=3){
-            const [a,b,c]=[I[t]*3,I[t+1]*3,I[t+2]*3],u=[0,1,2].map(k=>P[b+k]-P[a+k]),v=[0,1,2].map(k=>P[c+k]-P[a+k]);
-            const n=[Math.abs(u[1]*v[2]-u[2]*v[1]),Math.abs(u[2]*v[0]-u[0]*v[2]),Math.abs(u[0]*v[1]-u[1]*v[0])],axis=n.indexOf(Math.max(...n));
-            const axes=axis===0?[2,1]:axis===1?[0,2]:[0,1];
-            const ids=[I[t],I[t+1],I[t+2]],U=existing;
-            const keep=U&&Math.abs((U[ids[1]*2]-U[ids[0]*2])*(U[ids[2]*2+1]-U[ids[0]*2+1])-(U[ids[2]*2]-U[ids[0]*2])*(U[ids[1]*2+1]-U[ids[0]*2+1]))>1e-10;
+            const i0=I[t],i1=I[t+1],i2=I[t+2];
+            const a=i0*3,b=i1*3,c=i2*3;
+            const u0=P[b]-P[a],u1=P[b+1]-P[a+1],u2=P[b+2]-P[a+2];
+            const v0=P[c]-P[a],v1=P[c+1]-P[a+1],v2=P[c+2]-P[a+2];
+            const nx=Math.abs(u1*v2-u2*v1),ny=Math.abs(u2*v0-u0*v2),nz=Math.abs(u0*v1-u1*v0);
+            const axis=nx>=ny?(nx>=nz?0:2):(ny>=nz?1:2);
+            const ax0=axis===0?2:0,ax1=axis===1?2:1;
+            const keep=U&&Math.abs((U[i1*2]-U[i0*2])*(U[i2*2+1]-U[i0*2+1])-(U[i2*2]-U[i0*2])*(U[i1*2+1]-U[i0*2+1]))>1e-10;
+            const mode=keep?3:axis;
             for(let j=0;j<3;j++){
-                const old=I[t+j],key=old+':'+(keep?'keep':axis);let next=vertices.get(key);
-                if(next===undefined){next=source.length;vertices.set(key,next);source.push(old);uv.push(keep?U[old*2]:P[old*3+axes[0]]/span[0],keep?U[old*2+1]:-P[old*3+axes[1]]/span[1]);}
+                const old=j===0?i0:j===1?i1:i2,slot=(old<<2)|mode;
+                let next=vertices[slot];
+                if(next<0){next=source.length;vertices[slot]=next;source.push(old);uv.push(keep?U[old*2]:P[old*3+ax0]*invS0,keep?U[old*2+1]:P[old*3+ax1]*invS1);}
                 index[t+j]=next;
             }
         }
-        for(const [key,value]of attrs){const width=value.length/count,mapped=new value.constructor(source.length*width);for(let v=0;v<source.length;v++)for(let k=0;k<width;k++)mapped[v*width+k]=value[source[v]*width+k];part[key]=mapped;}
+        for(const [key,value]of attrs){const width=value.length/count,mapped=new value.constructor(source.length*width);for(let v=0;v<source.length;v++){const srcOff=source[v]*width,dstOff=v*width;for(let k=0;k<width;k++)mapped[dstOff+k]=value[srcOff+k];}part[key]=mapped;}
         part.index=index;
         return Float32Array.from(uv);
     }
@@ -490,7 +517,7 @@
         const o = options || {};
         const uv=o.uvs1||part.uvs1;
         let repair=!uv;
-        if(uv&&part.index)for(let i=0;i<part.index.length;i+=3){const [a,b,c]=[part.index[i],part.index[i+1],part.index[i+2]];if(Math.abs((uv[b*2]-uv[a*2])*(uv[c*2+1]-uv[a*2+1])-(uv[c*2]-uv[a*2])*(uv[b*2+1]-uv[a*2+1]))<1e-10){repair=true;break;}}
+        if(uv&&part.index)for(let i=0;i<part.index.length;i+=3){const a=part.index[i]*2,b=part.index[i+1]*2,c=part.index[i+2]*2;if(Math.abs((uv[b]-uv[a])*(uv[c+1]-uv[a+1])-(uv[c]-uv[a])*(uv[b+1]-uv[a+1]))<1e-10){repair=true;break;}}
         part.uvs1=repair?surfaceUvs(part,t.span,uv):uv;
         // The tile is the cloth's weave, near white: the part's colour is in its vertex colours, which must be kept
         // with it. Without the mark the export dropped them from any textured part not baked with shading, and a game's
@@ -524,11 +551,14 @@
         return (1-b)*((1-a)*ihash(ix,iy,107)+a*ihash(ix+1,iy,107))+b*((1-a)*ihash(ix,iy+1,107)+a*ihash(ix+1,iy+1,107));};
     function dye(kind,R,px=0) {
         const q=DYE_PROFILES[kind];if(!q||!R)return 1;
-        const u=R[0]+R[2]*.6,v=R[1],fade=1-smoothstep(.45,1.3,px*Math.max(q[1],q[2]));
-        // Non-periodic garment-space noise avoids a repeating printed/checker look.
-        const fine=dyeNoise(u*q[1],v*q[2])-.5,slub=dyeNoise(u*110,v*140)-.5;
+        const fade=1-smoothstep(.45,1.3,px*(q[1]>q[2]?q[1]:q[2]));
         const slubFade=1-smoothstep(.45,1.3,px*140);
-        return 1+q[0]*(fine*fade+slub*.45*slubFade);
+        if(fade<=0&&slubFade<=0)return 1;
+        const u=R[0]+R[2]*.6,v=R[1];
+        // Non-periodic garment-space noise avoids a repeating printed/checker look.
+        const fine=fade>0?(dyeNoise(u*q[1],v*q[2])-.5)*fade:0;
+        const slub=slubFade>0?(dyeNoise(u*110,v*140)-.5)*.45*slubFade:0;
+        return 1+q[0]*(fine+slub);
     }
 
     /** The tile's maps for another builder (armor plates): { normal, orm, span, roughness, metal }. */

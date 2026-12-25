@@ -275,6 +275,7 @@ Game_BattlerBase.prototype.initMembers = function() {
     this._hp = 1;
     this._mp = 0;
     this._tp = 0;
+    this._rrPools = {};
     this._hidden = false;
     this.clearParamPlus();
     this.clearStates();
@@ -477,9 +478,16 @@ Game_BattlerBase.prototype.updateBuffTurns = function() {
 
 Game_BattlerBase.prototype.die = function() {
     this._hp = 0;
+    if (typeof ReactorCommonEventHooks !== "undefined") {
+        ReactorCommonEventHooks.run("preDeath", { battler: this });
+    }
+    if (this._hp > 0) return;
     this.clearStates();
     this.clearBuffs();
     ReactorEvents.emit("battlerDied", { battler: this });
+    if (typeof ReactorCommonEventHooks !== "undefined") {
+        ReactorCommonEventHooks.run("postDeath", { battler: this });
+    }
 };
 
 Game_BattlerBase.prototype.revive = function() {
@@ -797,7 +805,17 @@ Game_BattlerBase.prototype.setMp = function(mp) {
     this.refresh();
 };
 
+/**
+ * In battle, setting TP to what it already is recalculates nothing. TP plugins
+ * hand every battler its gain after every hit (VisuMZ_2_EnhancedTpSystem), and
+ * most of those gains are 0. False recalculates every time, as RPG Maker does.
+ *
+ * @type boolean
+ */
+Game_BattlerBase.QUIET_SAME_TP = true;
+
 Game_BattlerBase.prototype.setTp = function(tp) {
+    if (Game_BattlerBase.QUIET_SAME_TP && tp === this._tp && $gameParty && $gameParty.inBattle()) return;
     this._tp = tp;
     this.refresh();
 };
@@ -814,12 +832,29 @@ Game_BattlerBase.prototype.refresh = function() {
     this._hp = this._hp.clamp(0, this.mhp);
     this._mp = this._mp.clamp(0, this.mmp);
     this._tp = this._tp.clamp(0, this.maxTp());
+    if (this._rrPools) {
+        for (const def of Game_BattlerBase.customPools()) {
+            if (this._rrPools[def.id] !== undefined && this.hasPool(def.id)) {
+                this._rrPools[def.id] = Math.max(0, Math.min(this.poolMax(def.id), Math.floor(Number(this._rrPools[def.id]) || 0)));
+            }
+        }
+    }
 };
 
 Game_BattlerBase.prototype.recoverAll = function() {
     this.clearStates();
     this._hp = this.mhp;
     this._mp = this.mmp;
+    for (const def of Game_BattlerBase.customPools()) {
+        if (this.hasPool(def.id)) {
+            if (!this._rrPools) this._rrPools = {};
+            if (!def.keepAfterBattle || this._rrPools[def.id] === undefined) {
+                this._rrPools[def.id] = this.poolStartValue(def);
+            } else if (def.start === "full") {
+                this._rrPools[def.id] = this.poolMax(def.id);
+            }
+        }
+    }
 };
 
 Game_BattlerBase.prototype.hpRate = function() {
@@ -915,6 +950,7 @@ Game_BattlerBase.prototype.restriction = function() {
 Game_BattlerBase.prototype.addNewState = function(stateId) {
     if (stateId === this.deathStateId()) {
         this.die();
+        if (this._hp > 0) return;
     }
     const restricted = this.isRestricted();
     this._states.push(stateId);
@@ -967,6 +1003,145 @@ Game_BattlerBase.isPoolOn = function(key) {
     return !(Array.isArray(off) && key !== "hp" && off.includes(key));
 };
 
+// Extra resource pools defined in System.json (rrPools). Inactive when
+// Database > Reactor Features has Custom Resource Pools turned off.
+Game_BattlerBase.customPools = function() {
+    if (typeof ReactorFeatures !== "undefined" && !ReactorFeatures.on("customResourcePools")) {
+        return [];
+    }
+    const list = typeof $dataSystem !== "undefined" && $dataSystem ? $dataSystem.rrPools : null;
+    return Array.isArray(list) ? list : [];
+};
+
+Game_BattlerBase.customPoolDef = function(id) {
+    if (!id) return null;
+    const key = String(id).toLowerCase();
+    for (const def of Game_BattlerBase.customPools()) {
+        if (def && def.id === key) return def;
+    }
+    return null;
+};
+
+Game_BattlerBase.prototype._enemyPoolTagMax = function(id) {
+    if (!this.isEnemy || !this.isEnemy()) return null;
+    const enemy = this.enemy ? this.enemy() : null;
+    const note = enemy && typeof enemy.note === "string" ? enemy.note : "";
+    if (!note) return null;
+    const key = String(id).toLowerCase();
+    const re = /<pool\s+([a-z0-9_-]+)\s*:\s*(\d+)\s*>/gi;
+    let m;
+    while ((m = re.exec(note)) !== null) {
+        if (m[1].toLowerCase() === key) {
+            return Math.max(0, parseInt(m[2], 10) || 0);
+        }
+    }
+    return null;
+};
+
+Game_BattlerBase.prototype.hasPool = function(id) {
+    const def = Game_BattlerBase.customPoolDef(id);
+    if (!def) return false;
+    if (this.isEnemy && this.isEnemy()) {
+        return this._enemyPoolTagMax(def.id) !== null;
+    }
+    if (Array.isArray(def.classes) && def.classes.length > 0) {
+        return !!(this.isActor && this.isActor() && def.classes.includes(this._classId));
+    }
+    return true;
+};
+
+Game_BattlerBase.prototype.poolMax = function(id) {
+    const def = Game_BattlerBase.customPoolDef(id);
+    if (!def || !this.hasPool(def.id)) return 0;
+    if (this.isEnemy && this.isEnemy()) {
+        const tagMax = this._enemyPoolTagMax(def.id);
+        if (tagMax !== null) return tagMax;
+    }
+    const spec = def.max;
+    if (typeof spec === "number") {
+        return Math.max(0, Math.floor(spec));
+    }
+    if (spec && spec.kind === "param") {
+        const paramId = Math.max(0, Math.min(7, Math.floor(Number(spec.paramId) || 0)));
+        const rateNum = Number(spec.rate);
+        const rate = Math.max(0, Number.isFinite(rateNum) && spec.rate !== "" && spec.rate !== null && spec.rate !== undefined ? rateNum : 100);
+        return Math.max(0, Math.floor(this.param(paramId) * rate / 100));
+    }
+    if (spec && spec.kind === "formula" && typeof spec.expr === "string" && spec.expr.trim()) {
+        try {
+            const expr = spec.expr.trim();
+            const cache = Game_BattlerBase._rrPoolFormulaCache || (Game_BattlerBase._rrPoolFormulaCache = new Map());
+            let fn = cache.get(expr);
+            if (fn === undefined) {
+                if (cache.size >= 64) cache.clear();
+                try { fn = new Function("a", "v", "return (" + expr + ");"); } catch (_) { fn = null; }
+                cache.set(expr, fn);
+            }
+            if (!fn) return 0;
+            const v = typeof $gameVariables !== "undefined" && $gameVariables ? $gameVariables._data : [];
+            const val = fn(this, v);
+            return Number.isFinite(Number(val)) ? Math.max(0, Math.floor(Number(val))) : 0;
+        } catch (e) {
+            return 0;
+        }
+    }
+    return Math.max(0, Math.floor(Number(spec && spec.value != null ? spec.value : 100) || 0));
+};
+
+Game_BattlerBase.prototype.poolStartValue = function(def) {
+    if (!def) return 0;
+    const max = this.poolMax(def.id);
+    if (def.start === "full") return max;
+    if (typeof def.start === "number" && Number.isFinite(def.start)) {
+        return Math.floor(max * Math.max(0, Math.min(100, def.start)) / 100);
+    }
+    return 0;
+};
+
+Game_BattlerBase.prototype.pool = function(id) {
+    const def = Game_BattlerBase.customPoolDef(id);
+    if (!def || !this.hasPool(def.id)) return 0;
+    if (!this._rrPools) this._rrPools = {};
+    if (this._rrPools[def.id] === undefined) {
+        this._rrPools[def.id] = this.poolStartValue(def);
+    }
+    return Math.max(0, Math.min(this.poolMax(def.id), Math.floor(Number(this._rrPools[def.id]) || 0)));
+};
+
+Game_BattlerBase.prototype.poolRate = function(id) {
+    const max = this.poolMax(id);
+    return max > 0 ? this.pool(id) / max : 0;
+};
+
+Game_BattlerBase.prototype.setPool = function(id, value) {
+    const def = Game_BattlerBase.customPoolDef(id);
+    if (!def || !this.hasPool(def.id)) return;
+    if (!this._rrPools) this._rrPools = {};
+    const max = this.poolMax(def.id);
+    this._rrPools[def.id] = Math.max(0, Math.min(max, Math.floor(Number(value) || 0)));
+};
+
+Game_BattlerBase.prototype.gainPool = function(id, value) {
+    if (!this.hasPool(id)) return;
+    this.setPool(id, this.pool(id) + Math.floor(Number(value) || 0));
+};
+
+Game_BattlerBase.prototype.skillPoolCosts = function(skill) {
+    if (!skill || !Array.isArray(skill.rrCosts) || Game_BattlerBase.customPools().length === 0) {
+        return [];
+    }
+    const out = [];
+    for (const row of skill.rrCosts) {
+        if (!row) continue;
+        const def = Game_BattlerBase.customPoolDef(row.pool);
+        const amount = Math.floor(Number(row.amount) || 0);
+        if (def && amount > 0) {
+            out.push({ pool: def.id, amount });
+        }
+    }
+    return out;
+};
+
 Game_BattlerBase.prototype.skillMpCost = function(skill) {
     return Game_BattlerBase.isPoolOn("mp") ? Math.floor(skill.mpCost * this.mcr) : 0;
 };
@@ -976,15 +1151,27 @@ Game_BattlerBase.prototype.skillTpCost = function(skill) {
 };
 
 Game_BattlerBase.prototype.canPaySkillCost = function(skill) {
-    return (
-        this._tp >= this.skillTpCost(skill) &&
-        this._mp >= this.skillMpCost(skill)
-    );
+    if (this._tp < this.skillTpCost(skill) || this._mp < this.skillMpCost(skill)) {
+        return false;
+    }
+    if (typeof this.skillPoolCosts === "function") {
+        for (const cost of this.skillPoolCosts(skill)) {
+            if (!this.hasPool(cost.pool) || this.pool(cost.pool) < cost.amount) {
+                return false;
+            }
+        }
+    }
+    return true;
 };
 
 Game_BattlerBase.prototype.paySkillCost = function(skill) {
     this._mp -= this.skillMpCost(skill);
     this._tp -= this.skillTpCost(skill);
+    if (typeof this.skillPoolCosts === "function") {
+        for (const cost of this.skillPoolCosts(skill)) {
+            this.gainPool(cost.pool, -cost.amount);
+        }
+    }
 };
 
 Game_BattlerBase.prototype.isOccasionOk = function(item) {
@@ -1917,10 +2104,153 @@ Game_Battler.installSlipElementShim = function() {
     return true;
 };
 
+/**
+ * Auto skill triggers: read the tag before asking whether the skill can be
+ * used.
+ * VisuMZ_3_AutoSkillTriggers answers every action with a round of passes
+ * (processAutoSkillTrigger: one per trigger kind, for the user, each target
+ * and every living battler), and each pass asks canUse of every skill the
+ * battler has before it looks for the trigger's tag. In a game with long
+ * skill lists and scripted skill costs that was 15 to 26 ms per action,
+ * felt as a pause, although only a handful of skills carry a tag at all
+ * (2026-12-23, 134 plugins, i7-6700K).
+ * Installed after every plugin has loaded: during a pass, canUse answers
+ * "no" at once for a skill whose note has no trigger tag in it. Such a skill
+ * cannot fire in the pass whatever the answer, so the same skills fire, in
+ * the same order, with the same random numbers. Every other question is
+ * passed on untouched: a tagged skill, another battler, an item, anything a
+ * real canUse asks in turn, anything asked while a trigger is being queued,
+ * and an enemy whose database entry carries its own trigger list
+ * (`autoTriggers`, which names skills that have no tag themselves).
+ * Inert without the plugin, or with a version whose patterns are not all
+ * "trigger" tags; installing twice is a no-op.
+ * `Game_Battler.AUTO_TRIGGER_TAG_FIRST = false` asks canUse first, as before.
+ */
+Game_Battler.AUTO_TRIGGER_TAG_FIRST = true;
+Game_Battler.installAutoTriggerTagFirst = function() {
+    const proto = Game_Battler.prototype;
+    const pass = proto.processAutoSkillTrigger;
+    if (typeof pass !== "function" || pass._rrTagFirst) return false;
+    const plugin = typeof VisuMZ !== "undefined" && VisuMZ ? VisuMZ.AutoSkillTriggers : null;
+    const patterns = plugin && plugin.RegExp;
+    if (!patterns) return false;
+    for (const key in patterns) {
+        if (patterns[key] instanceof RegExp && !/trigger/i.test(patterns[key].source)) return false;
+    }
+    // The battler whose pass is running and may be answered early, or null.
+    let who = null;
+    const notes = new WeakMap();
+    const mayFire = function(skill) {
+        // Filled from the note at boot by an extension for "on death" triggers.
+        if (skill._elementDeathRequire != null || skill._elementDeathForbid != null) return true;
+        const note = skill.note;
+        if (typeof note !== "string") return true;
+        let known = notes.get(skill);
+        if (!known || known.note !== note) {
+            known = { note: note, tagged: /trigger/i.test(note) };
+            notes.set(skill, known);
+        }
+        return known.tagged;
+    };
+    const ownList = function(battler) {
+        if (typeof battler.isEnemy !== "function" || !battler.isEnemy()) return false;
+        const list = typeof battler.enemy === "function" && battler.enemy() ? battler.enemy().autoTriggers : null;
+        if (!list || typeof list !== "object") return false;
+        for (const key in list) return true;
+        return false;
+    };
+    /** Runs a method with early answers set aside, whatever state they were in. */
+    const real = function(method) {
+        const wrapped = function() {
+            const before = who;
+            who = null;
+            try {
+                return method.apply(this, arguments);
+            } finally {
+                who = before;
+            }
+        };
+        wrapped._rrTagFirst = true;
+        return wrapped;
+    };
+    const wrappedPass = function() {
+        const before = who;
+        who = Game_Battler.AUTO_TRIGGER_TAG_FIRST && !ownList(this) ? this : null;
+        try {
+            return pass.apply(this, arguments);
+        } finally {
+            who = before;
+        }
+    };
+    wrappedPass._rrTagFirst = true;
+    proto.processAutoSkillTrigger = wrappedPass;
+    const chain = [Game_BattlerBase, Game_Battler];
+    if (typeof Game_Actor === "function") chain.push(Game_Actor);
+    if (typeof Game_Enemy === "function") chain.push(Game_Enemy);
+    for (const klass of chain) {
+        const owner = klass.prototype;
+        for (const name of Object.getOwnPropertyNames(owner)) {
+            // By its descriptor: reading a parameter such as mhp off the bare
+            // prototype would run its getter, with no battler behind it.
+            const own = Object.getOwnPropertyDescriptor(owner, name);
+            const method = own ? own.value : undefined;
+            if (typeof method !== "function" || method._rrTagFirst) continue;
+            if (name === "canUse") {
+                const realCanUse = real(method);
+                const canUse = function(item) {
+                    if (who === null) return method.apply(this, arguments);
+                    if (who === this && item && DataManager.isSkill(item) && !mayFire(item)) return false;
+                    return realCanUse.apply(this, arguments);
+                };
+                canUse._rrTagFirst = true;
+                owner[name] = canUse;
+            } else if (/^(construct|force)AutoSkillTrigger/.test(name)) {
+                // A trigger found: queueing it runs the battle's own code.
+                owner[name] = real(method);
+            }
+        }
+    }
+    return true;
+};
+
 Game_Battler.prototype.regenerateTp = function() {
     if (!Game_BattlerBase.isPoolOn("tp")) return;
     const value = Math.floor(100 * this.trg);
     this.gainSilentTp(value);
+};
+
+Game_Battler.prototype.initCustomPools = function() {
+    for (const def of Game_BattlerBase.customPools()) {
+        if (!this.hasPool(def.id)) continue;
+        if (!this._rrPools) this._rrPools = {};
+        if (!def.keepAfterBattle || this._rrPools[def.id] === undefined) {
+            this._rrPools[def.id] = this.poolStartValue(def);
+        }
+    }
+};
+
+Game_Battler.prototype.regenerateCustomPools = function() {
+    for (const def of Game_BattlerBase.customPools()) {
+        if (!this.hasPool(def.id) || !def.regen || !def.regen.perTurn) continue;
+        const raw = Number(def.regen.perTurn) || 0;
+        const delta = def.regen.percent
+            ? Math.floor(this.poolMax(def.id) * raw / 100)
+            : Math.floor(raw);
+        if (delta !== 0) {
+            this.gainPool(def.id, delta);
+        }
+    }
+};
+
+Game_Battler.prototype.chargeCustomPoolsByDamage = function(value) {
+    if (!(value > 0)) return;
+    for (const def of Game_BattlerBase.customPools()) {
+        if (!this.hasPool(def.id) || !def.onDamage) continue;
+        const delta = Math.floor(Number(def.onDamage) || 0);
+        if (delta !== 0) {
+            this.gainPool(def.id, delta);
+        }
+    }
 };
 
 Game_Battler.prototype.regenerateAll = function() {
@@ -1928,6 +2258,7 @@ Game_Battler.prototype.regenerateAll = function() {
         this.regenerateHp();
         this.regenerateMp();
         this.regenerateTp();
+        this.regenerateCustomPools();
     }
 };
 
@@ -1939,6 +2270,7 @@ Game_Battler.prototype.onBattleStart = function(advantageous) {
     if (!this.isPreserveTp()) {
         this.initTp();
     }
+    this.initCustomPools();
 };
 
 Game_Battler.prototype.onAllActionsEnd = function() {
@@ -1963,12 +2295,19 @@ Game_Battler.prototype.onBattleEnd = function() {
     if (!this.isPreserveTp()) {
         this.clearTp();
     }
+    for (const def of Game_BattlerBase.customPools()) {
+        if (this.hasPool(def.id) && !def.keepAfterBattle) {
+            if (!this._rrPools) this._rrPools = {};
+            this._rrPools[def.id] = this.poolStartValue(def);
+        }
+    }
     this.appear();
 };
 
 Game_Battler.prototype.onDamage = function(value) {
     this.removeStatesByDamage();
     this.chargeTpByDamage(value / this.mhp);
+    this.chargeCustomPoolsByDamage(value);
 };
 
 Game_Battler.prototype.setActionState = function(actionState) {
@@ -4623,10 +4962,13 @@ Game_Troop.prototype.initialize = function() {
 };
 
 Game_Troop.prototype.isEventRunning = function() {
-    return this._interpreter.isRunning();
+    return this._interpreter.isRunning() || (typeof ReactorCommonEventHooks !== "undefined" && ReactorCommonEventHooks.hasPending(true));
 };
 
 Game_Troop.prototype.updateInterpreter = function() {
+    if (typeof ReactorCommonEventHooks !== "undefined" && ReactorCommonEventHooks.updatePending(true)) {
+        return;
+    }
     this._interpreter.update();
 };
 
@@ -4640,6 +4982,9 @@ Game_Troop.prototype.members = function() {
 
 Game_Troop.prototype.clear = function() {
     this._interpreter.clear();
+    if (typeof ReactorCommonEventHooks !== "undefined" && ReactorCommonEventHooks.clearPending) {
+        ReactorCommonEventHooks.clearPending(true);
+    }
     this._troopId = 0;
     this._eventFlags = {};
     this._enemies = [];
