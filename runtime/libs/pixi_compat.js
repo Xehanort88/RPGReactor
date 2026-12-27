@@ -2023,6 +2023,9 @@
                     const canvas = document.createElement("canvas");
                     canvas.width = 1;
                     canvas.height = 1;
+                    // WebGPU refuses to copy a canvas that never had a context, and the
+                    // error thrown while drawing stops the ticker for good.
+                    canvas.getContext("2d");
                     const SourceClass = PIXI.CanvasSource || PIXI.TextureSource;
                     this._textureSource = new SourceClass({
                         resource: canvas,
