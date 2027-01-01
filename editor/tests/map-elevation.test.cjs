@@ -460,7 +460,7 @@ test('the 3D ground is drawn into the PIXI scene, not behind it', () => {
     // draw-then-upload ordering is the invariant either way.
     const belowDraw = body.indexOf('modelsInWorld ? "world" : (split ? "below" : "all")');
     const belowUp = body.indexOf('updateReactor3DTexture(this._reactor3dBelow');
-    const aboveDraw = body.indexOf('renderPass(state.scene, modelsInWorld ? "overlay" : "above", "above")');
+    const aboveDraw = body.indexOf('renderPass(state.scene, "above"');
     const aboveUp = body.indexOf('updateReactor3DTexture(this._reactor3dAbove');
     assert.ok(belowDraw >= 0 && belowUp > belowDraw, 'the ground is drawn then taken');
     assert.ok(aboveDraw > belowUp, 'and only then is the canvas reused');
@@ -544,5 +544,7 @@ test('the 3D canvas follows the game canvas when the window changes', () => {
     const resizeAt = three.indexOf('Reactor3D.Viewport.prototype.resize = function');
     const resize = three.slice(resizeAt, three.indexOf('\n};', resizeAt));
     assert.match(resize, /Graphics\.width/);
-    assert.match(resize, /Graphics\._centerElement\(this\._canvas\)/);
+    assert.match(resize, /Reactor3D\.centerCanvas\(this\._canvas\)/);
+    const centreAt = three.indexOf('Reactor3D.centerCanvas = function');
+    assert.match(three.slice(centreAt, three.indexOf('\n};', centreAt)), /Graphics\._centerElement\(canvas\)/);
 });

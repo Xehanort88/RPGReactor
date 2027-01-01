@@ -1814,15 +1814,15 @@
     const fieldTerm = key => (F.term ? F.term(key) : "") || stockWord(F.FIELD_TERMS[key] || "");
 
     /**
-     * A unit that had no room where it was put is written down where its author reads it and said where the player
-     * looks: the battle's own record (`$gameFight.placements()`, kept with the battle), a line in the console, and
-     * for a body that was put elsewhere or has to stay in a wall a line on the battle's banner (`sayPlaced`).
+     * A unit that had no room where it was put is written down where its author reads it: the battle's own record
+     * (`$gameFight.placements()`, kept with the battle) and a line in the console. Units are moved silently without
+     * interrupting the player with a battle banner notice.
      * `how`: "moved" (put on another tile), "turned" (turned where it stands) or "stays" (no place near fits it).
      */
-    function reportPlaced(fight, unit, fx, fy, tx, ty, reason, how, banner) {
+    function reportPlaced(fight, unit, fx, fy, tx, ty, reason, how) {
         const battler = fight.battler(unit), name = battler ? battler.name() : "";
         const tac = fight.tac(), list = tac.placed || (tac.placed = []);
-        // A unit that has to stay is said once, however often the battle looks again.
+        // A unit that has to stay is logged once, however often the battle looks again.
         if (how === "stays" && list.some(entry => entry.unitId === unit.id && entry.stays && entry.from.x === fx && entry.from.y === fy)) return;
         list.push({ unitId: unit.id, eventId: unit.eventId, name, from: { x: fx, y: fy }, to: { x: tx, y: ty }, reason, moved: how === "moved", stays: how === "stays" });
         if (typeof console !== "undefined" && console.info) {
@@ -1831,9 +1831,6 @@
                 : how === "turned" ? who + " at " + fx + "," + fy + " was turned (" + reason + ")."
                 : who + " has no room at " + fx + "," + fy + " (" + reason + "): it stays where it was put.");
         }
-        if (!banner || how === "turned") return;
-        const note = tac.placedNote || (tac.placedNote = { moved: 0, movedName: "", stays: 0, staysName: "" });
-        if (how === "moved") { note.moved++; note.movedName = name; } else { note.stays++; note.staysName = name; }
     }
 
     /** The banner says who was moved (then who has to stay in a wall) once the player has the battle and no other line is up. */
@@ -2889,25 +2886,183 @@
         return !!battler && !battler.isAutoBattle() && !battler.isConfused();
     };
 
+    /**
+     * Reads `<battle party: ...>` from a map's Note: a formation name (`line`, `wedge`, `twoRows`) or semicolon-separated
+     * custom start slots (`x,y[,dir]; ...`, `-` to leave a slot where it stands). Returns `{ mode, spots }` or null.
+     */
+    F.parsePartyStart = function(note) {
+        const match = /<battle\s*party\s*:([^>]*)>/i.exec(String(note || ""));
+        if (!match) return null;
+        const raw = match[1].trim();
+        if (!raw) return null;
+        const low = raw.toLowerCase();
+        if (low === "line" || low === "wedge") return { mode: low, spots: null };
+        if (low === "tworows" || low === "two_rows" || low === "rows") return { mode: "twoRows", spots: null };
+        const parts = raw.split(";").map(s => s.trim());
+        const spots = parts.map(part => {
+            if (!part || part === "-") return null;
+            const nums = part.split(/[,\s]+/).filter(Boolean).map(Number);
+            if (nums.length < 2 || !Number.isFinite(nums[0]) || !Number.isFinite(nums[1])) return null;
+            const dir = nums.length >= 3 && [2, 4, 6, 8].includes(Math.floor(nums[2])) ? Math.floor(nums[2]) : 0;
+            return { x: Math.floor(nums[0]), y: Math.floor(nums[1]), direction: dir };
+        });
+        return spots.some(Boolean) ? { mode: "custom", spots } : null;
+    };
+
+    /**
+     * Places party members (leader + followers) at battle start according to `options.partyStart` / `options.partySpots`
+     * or the map's `<battle party: ...>` Note tag, then separates any remaining stacked party members cleanly.
+     */
+    F.placePartyStart = function(fight, options) {
+        const members = [];
+        for (const unit of fight._units) {
+            if (!unit.party || unit.gone) continue;
+            const character = fight.character(unit);
+            if (character) members.push({ unit, character });
+        }
+        if (!members.length) return;
+        let mode = options && typeof options.partyStart === "string" ? options.partyStart : "";
+        let spots = options && Array.isArray(options.partySpots) ? options.partySpots : null;
+        if (!mode && typeof $dataMap !== "undefined" && $dataMap && $dataMap.note) {
+            const fromMap = F.parsePartyStart($dataMap.note);
+            if (fromMap) { mode = fromMap.mode; spots = fromMap.spots; }
+        }
+        const deep = G.is3D();
+        const setCharAt = (unit, character, x, y, dir, fromH) => {
+            Game_CharacterBase.prototype.locate.call(character, x, y);
+            if (dir && [2, 4, 6, 8].includes(dir)) {
+                stepping = character;
+                try { character.setDirection(dir); } finally { stepping = null; }
+            }
+            if (deep) {
+                const h = Number.isFinite(fromH) ? F.standLevel(x, y, fromH) : NaN;
+                const g = Number.isFinite(h) ? h : F.groundLevel(x, y);
+                if (Number.isFinite(g)) character._reactorGround = g;
+            }
+            fight._inside[String(unit.id)] = [x, y];
+        };
+        const isCellOpen = (x, y, taken, fromH) => {
+            if (!$gameMap.isValid(x, y)) return false;
+            if (taken.some(other => other.x === x && other.y === y)) return false;
+            for (const u of fight._units) {
+                if (u.gone || u.party) continue;
+                const c = fight.character(u);
+                if (c && c.x === x && c.y === y) return false;
+            }
+            if (!($gameMap.isPassable(x, y, 2) || $gameMap.isPassable(x, y, 4) || $gameMap.isPassable(x, y, 6) || $gameMap.isPassable(x, y, 8))) return false;
+            if (deep && !Number.isFinite(F.standLevel(x, y, fromH)) && !Number.isFinite(F.groundLevel(x, y))) return false;
+            return true;
+        };
+
+        // One a plugin lets stand between cells (DotMoveSystem) and nobody placed starts on its own cell.
+        const settle = () => {
+            for (const { character } of members) {
+                if (character.isMoving() || character.isJumping() || (character._realX === character.x && character._realY === character.y)) continue;
+                Game_CharacterBase.prototype.locate.call(character, character.x, character.y);
+            }
+        };
+
+        const taken = [];
+        if (mode === "custom" && Array.isArray(spots) && spots.length) {
+            // No two units start on one tile. Chosen tiles are given out first, each to the first member who asks; a member
+            // whose tile is held (by another member or by any other unit) stands on the nearest free one, as does one
+            // left where they stand when somebody was given that tile.
+            const held = (x, y) => taken.some(other => other.x === x && other.y === y) || fight._units.some(u => {
+                const c = u.party || u.gone || u.aboard > 0 ? null : fight.character(u);
+                return !!c && c.x === x && c.y === y && (u.team === "neutral" || fight.isAlive(u));
+            });
+            const waiting = [];
+            for (let i = 0; i < members.length; i++) {
+                const { unit, character } = members[i], spot = spots[i];
+                const sx = spot ? Math.floor(Number(spot.x)) : NaN, sy = spot ? Math.floor(Number(spot.y)) : NaN;
+                if (!Number.isFinite(sx) || !Number.isFinite(sy) || !$gameMap.isValid(sx, sy)) {
+                    waiting.push({ unit, character, spot: null });
+                    continue;
+                }
+                const dir = Math.floor(Number(spot.direction) || 0);
+                if (held(sx, sy)) { waiting.push({ unit, character, spot: { x: sx, y: sy, dir } }); continue; }
+                setCharAt(unit, character, sx, sy, dir, NaN);
+                taken.push(character);
+            }
+            for (const { unit, character, spot } of waiting) {
+                const x = spot ? spot.x : character.x, y = spot ? spot.y : character.y;
+                if (spot || taken.some(other => other.x === x && other.y === y)) {
+                    const alt = fight.freeSpotNear(x, y, 1) || fight.anySpotNear(x, y);
+                    if (alt) setCharAt(unit, character, alt.x, alt.y, spot ? spot.dir : 0, alt.height);
+                }
+                taken.push(character);
+            }
+            settle();
+            return;
+        }
+
+        if (mode === "line" || mode === "wedge" || mode === "twoRows") {
+            const lead = members[0].character;
+            const lx = lead.x, ly = lead.y, ld = [2, 4, 6, 8].includes(lead.direction()) ? lead.direction() : 2;
+            const lh = deep ? G.heightOf(lead) : 0;
+            // Measure party footprints so large bodies (e.g. 2x2 battle bots) space apart cleanly without colliding.
+            let step = 1;
+            for (const { unit } of members) {
+                const entry = footOf(unit);
+                if (entry && !entry.single && entry.rects) {
+                    step = Math.max(step, entry.rects[2] || 1, entry.rects[3] || 1);
+                }
+            }
+            const fx = ld === 4 ? -1 : ld === 6 ? 1 : 0;
+            const fy = ld === 8 ? -1 : ld === 2 ? 1 : 0;
+            const rx = -fy, ry = fx;
+            const offsetFor = i => {
+                if (mode === "line") {
+                    const rank = Math.ceil(i / 2), side = i % 2 === 1 ? -1 : 1;
+                    return [side * rank, 0];
+                }
+                if (mode === "wedge") {
+                    const rank = Math.ceil(i / 2), side = i % 2 === 1 ? -1 : 1;
+                    return [side * rank, rank];
+                }
+                // twoRows: front row (0, 1, 2), back row (3, 4, 5), etc.
+                const row = Math.floor(i / 3), col = i % 3;
+                const lat = col === 0 ? 0 : (col === 1 ? -1 : 1);
+                return [lat, row];
+            };
+            taken.push(lead);
+            for (let i = 1; i < members.length; i++) {
+                const { unit, character } = members[i];
+                const [lat, back] = offsetFor(i);
+                const tx = lx + rx * lat * step - fx * back * step;
+                const ty = ly + ry * lat * step - fy * back * step;
+                if (isCellOpen(tx, ty, taken, lh)) {
+                    setCharAt(unit, character, tx, ty, ld, lh);
+                } else {
+                    const alt = fight.freeSpotNear(tx, ty, 1, lh) || fight.freeSpotNear(lx, ly, 1, lh) || fight.anySpotNear(lx, ly);
+                    if (alt) setCharAt(unit, character, alt.x, alt.y, ld, alt.height);
+                }
+                taken.push(character);
+            }
+            settle();
+            return;
+        }
+
+        // Default ("Where they stand"): party members stacked on one cell (just gathered on the leader) each take their own.
+        for (const { unit, character } of members) {
+            if (taken.some(other => other.x === character.x && other.y === character.y)) {
+                const spot = fight.freeSpotNear(character.x, character.y, 1) || fight.anySpotNear(character.x, character.y);
+                if (spot) {
+                    Game_CharacterBase.prototype.locate.call(character, spot.x, spot.y);
+                    fight._inside[String(unit.id)] = [spot.x, spot.y];
+                }
+            }
+            taken.push(character);
+        }
+        settle();
+    };
+
     const startFight = Game_Fight.prototype.start;
     Game_Fight.prototype.start = function(options) {
         const serial = startFight.call(this, options);
         if (serial && this._mode === "tactical") {
             this.tac();
-            // Party members standing on one cell (just gathered on the leader) each take their own.
-            const taken = [];
-            for (const unit of this._units) {
-                const character = unit.party ? this.character(unit) : null;
-                if (!character) continue;
-                if (taken.some(other => other.x === character.x && other.y === character.y)) {
-                    const spot = this.freeSpotNear(character.x, character.y, 1) || this.anySpotNear(character.x, character.y);
-                    if (spot) {
-                        Game_CharacterBase.prototype.locate.call(character, spot.x, spot.y);
-                        this._inside[String(unit.id)] = [spot.x, spot.y];
-                    }
-                }
-                taken.push(character);
-            }
+            F.placePartyStart(this, options);
             for (const unit of this._units) if (unit.eventId) F.standOnLift(this.character(unit));
             F.View.start(this, options && options.view);
         }
@@ -8216,6 +8371,23 @@
         return n + 1;
     }
 
+    /** Dedicated unbundled container for dynamic tactical battle overlays (tile marks, path cursor, unit rings, facing arrow)
+     *  so WebGPU never traps changing InstancedMesh counts inside static `belowGroup` GPURenderBundles (60-tick cache). */
+    function tacticalOverlayGroup(scene) {
+        if (!scene) return null;
+        const rootScene = typeof scene.scene === "function" ? scene.scene() : null;
+        if (!rootScene) return typeof scene.belowGroup === "function" ? scene.belowGroup() : null;
+        let grp = rootScene._rrTacticalOverlays;
+        if (!grp || grp.parent !== rootScene) {
+            grp = new THREE.Group();
+            grp.name = "tactical-overlays";
+            grp.userData.__reactorOverlay = true;
+            rootScene.add(grp);
+            rootScene._rrTacticalOverlays = grp;
+        }
+        return grp;
+    }
+
     M.drawWay3D = function(live) {
         const scene = live && live.scene;
         if (!scene || typeof THREE === "undefined" || !scene.belowGroup || M.wayCount < 2) { if (way.mesh) { way.mesh.count = 0; way.mesh.visible = false; } way.squares = 0; return; }
@@ -8232,11 +8404,12 @@
             way.mesh.frustumCulled = false;
             way.mesh.count = 0;
             way.mesh.renderOrder = 6;
+            way.mesh.userData.__reactorOverlay = true;
             way.matrix = new THREE.Matrix4();
             way.color = new THREE.Color();
             way.white = new THREE.Color(WAY_BRIGHT);
             way.scene = scene;
-            scene.belowGroup().add(way.mesh);
+            tacticalOverlayGroup(scene).add(way.mesh);
             if (scene._meshes) scene._meshes.push(way.mesh);
             if (scene._materials) scene._materials.push(material);
         }
@@ -8576,7 +8749,8 @@
         mesh.frustumCulled = false;
         mesh.count = 0;
         mesh.renderOrder = order;
-        scene.belowGroup().add(mesh);
+        mesh.userData.__reactorOverlay = true;
+        tacticalOverlayGroup(scene).add(mesh);
         if (scene._meshes) scene._meshes.push(mesh);
         if (scene._materials) scene._materials.push(material);
         return mesh;
@@ -8933,11 +9107,12 @@
             M.mesh = new THREE.InstancedMesh(geometry, material, M.CAPACITY);
             M.mesh.frustumCulled = false;
             M.mesh.count = 0;
+            M.mesh.userData.__reactorOverlay = true;
             M.matrix = new THREE.Matrix4();
             M.color = new THREE.Color();
             M.scene = scene;
             M.ghost = null;
-            scene.belowGroup().add(M.mesh);
+            tacticalOverlayGroup(scene).add(M.mesh);
             // The map scene disposes what it lists when the map goes.
             if (scene._meshes) scene._meshes.push(M.mesh);
             if (scene._materials) scene._materials.push(material);
@@ -8950,7 +9125,8 @@
             M.ghost.frustumCulled = false;
             M.ghost.count = 0;
             M.ghost.renderOrder = 5;
-            scene.belowGroup().add(M.ghost);
+            M.ghost.userData.__reactorOverlay = true;
+            tacticalOverlayGroup(scene).add(M.ghost);
             if (scene._meshes) scene._meshes.push(M.ghost);
             if (scene._materials) scene._materials.push(material);
         }
@@ -9017,11 +9193,12 @@
     /** The arrow where `M.facing` (from `collect`) puts it, on a 3D map or a 2D one; none outside the facing step. */
     M.drawFacing = function(spriteset, live) {
         const facing = M.facing, scene = live && live.scene;
-        if (M.arrow3D && (!facing || !scene || M.arrow3D.parent !== (scene.belowGroup && scene.belowGroup()))) M.arrow3D.visible = false;
+        const oGrp = scene && typeof THREE !== "undefined" ? tacticalOverlayGroup(scene) : null;
+        if (M.arrow3D && (!facing || !oGrp || M.arrow3D.parent !== oGrp)) M.arrow3D.visible = false;
         if (M.arrow2D && (!facing || live)) M.arrow2D.visible = false;
         if (!facing) return;
-        if (scene && typeof THREE !== "undefined" && scene.belowGroup) {
-            if (!M.arrow3D || M.arrowScene !== scene || !M.arrow3D.parent) {
+        if (oGrp) {
+            if (!M.arrow3D || M.arrowScene !== scene || M.arrow3D.parent !== oGrp) {
                 const p = M.ARROW_POINTS, shape = grow => {
                     const geometry = new THREE.BufferGeometry();
                     geometry.setAttribute("position", new THREE.Float32BufferAttribute([p[0] * grow, 0, p[1] * grow, p[2] * grow, 0, p[3] * grow, p[4] * grow, 0, p[5] * grow], 3));
@@ -9031,10 +9208,12 @@
                 const material = color => new THREE.MeshBasicMaterial({ color, side: THREE.DoubleSide, transparent: true, opacity: 0.95, depthWrite: false, depthTest: false });
                 const group = new THREE.Group(), rim = new THREE.Mesh(shape(1.18), material(M.ARROW_RIM)), body = new THREE.Mesh(shape(1), material(M.ARROW_COLOR));
                 rim.renderOrder = 7; body.renderOrder = 8;
+                rim.userData.__reactorOverlay = true; body.userData.__reactorOverlay = true;
                 body.position.y = 0.002;
                 group.add(rim, body);
                 group.frustumCulled = false;
-                scene.belowGroup().add(group);
+                group.userData.__reactorOverlay = true;
+                oGrp.add(group);
                 if (scene._meshes) scene._meshes.push(rim, body);
                 if (scene._materials) scene._materials.push(rim.material, body.material);
                 M.arrow3D = group; M.arrowScene = scene;
@@ -9285,6 +9464,16 @@
         }
         P.needsUpdate = true; N.needsUpdate = true;
         mesh.position.set(0, 0, 0); mesh.quaternion.identity(); mesh.scale.set(1, 1, 1);
+    };
+
+    /** Re-project 2D tactical lifebars, hit forecast, and path cost against the live/eased 3D camera on every rendered refresh. */
+    F.refreshScreenOverlays = function(spriteset) {
+        if (!spriteset) return;
+        const fight = typeof $gameFight !== "undefined" ? $gameFight : null;
+        if (!fight || !fight.isTactical || !fight.isTactical() || !fight.isHere || !fight.isHere() || fight._ending) return;
+        U.placeBars(spriteset, true);
+        U.placeForecast(spriteset, true);
+        M.placeCost(spriteset);
     };
 
     if (typeof Spriteset_Map !== "undefined") {

@@ -371,7 +371,7 @@ class ModelPropsManager {
         if (options.record !== false) this.pushUndo();
         const id = elevation.addProp(this.currentMap, {
             name: this.model.name, ext: this.model.ext, file: this.model.file, texture: this.model.texture, variant: this.model.variant || '',
-            x, y, z: this.fields.z, direction: this.fields.direction,
+            x, y, z: options.z ?? (this.onCeiling() ? this.ceilingZ(x, y) : null) ?? this.fields.z, direction: options.direction ?? this.fields.direction,
             yaw: options.yaw ?? this.fields.yaw, pitch: this.fields.pitch, roll: this.fields.roll,
             size: options.size ?? this.fields.size, scale: this.fields.scale, passable: this.fields.passable,
             // The stretch and the speed too: the ghost under the pointer shows them, so what lands has them.
@@ -386,8 +386,54 @@ class ModelPropsManager {
             // The 3D view lets go of the one it showed selected too (its rings stayed, while Delete did nothing).
             this.mapEditor3D()?.selectProp?.(null);
             this._changed([id]);
+            if (typeof window !== 'undefined') window.RRAchievements?.earn('PLACE_MODEL');
         }
         return id;
+    }
+
+    /**
+     * Whether the model in hand goes on a wall in the 3D view: what its model.json says ("mount": "wall", the Prop
+     * Builder's wall fittings), until the box in the panel is ticked or cleared for it.
+     */
+    onWalls() { return this._mounting().on === 'wall'; }
+
+    /** Whether it hangs from the ceiling over the spot pointed at, in either view ("mount": "ceiling", the Prop Builder's ceiling lamps). */
+    onCeiling() {
+        const on = this._mounting().on === 'ceiling';
+        // What is overhead is the game's own answer: its physics is read the first time something hangs.
+        if (on && typeof window !== 'undefined' && !window.ReactorPhysics && !this._physicsAsked && window.RRMapEdgeLabels && this.mapEditor3D()) {
+            this._physicsAsked = true;
+            Promise.resolve(window.RRMapEdgeLabels.load(this.mapEditor3D())).catch(() => false);
+        }
+        return on;
+    }
+
+    /** What the model in hand hangs on ('wall', 'ceiling' or ''), and how far it hangs down for its longest side. */
+    _mounting() {
+        if (!this.model) return { on: '', hang: 0 };
+        const key = `${this.model.name}|${this.model.file}`;
+        if (!this._mount || this._mount.key !== key) {
+            const own = ModelPropsManager._readSidecarJson(this.project()?.path, this.model.name) || {};
+            this._mount = { key, on: own.mount === 'wall' || own.mount === 'ceiling' ? own.mount : '', hang: Number(own.hang) > 0 ? Number(own.hang) : 0 };
+        }
+        return this._mount;
+    }
+
+    /**
+     * How high the model in hand stands when it hangs from the ceiling over (x, y), above the ground there; null with
+     * no ceiling overhead. `tall`: how far it hangs down in tiles, where the caller has measured it.
+     */
+    ceilingZ(x, y, tall) {
+        const map = this.currentMap, R = typeof Reactor3D !== 'undefined' ? Reactor3D : null;
+        if (!map || !R || !R.groundHeightAt) return null;
+        const ground = R.groundHeightAt(map, x + 0.5, y + 0.5), room = R.roomFor ? R.roomFor(map) : null, physics = typeof window !== 'undefined' ? window.ReactorPhysics : null;
+        // (From a head's height up: a table or a step is not a ceiling.)
+        let ceiling = physics && physics.ceilingAbove ? physics.ceilingAbove(map, Math.floor(x + 0.5), Math.floor(y + 0.5), ground + 1.8) : Infinity;
+        if (room && room.ceiling) ceiling = Math.min(ceiling, room.height);
+        if (!Number.isFinite(ceiling)) return null;
+        const size = this.fields.size * (this.fields.scale || 1), stretch = (this.fields.stretch || [1, 1, 1])[1] || 1;
+        const down = tall > 0 ? tall : size * stretch * (this._mounting().hang || 1);
+        return Math.max(window.RRMapElevation ? RRMapElevation.propLeast(map) : 0, Math.round((ceiling - down - ground) * 100) / 100);
     }
 
     /**
@@ -573,15 +619,49 @@ class ModelPropsManager {
     _handleKeyDown(event) {
         if (event.defaultPrevented || window.reactor?.uiManager?.isEditorModalOpenForGlobalShortcuts?.()) return;
         this._handleUndoKeys(event);
-        if (!this.active || !this.selectedId) return;
-        const tag = event.target?.tagName;
-        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || event.target?.isContentEditable) return;
+        if (!this.active) return;
+        const target = event.target;
+        const isTyping = typeof UIManager !== 'undefined' && UIManager.isTextEntry
+            ? UIManager.isTextEntry(target) || target?.tagName === 'SELECT'
+            : !!(target && (target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable
+                || (target.tagName === 'INPUT' && !/^(range|checkbox|radio|button|color)$/i.test(target.type || ''))));
+        if (isTyping) return;
+        const key = String(event.key || '').toLowerCase();
         if (event.key === 'Delete' || event.key === 'Backspace') {
-            event.preventDefault();
-            this.remove(this.selectedId);
+            if (this.selectedId) {
+                event.preventDefault();
+                this.remove(this.selectedId);
+            }
         } else if (event.key === 'Escape') {
             event.preventDefault();
-            this.select(null);
+            if (this.selectedId) {
+                this.select(null);
+            } else if (this.placing() || this.tool === 'erase') {
+                this.tool = 'select';
+                this._syncPanel();
+                window.reactor?.buildHotbar?.render?.();
+                window.reactor?.mapEditor3D?.hidePlacementGhost?.();
+            } else {
+                window.reactor?.buildHotbar?.hide?.();
+            }
+        } else if (key === 'r' && !event.ctrlKey && !event.metaKey && !event.altKey) {
+            // R / Shift+R rotates the selected model or the model in hand (placement ghost) by 90° / 45°.
+            const step = event.shiftKey ? 45 : 90;
+            if (this.selectedId) {
+                const prop = this.prop(this.selectedId);
+                if (prop) {
+                    event.preventDefault();
+                    const yaw = (((Number(prop.yaw) || 0) + step) % 360 + 360) % 360;
+                    this.fields.yaw = yaw;
+                    this.update(this.selectedId, { yaw });
+                }
+            } else if (this.placing()) {
+                event.preventDefault();
+                this.fields.yaw = (((Number(this.fields.yaw) || 0) + step) % 360 + 360) % 360;
+                this._syncPanel();
+                const m3d = window.reactor?.mapEditor3D;
+                if (m3d?._lastPointerClient) m3d.updatePlacementGhost?.(m3d._lastPointerClient.x, m3d._lastPointerClient.y);
+            }
         }
     }
 
@@ -657,6 +737,8 @@ class ModelPropsManager {
                         </label>
                         <label class="mp-field">${escape(t('props.lift'))}${stepper('model-props-z',(window.RRMapElevation && this.currentMap ? RRMapElevation.propLeast(this.currentMap) : 0),512,0.25,0)}</label>
                         <label class="mp-check"><input type="checkbox" id="model-props-passable">${escape(t('props.passable'))}</label>
+                        <label class="mp-check mp-field-wide" title="${escape(this._tx('In the 3D view, point at a wall: the model sits flat against it, facing out. Drag to line up more.'))}"><input type="checkbox" id="model-props-walls"${this.onWalls() ? ' checked' : ''}>${escape(this._tx('Hang on walls'))}</label>
+                        <label class="mp-check mp-field-wide" title="${escape(this._tx('The model hangs under the ceiling over the spot you point at. With no ceiling there it stands on the floor.'))}"><input type="checkbox" id="model-props-ceiling"${this.onCeiling() ? ' checked' : ''}>${escape(this._tx('Hang from the ceiling'))}</label>
                         <label class="mp-check mp-field-wide"><input type="checkbox" id="model-props-scatter"${this.scatter.on ? ' checked' : ''}>${escape(this._tx('Scatter: drag to lay many'))}</label>
                         <div class="mp-scatter-fields mp-field-wide mp-field-grid"${this.scatter.on ? '' : ' hidden'}>
                             <label class="mp-field">${escape(this._tx('Every (tiles)'))}${stepper('model-props-scatter-spacing', 0.5, 32, 0.5, this.scatter.spacing)}</label>
@@ -702,11 +784,13 @@ class ModelPropsManager {
         const byId = id => container.querySelector('#' + id);
         byId('model-props-choose')?.addEventListener('click', () => this.openModelPicker());
         byId('model-props-preview')?.addEventListener('click', () => this.openModelPicker());
-        const readFields = () => {
+        let typingUndoPushed = false;
+        const readFields = (live = false) => {
             const number = (id, fallback) => {
                 const value = Number(byId(id)?.value);
                 return Number.isFinite(value) ? value : fallback;
             };
+            const minZ = window.RRMapElevation && this.currentMap ? RRMapElevation.propLeast(this.currentMap) : 0;
             this.fields = {
                 // One size: the model's longest side in tiles. An old prop's
                 // separate scale is folded into it the first time it is edited.
@@ -714,7 +798,7 @@ class ModelPropsManager {
                 scale: 1,
                 stretch: (this.fields.stretch || [1, 1, 1]).slice(),
                 direction: Number(byId('model-props-direction')?.value) || 2,
-                z: Math.max(window.RRMapElevation && this.currentMap ? RRMapElevation.propLeast(this.currentMap) : 0, number('model-props-z', 0)),
+                z: Math.max(minZ, number('model-props-z', 0)),
                 passable: !!byId('model-props-passable')?.checked,
                 yaw: this.fields.yaw || 0, pitch: this.fields.pitch || 0, roll: this.fields.roll || 0,
                 animations: this._checkedNames('model-props-animations'),
@@ -722,15 +806,41 @@ class ModelPropsManager {
                 animationSpeed: Math.max(1, Math.min(1000, number('model-props-speed', 100))),
                 effects: this._checkedNames('model-props-effects')
             };
-            if (this.selectedId) this.update(this.selectedId, this.fields);
+            if (this.selectedId) {
+                if (live) {
+                    if (!typingUndoPushed) { this.pushUndo(); typingUndoPushed = true; }
+                    this.update(this.selectedId, this.fields, { silent: true });
+                } else {
+                    const skipUndo = typingUndoPushed;
+                    typingUndoPushed = false;
+                    this.update(this.selectedId, this.fields, skipUndo ? { silent: true } : undefined);
+                }
+            } else {
+                typingUndoPushed = false;
+            }
         };
         for (const id of ['model-props-size', 'model-props-z', 'model-props-speed']) {
-            byId(id)?.addEventListener('change', readFields);
-            // Shown as typed: the placement ghost and the selected prop follow the number.
-            byId(id)?.addEventListener('input', () => { const v = Number(byId(id).value); if (byId(id).value !== '' && Number.isFinite(v) && v > 0) readFields(); });
+            byId(id)?.addEventListener('change', () => readFields(false));
+            // Shown as typed (including 0 and valid negative Z on space/noGround maps) with coalesced undo.
+            byId(id)?.addEventListener('input', () => {
+                const el = byId(id);
+                const raw = el?.value ?? '';
+                const v = Number(raw);
+                const min = Number(el?.min);
+                if (raw !== '' && raw !== '-' && Number.isFinite(v) && (!Number.isFinite(min) || v >= min)) readFields(true);
+            });
         }
         byId('model-props-direction')?.addEventListener('change', readFields);
         byId('model-props-passable')?.addEventListener('change', readFields);
+        byId('model-props-walls')?.addEventListener('change', event => {
+            this._mounting().on = event.target.checked ? 'wall' : '';
+            if (byId('model-props-ceiling')) byId('model-props-ceiling').checked = false;
+        });
+        byId('model-props-ceiling')?.addEventListener('change', event => {
+            this._mounting().on = event.target.checked ? 'ceiling' : '';
+            if (byId('model-props-walls')) byId('model-props-walls').checked = false;
+            this.onCeiling();
+        });
         // Scatter: what a drag lays, kept with the tool (not with any model).
         const scatterFields = () => {
             this.scatter = { on: !!byId('model-props-scatter')?.checked, spacing: Math.max(0.5, Number(byId('model-props-scatter-spacing')?.value) || 3),
@@ -1043,6 +1153,8 @@ class ModelPropsManager {
         put('model-props-z', this.fields.z);
         if (byId('model-props-z') && window.RRMapElevation) byId('model-props-z').min = String(this.currentMap ? RRMapElevation.propLeast(this.currentMap) : 0);
         if (byId('model-props-passable')) byId('model-props-passable').checked = !!this.fields.passable;
+        if (byId('model-props-walls')) { byId('model-props-walls').checked = this.onWalls(); byId('model-props-walls').disabled = !this.model; }
+        if (byId('model-props-ceiling')) { byId('model-props-ceiling').checked = this.onCeiling(); byId('model-props-ceiling').disabled = !this.model; }
         if (byId('model-props-remove')) byId('model-props-remove').disabled = !shown;
         this._syncCard();
         if (byId('model-props-deselect')) byId('model-props-deselect').disabled = !shown;
@@ -1081,7 +1193,7 @@ class ModelPropsManager {
         if (!proportional) size.push(['sx', 'X', 0.1, 8, 0.01, v.sx, '×', 'x'], ['sy', 'Y', 0.1, 8, 0.01, v.sy, '×', 'y'], ['sz', 'Z', 0.1, 8, 0.01, v.sz, '×', 'z']);
         return [
             ['offset', this._tx('Coordinates'), [['x', 'X', Math.max(0, x - 4), x + 4, 0.05, x, '', 'x'], ['z', 'Y', 0, Math.max(8, Math.ceil(v.z) + 4), 0.05, v.z, '', 'y'], ['y', 'Z', Math.max(0, y - 4), y + 4, 0.05, y, '', 'z']]],
-            ['rotate', this._tx('Rotate'), [['pitch', this._tx('Pitch'), -180, 180, 1, v.pitch, '°', 'x'], ['yaw', this._tx('Yaw'), -180, 180, 1, v.yaw, '°', 'y'], ['roll', this._tx('Roll'), -180, 180, 1, v.roll, '°', 'z']]],
+            ['rotate', this._tx('Rotate'), [['pitch', this._tx('Pitch¦angle'), -180, 180, 1, v.pitch, '°', 'x'], ['yaw', this._tx('Yaw'), -180, 180, 1, v.yaw, '°', 'y'], ['roll', this._tx('Roll'), -180, 180, 1, v.roll, '°', 'z']]],
             ['scale', this._tx('Scale'), size]
         ];
     }

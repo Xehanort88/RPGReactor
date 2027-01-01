@@ -692,14 +692,14 @@
         const room=ss._reactorRoom;
         // `atRest`: in the room's resting picture (BattleRoomView.projectAtRest), the overview a cinematic battle comes back to.
         if(room&&sprite._reactorRoomPosition&&atRest&&room.projectAtRest&&room.cinematicEnabled?.()){
-            const at=sprite._reactorRoomPosition,record=sprite._reactorRoomKey?(room.models.get(sprite._reactorRoomKey)||room.billboards.get(sprite._reactorRoomKey)):null;
+            const at=P.standingInRoom(sprite),record=sprite._reactorRoomKey?(room.models.get(sprite._reactorRoomKey)||room.billboards.get(sprite._reactorRoomKey)):null;
             const tall=record&&room.focusSize?room.focusSize(record).height:2,foot=room.projectAtRest(at),top=room.projectAtRest({...at,z:(at.z||0)+tall});
             const toGlobal=p=>ss._reactorRoomSprite?.toGlobal?ss._reactorRoomSprite.toGlobal(new PIXI.Point(p.x,p.y)):{x:p.x,y:p.y};
             const f=toGlobal(foot),t=toGlobal(top);
             return {x:f.x,top:t.y,bottom:f.y};
         }
         if(room&&sprite._reactorRoomPosition){
-            const foot=room.project(sprite._reactorRoomPosition),bounds=sprite._reactorRoomKey?room.bounds(sprite._reactorRoomKey):null;
+            const foot=room.project(P.standingInRoom(sprite)),bounds=sprite._reactorRoomKey?room.bounds(sprite._reactorRoomKey):null;
             const toGlobal=p=>ss._reactorRoomSprite?.toGlobal?ss._reactorRoomSprite.toGlobal(new PIXI.Point(p.x,p.y)):{x:p.x,y:p.y};
             const f=toGlobal(foot),t=toGlobal({x:foot.x,y:bounds?bounds.y:foot.y-96});
             return {x:f.x,top:t.y,bottom:f.y};
@@ -821,7 +821,11 @@
         for(const name of ['loadBattleback1','loadBattleback2']){
             const load=ImageManager[name];if(!load)continue;
             ImageManager[name]=function(...args){
-                if(P._creatingBattleRoom||root.SceneManager?._scene?._reactorUsesBattleRoom){
+                const tid=typeof $gameTroop!=='undefined'&&$gameTroop&&($gameTroop._troopId||0);
+                const cfg=tid>0?P.settings?.troops?.[tid]:null;
+                const cfgMap=cfg?Number(cfg.mapId):0;
+                const roomTroop=!!(cfg&&cfg.type==='room'&&(cfgMap>0||(cfgMap===-1&&typeof $gameMap!=='undefined'&&$gameMap&&$gameMap.mapId()>0)));
+                if(P._creatingBattleRoom||root.SceneManager?._scene?._reactorUsesBattleRoom||roomTroop){
                     // Keep the sprites plugins expect, without requesting an unused file.
                     if(!P._emptyBattleback?.width)P._emptyBattleback=new Bitmap(1,1);
                     return P._emptyBattleback;
@@ -830,9 +834,61 @@
             };
         }
     };
-    P.roomScreenPosition=function(sprite) {
-        const ss=BattleManager._spriteset,room=ss?._reactorRoom;if(!room||!sprite._reactorRoomPosition)return null;
-        const p=room.project(sprite._reactorRoomPosition);
+    /** Where a battler stands in the room now: its place, or where another battle engine has walked it to (`walkInRoom`). */
+    P.standingInRoom=sprite=>sprite?._reactorRoomWalk?.at||sprite?._reactorRoomPosition;
+    /**
+     * Whether a flat battler's own moves (Sprite_Battler.startMove, a jump, a float) are walked in the room. Reactor's
+     * sequences move battlers in the room themselves, so only where another battle engine runs the actions
+     * (`compatibility`), whose attackers struck from their places. `battlerMoves` true or false in the troop's room or in
+     * BattlePresentation.json says so outright.
+     */
+    P.walksInRoom=function(room){
+        const set=room.settings?.battlerMoves??P.settings?.battlerMoves;if(set!==undefined&&set!==null)return !!set;
+        return room._rrOtherEngine??=!!P.compatibility();
+    };
+    /** The room's floor `dx`, `dy` screen pixels from `from`, inside the map. Above the floor's far end, as far as the floor goes. */
+    P.floorBeside=function(sprite,room,from,dx,dy){
+        const ss=BattleManager._spriteset,holder=ss?._reactorRoomSprite,at=room.project(from);
+        const pixel=share=>{
+            if(!holder?.toGlobal||!holder.toLocal||!sprite.parent?.toLocal||!sprite.parent.toGlobal)return {x:at.x+dx*share,y:at.y+dy*share};
+            const p=sprite.parent.toLocal(holder.toGlobal(new PIXI.Point(at.x,at.y)));
+            return holder.toLocal(sprite.parent.toGlobal(new PIXI.Point(p.x+dx*share,p.y+dy*share)));
+        };
+        const inside=(value,size,home)=>Math.max(Math.min(0,home),Math.min(Math.max((size||1)-1,home),value));
+        for(let share=1;share>.05;share-=.1){
+            const p=pixel(share),floor=room.pick(p.x,p.y,from.z||0);
+            if(floor)return {x:inside(floor.x,room.map?.width,from.x),y:inside(floor.y,room.map?.height,from.y)};
+        }
+        return {x:from.x,y:from.y};
+    };
+    /**
+     * Walks a battler in the room as another battle engine moves its flat sprite. The end of a move is found on the
+     * floor once, as the move starts, and the battler goes there in step with the flat sprite, so a camera that moves
+     * on the way does not carry it along. A jump or a float lifts it.
+     */
+    P.walkInRoom=function(sprite,room){
+        const home=sprite._reactorRoomPosition,ox=sprite._offsetX||0,oy=sprite._offsetY||0;
+        const lift=sprite._battler?.isBattlerGrounded?.()?0:(sprite._jumpHeight||0)+(sprite._floatHeight||0);
+        let walk=sprite._reactorRoomWalk;
+        if(!home||!P.walksInRoom(room)||!ox&&!oy&&!lift&&!(sprite._movementDuration>0)){sprite._reactorRoomWalk=null;return home;}
+        walk||=sprite._reactorRoomWalk={fromX:0,fromY:0,toX:0,toY:0,ox:0,oy:0,x:0,y:0,startX:0,startY:0,endX:0,endY:0};
+        // Under way it goes to the move's end; at rest, or put somewhere by hand, that is where it stands.
+        const moving=sprite._movementDuration>0,toX=moving?sprite._targetOffsetX||0:ox,toY=moving?sprite._targetOffsetY||0:oy;
+        if(toX!==walk.toX||toY!==walk.toY){
+            const end=toX||toY?P.floorBeside(sprite,room,home,toX,toY):home;
+            Object.assign(walk,{fromX:walk.ox,fromY:walk.oy,toX,toY,startX:walk.x,startY:walk.y,endX:end.x-home.x,endY:end.y-home.y});
+        }
+        const wayX=walk.toX-walk.fromX,wayY=walk.toY-walk.fromY,length=wayX*wayX+wayY*wayY;
+        const share=moving&&length>0?((ox-walk.fromX)*wayX+(oy-walk.fromY)*wayY)/length:1;
+        walk.ox=ox;walk.oy=oy;
+        walk.x=walk.startX+(walk.endX-walk.startX)*share;walk.y=walk.startY+(walk.endY-walk.startY)*share;
+        const at=walk.at={...home,x:home.x+walk.x,y:home.y+walk.y};
+        if(lift){const tile=room.project(at).y-room.project({...at,z:(at.z||0)+1}).y;if(tile>1)at.z=(at.z||0)+lift/tile;}
+        return at;
+    };
+    P.roomScreenPosition=function(sprite,place=P.standingInRoom(sprite)) {
+        const ss=BattleManager._spriteset,room=ss?._reactorRoom;if(!room||!place)return null;
+        const p=room.project(place);
         if(ss._reactorRoomSprite?.toGlobal&&sprite.parent?.toLocal)return sprite.parent.toLocal(ss._reactorRoomSprite.toGlobal(new PIXI.Point(p.x,p.y)));
         return {x:p.x-(ss._battleField?.x||0),y:p.y-(ss._battleField?.y||0)};
     };
@@ -957,7 +1013,7 @@
     };
     P.publishRoomBounds=function(sprite,room,key){
         const bounds=room.bounds(key);if(!bounds)return;sprite._reactorRoomBounds=bounds;
-        const p=P.roomScreenPosition(sprite);if(p){sprite.x=p.x;sprite.y=p.y;sprite._homeX=p.x;sprite._homeY=p.y;}
+        const p=P.roomScreenPosition(sprite);if(p){const home=sprite._reactorRoomWalk?P.roomScreenPosition(sprite,sprite._reactorRoomPosition):p;sprite.x=p.x;sprite.y=p.y;sprite._homeX=home.x;sprite._homeY=home.y;}
         // Publish projected dimensions without changing the source frame used
         // to draw a sprite sheet into the room's billboard texture.
         for(const node of new Set([sprite,sprite._mainSprite].filter(Boolean))){
@@ -966,7 +1022,7 @@
                 Object.defineProperty(node,key,{configurable:true,get(){return this._reactorRoomBounds?.[key]??descriptor.get.call(this);},set(value){descriptor.set?.call(this,value);}});
             }
         }
-        if(sprite._stateIconSprite)sprite._stateIconSprite.y=bounds.y-room.project(sprite._reactorRoomPosition).y-20;
+        if(sprite._stateIconSprite)sprite._stateIconSprite.y=bounds.y-room.project(P.standingInRoom(sprite)).y-20;
     };
     P.isSequenceSpritePlaying=function(sprite,ss){
         if(!sprite||sprite.destroyed||sprite._rrAssetError)return false;
@@ -1100,7 +1156,7 @@
                 if((name==='victory'||name==='escape')&&sprite?._rrStateName===name)return result;
                 if(sprite)P.requestGraphicMotion(sprite,name);this._rrReaction=name;
                 // A model in a room takes the hit on the body: knocked back from the attacker, then springing forward.
-                if(name==='damage'&&sprite?._reactorRoomKey){const room=SceneManager._scene?._spriteset?._reactorRoom,attacker=SceneManager._scene?._spriteset?.findTargetSprite(BattleManager._subject);room?.startRecoil(sprite._reactorRoomKey,attacker?._reactorRoomPosition||null);}
+                if(name==='damage'&&sprite?._reactorRoomKey){const room=SceneManager._scene?._spriteset?._reactorRoom,attacker=SceneManager._scene?._spriteset?.findTargetSprite(BattleManager._subject);room?.startRecoil(sprite._reactorRoomKey,P.standingInRoom(attacker)||null);}
                 return result;};}
             const perform=Class.prototype.performAction;Class.prototype.performAction=function(action){const result=perform?.call(this,action),sprite=SceneManager._scene?._spriteset?.findTargetSprite(this);if(sprite)P.requestGraphicMotion(sprite,action.isAttack?.()?'attack':action.isGuard?.()?'guard':action.isItem?.()?'item':action.isMagical?.()?'cast':'skill');return result;};
         }
@@ -1317,19 +1373,19 @@
      * every skill and item the party can use; the loader caches templates,
      * so a model is read once for the whole game.
      */
-    P.preloadBattleModels=function(){
+    P.preloadBattleModels=function(priorityOnly){
         const R=root.Reactor3D;if(!R?.loadModel)return;
-        const specs=[],seen=new Set();
-        const add=spec=>{if(!spec?.name)return;const key=[spec.name,spec.ext,spec.file].join('|');if(seen.has(key))return;seen.add(key);specs.push(spec);};
-        // Prioritize troop enemy models and party battler/weapon models first so the worker pool isn't blocked by unused sequence models (e.g. Black Hole).
+        const prioritySpecs=[],deferredSpecs=[],seen=new Set();
+        const add=(spec,urgent)=>{if(!spec?.name)return;const key=[spec.name,spec.ext,spec.file].join('|');if(seen.has(key))return;seen.add(key);(urgent?prioritySpecs:deferredSpecs).push(spec);};
+        // Prioritize troop enemy models and party battler/weapon models first so the worker pool isn't blocked by unused sequence models (e.g. 10 MB Black Hole).
         const troopMembers=typeof $gameTroop!=='undefined'&&$gameTroop?.members?$gameTroop.members():[];
         if(R.databaseModelSpec){
-            for(const enemy of troopMembers)add(R.databaseModelSpec('enemies',enemy.enemyId()));
+            for(const enemy of troopMembers)add(R.databaseModelSpec('enemies',enemy.enemyId()),true);
         }
         const actorList=typeof $gameParty!=='undefined'&&$gameParty?.battleMembers?$gameParty.battleMembers():[];
         for(const actor of actorList){
-            if(R.actorSlotSpec&&typeof actor.actorId==='function')add(R.actorSlotSpec(actor.actorId(),'battler'));
-            if(R.databaseModelSpec)for(const weapon of actor.weapons?.()||[])add(R.databaseModelSpec('weapons',weapon.id));
+            if(R.actorSlotSpec&&typeof actor.actorId==='function')add(R.actorSlotSpec(actor.actorId(),'battler'),true);
+            if(R.databaseModelSpec)for(const weapon of actor.weapons?.()||[])add(R.databaseModelSpec('weapons',weapon.id),true);
         }
         // Only preload sequence models referenced by sequences reachable from the active party, troop, or defaults (fallback to all when settings are absent).
         const st=P.settings;
@@ -1359,19 +1415,37 @@
                 const sequence=(P.sequences||[]).find(s=>s&&Number(s.id)===id);
                 for(const step of sequence?.steps||[]){
                     if(!step)continue;
-                    if(['weapon','projectile'].includes(step.type)&&step.model?.name)add(R.normalizeModelSpec?R.normalizeModelSpec(step.model):step.model);
+                    if(['weapon','projectile'].includes(step.type)&&step.model?.name)add(R.normalizeModelSpec?R.normalizeModelSpec(step.model):step.model,false);
                     if(step.type==='call'&&Number(step.sequenceId)>0)walkSeq(Number(step.sequenceId));
                 }
             };
             for(const id of seqIds)walkSeq(id);
         }else{
-            for(const sequence of P.sequences||[])for(const step of sequence?.steps||[])if(step&&['weapon','projectile'].includes(step.type)&&step.model?.name)add(R.normalizeModelSpec?R.normalizeModelSpec(step.model):step.model);
+            for(const sequence of P.sequences||[])for(const step of sequence?.steps||[])if(step&&['weapon','projectile'].includes(step.type)&&step.model?.name)add(R.normalizeModelSpec?R.normalizeModelSpec(step.model):step.model,false);
         }
         if(R.databaseModelSpec){
-            for(const actor of actorList)for(const skill of actor.skills?.()||[])add(R.databaseModelSpec('skills',skill.id));
-            for(const item of (typeof $gameParty!=='undefined'&&$gameParty?.items?$gameParty.items():[]))add(R.databaseModelSpec('items',item.id));
+            for(const actor of actorList)for(const skill of actor.skills?.()||[])add(R.databaseModelSpec('skills',skill.id),false);
+            for(const item of (typeof $gameParty!=='undefined'&&$gameParty?.items?$gameParty.items():[]))add(R.databaseModelSpec('items',item.id),false);
         }
-        for(const spec of specs)Promise.resolve(R.loadModel(spec.name,spec.ext,spec.file,spec.texture)).catch(P.warn);
+        for(const spec of prioritySpecs)Promise.resolve(R.loadModel(spec.name,spec.ext,spec.file,spec.texture)).catch(P.warn);
+        if(!priorityOnly&&deferredSpecs.length){
+            if(typeof setTimeout==='function'&&typeof SceneManager!=='undefined'){
+                if(P._deferredPreloadTimer){clearTimeout(P._deferredPreloadTimer);P._deferredPreloadTimer=null;}
+                let di=0;
+                const loadNextDeferred=()=>{
+                    P._deferredPreloadTimer=null;
+                    if(!(SceneManager._scene instanceof Scene_Battle))return;
+                    if(di>=deferredSpecs.length)return;
+                    const spec=deferredSpecs[di++];
+                    Promise.resolve(R.loadModel(spec.name,spec.ext,spec.file,spec.texture)).catch(P.warn).finally(()=>{
+                        if(di<deferredSpecs.length)P._deferredPreloadTimer=setTimeout(loadNextDeferred,500);
+                    });
+                };
+                P._deferredPreloadTimer=setTimeout(loadNextDeferred,4000);
+            }else{
+                for(const spec of deferredSpecs)Promise.resolve(R.loadModel(spec.name,spec.ext,spec.file,spec.texture)).catch(P.warn);
+            }
+        }
     };
     /**
      * A troop's Battle Room on the map the battle starts on (`mapId` -1; owner, 2026-12-11: "an option for a classic
@@ -1406,6 +1480,7 @@
         const room=new ReactorBattleRoomView(map,$dataTilesets[map.tilesetId],JSON.parse(JSON.stringify(config)),P.assets);
         P.preloadBattleModels();
         try{await room.build();if(scene._reactorRoomToken!==token){room.dispose();return;}
+            if(Reactor3D?.ShaderWarmup){const now=typeof performance!=='undefined'?performance.now():Date.now();Reactor3D.ShaderWarmup.unseenUntil=Math.max(Reactor3D.ShaderWarmup.unseenUntil||0,now+2500);}
             const ss=scene._spriteset;room.resize(Graphics.width,Graphics.height);
             // A room on the game's context is shown by its view's pass sprite, held in a container that stays at the
             // screen's own scale (room points are turned into screen points through it); one on its own canvas is
@@ -1414,6 +1489,67 @@
             if(room.view)P.showRoomPass(sprite,room);
             ss._reactorRoom=room;ss._reactorRoomSprite=sprite;P.setupRoomEvents?.(room,ss);
             for(const bg of [ss._backgroundSprite,ss._back1Sprite,ss._back2Sprite])if(bg)bg.visible=false;
+            if(room.view&&room.view.isWebGPU?.()){
+                if(ss._blackScreen)ss._blackScreen.visible=false;
+                if(Reactor3D.WebGPU){
+                    Reactor3D.WebGPU.ensureDirectComposite(room.view,Reactor3D.GUEST_SLOT);
+                    // Pre-mount battler models and warm battle-room + battler pipelines & off-thread ImageBitmaps
+                    // asynchronously behind the dark battle fade so battle Frame 1 renders smoothly with zero freeze!
+                    // Bind Sprite_Actor._actor/_battler before pre-mounting (RPG Maker MZ normally defers updateActors()
+                    // until the first live Spriteset_Battle.update(), which left all 7 party actors & carried weapons
+                    // unmounted until after Scene_Battle.start!).
+                    try{ss.updateActors?.();}catch(_){}
+                    const battlerLoads=[];
+                    for(const bSprite of ss.battlerSprites?.()||[]){
+                        const battler=bSprite._battler;if(!battler)continue;
+                        const actor=battler.isActor(),index=actor?$gameParty.battleMembers().indexOf(battler):battler.index();
+                        const key=(actor?'actor:':'enemy:')+index;
+                        bSprite._reactorRoomKey=key;
+                        if(!bSprite._reactorRoomPosition)bSprite._reactorRoomPosition={...B.position(room.settings,actor?'actors':'enemies',index),layer:actor?1:0};
+                        const spec=actor?Reactor3D.actorSlotSpec(battler.actorId(),'battler'):Reactor3D.databaseModelSpec('enemies',battler.enemyId());
+                        if(spec)battlerLoads.push(Promise.resolve(room.addModel(key,spec,bSprite._reactorRoomPosition)).catch(()=>{}));
+                    }
+                    if(battlerLoads.length){
+                        await Promise.race([Promise.all(battlerLoads),new Promise(r=>setTimeout(r,2200))]);
+                    }
+                    if(scene._reactorRoomToken!==token||room.disposed)return;
+                    // Also pre-mount carried weapons and solve initial hand grips behind the dark battle fade
+                    // so Frame 1 doesn't mount 8 weapons + solve 8 voxel hand grips + compile weapon shaders live!
+                    try{
+                        P.updateCarried(ss);
+                        const wWaitStart=performance.now();
+                        while((performance.now()-wWaitStart)<1000&&scene._reactorRoomToken===token&&!room.disposed){
+                            let pendingW=false;
+                            for(const r of room.models.values())if(r&&!r.object){pendingW=true;break;}
+                            if(!pendingW)break;
+                            await new Promise(r=>setTimeout(r,16));
+                        }
+                        P.updateCarried(ss);
+                    }catch(_){}
+                    if(scene._reactorRoomToken!==token||room.disposed)return;
+                    if(Reactor3D.WebGPU.Warmup&&room.renderer&&room.scene&&room.camera){
+                        try{room.aim?.();}catch(_){}
+                        const wStart=performance.now();
+                        while((performance.now()-wStart)<2200&&scene._reactorRoomToken===token&&!room.disposed){
+                            const done=Reactor3D.WebGPU.Warmup.warmArrival(room.renderer,room.scene,room.camera,36.0);
+                            if(done)break;
+                            await new Promise(r=>setTimeout(r,16));
+                        }
+                        // Perform one hidden warm render behind the dark battle fade and wait briefly for Dawn's GPU queue
+                        // to finish flushing so all battle textures, uniform buffers, and GPURenderBundles settle BEFORE
+                        // Scene_Battle.start fades in (0 ms Frame 1 SwapBuffers stall!).
+                        if(scene._reactorRoomToken===token&&!room.disposed){
+                            try{
+                                room.render();
+                                const q=room.renderer&&room.renderer.backend&&room.renderer.backend.device&&room.renderer.backend.device.queue;
+                                if(q&&typeof q.onSubmittedWorkDone==='function'){
+                                    await Promise.race([q.onSubmittedWorkDone(),new Promise(r=>setTimeout(r,400))]);
+                                }
+                            }catch(_){}
+                        }
+                    }
+                }
+            }
         }catch(error){room.dispose();const ss=scene._spriteset;if(ss?._reactorRoom===room){ss._reactorRoom=null;const sprite=ss._reactorRoomSprite;sprite?.removeFromParent();sprite?.bitmap?.destroy();sprite?._rrPass?.destroy();sprite?.destroy();ss._reactorRoomSprite=null;}throw error;}
     };
     /**
@@ -1426,6 +1562,7 @@
         if(!old||config?.type!=='room'||!(config.mapId>0))return;
         // Weapons carried belong to the old room: updateCarried shows them in the new one.
         P.dropCarried(ss);
+        if(typeof root!=='undefined'&&root.Reactor3D?.ShaderWarmup){const now=typeof performance!=='undefined'?performance.now():Date.now();root.Reactor3D.ShaderWarmup.unseenUntil=Math.max(root.Reactor3D.ShaderWarmup.unseenUntil||0,now+2500);}
         scene._reactorRoomToken={};const token=scene._reactorRoomToken;
         old.dispose();ss._reactorRoom=null;
         const sprite=ss._reactorRoomSprite;sprite?.removeFromParent();sprite?._rrPass?.destroy();sprite?.destroy();ss._reactorRoomSprite=null;
@@ -1486,12 +1623,12 @@
             const key=(actor?'actor:':'enemy:')+index;live.add(key);
             sprite._reactorRoomKey=key;
             if(!sprite._reactorRoomPosition)sprite._reactorRoomPosition={...B.position(room.settings,actor?'actors':'enemies',index),layer:actor?1:0};
-            const p=sprite._reactorRoomPosition;
+            const p=P.walkInRoom(sprite,room);
             const spec=actor?Reactor3D.actorSlotSpec(battler.actorId(),'battler'):Reactor3D.databaseModelSpec('enemies',battler.enemyId());
             const main=sprite._mainSprite||sprite;
             // One that dissolved as it fell (Ash, Ember, Wisp, Shatter) and is alive again is built anew: its model stayed hidden for the rest of the battle.
             if(spec&&room.models.get(key)?.dissolve&&battler.isAlive?.())room.remove(key);
-            if(spec){if(room.billboards.has(key))room.remove(key);room.addModel(key,spec,p);room.place(key,p);if(actor)P.fallPose(room,key,battler);else P.liePose(room,key,sprite._corpse);}
+            if(spec){if(room.billboards.has(key))room.remove(key);const ex=room.models.get(key);if(!ex||!['name','ext','file','texture','size','scale','variant'].every(k=>ex.spec[k]===spec[k]))room.addModel(key,spec,p);room.place(key,p);if(actor)P.fallPose(room,key,battler);else P.liePose(room,key,sprite._corpse);}
             else {if(room.models.has(key))room.remove(key);}
             // A battler's Scale and Mirror (Battler Options) hold in a room as in a flat battle; the editor's sequence preview draws them the same way.
             if(!spec&&main.bitmap?.isReady()){const graphic=P.graphicFor(battler),tall=Math.max(.5,main._frame.height/48)*Math.max(.1,Math.min(10,graphic?.scale||1));room.billboard(key,main.bitmap.canvas,main._frame,{...P.lieBillboard(p,main._frame,tall,actor?0:sprite._corpse),flipX:(actor?p.facing>0:p.facing<0)!==!!graphic?.mirror},tall,main.bitmap);}

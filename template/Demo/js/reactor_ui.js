@@ -69,7 +69,9 @@
         actorCommand: ["attack", "skillTypes", "skillType", "guard", "item", "escape", "skill", "commonEvent"],
         partyCommand: ["fight", "escape", "commonEvent"]
     };
-    ReactorUI.GAUGE_KINDS = ["hp", "mp", "tp", "exp", "mhp", "mmp", "atk", "def", "mat", "mdf", "agi", "luk", "variable"];
+    ReactorUI.VEHICLE_GAUGES = ["vehicleHp", "vehicleMp", "vehicleTp", "vehicleSpeed", "vehicleThrottle", "vehicleAltitude"];
+    ReactorUI.GAUGE_KINDS = ["hp", "mp", "tp", "exp", "mhp", "mmp", "atk", "def", "mat", "mdf", "agi", "luk", "variable", ...ReactorUI.VEHICLE_GAUGES];
+    ReactorUI.VEHICLE_CONDITION_FILTERS = ["any", "ground", "water", "air", "flying", "armed", "motorcycle", "car", "tank", "boat", "airship", "shuttle", "plane", "hover"];
     ReactorUI.LIST_SOURCES = ["party", "vehicles", "inventory", "skills", "actorParameters", "actorEquipment", "actorStates", "options", "saveSlots", "variableRange", "literal",
         "itemCategories", "skillTypes", "equipCandidates", "shopGoods", "shopSell"];
     ReactorUI.INVENTORY_CATEGORIES = ["all", "item", "weapon", "armor", "keyItem"];
@@ -706,13 +708,14 @@
 
     ReactorUI.normalizeCondition = function(raw) {
         const source = raw && typeof raw === "object" ? raw : {};
-        const type = oneOf(source.type, ["always", "never", "saveExists", "switch", "variable", "script"], "always");
+        const type = oneOf(source.type, ["always", "never", "saveExists", "switch", "variable", "inVehicle", "script"], "always");
         return {
             type,
             id: Math.max(0, Math.floor(finite(source.id, 0))),
             on: source.on !== false,
             op: oneOf(source.op, ["==", "!=", ">", ">=", "<", "<="], "=="),
             value: finite(source.value, 0),
+            vehicleFilter: oneOf(source.vehicleFilter, this.VEHICLE_CONDITION_FILTERS, "any"),
             script: text(source.script, "")
         };
     };
@@ -1513,6 +1516,17 @@
                     case "<=": return value <= target;
                     default: return value === target;
                 }
+            }
+            case "inVehicle": {
+                const info = this.vehicleTelemetry();
+                if (!info.active) return false;
+                if (condition.id > 0) return info.id === condition.id;
+                const filter = condition.vehicleFilter || "any";
+                if (filter === "any") return true;
+                if (filter === "flying") return info.flying;
+                if (filter === "armed") return info.armed;
+                if (filter === "ground" || filter === "water" || filter === "air") return info.medium === filter;
+                return info.kind === filter;
             }
             case "script": {
                 const fn = this.compileCondition(condition.script);
@@ -2792,14 +2806,141 @@
         });
     };
 
+    // Reusable telemetry snapshot for {vehicle.*} text tokens, vehicle* gauges, and inVehicle visibility conditions.
+    ReactorUI._vehicleTelemetry = {
+        active: false, id: 0, name: "", kind: "", medium: "ground", flying: false, armed: false,
+        speed: 0, topSpeed: 0, speedPct: 0, throttle: 0, altitude: 0, ceiling: 100,
+        heading: 0, compass: "N", hp: 0, mhp: 0, mp: 0, mmp: 0, tp: 0,
+        seats: 1, riders: 1, warn: 0, warning: "", status: ""
+    };
+    const COMPASS_POINTS = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"];
+
+    /** Live telemetry of the vehicle the player is currently riding (Reactor custom vehicle or stock boat/ship/airship). */
+    ReactorUI.vehicleTelemetry = function() {
+        const out = this._vehicleTelemetry;
+        out.active = false; out.id = 0; out.name = ""; out.kind = ""; out.medium = "ground";
+        out.flying = false; out.armed = false; out.speed = 0; out.topSpeed = 0; out.speedPct = 0;
+        out.throttle = 0; out.altitude = 0; out.ceiling = 100; out.heading = 0; out.compass = "N";
+        out.hp = 0; out.mhp = 0; out.mp = 0; out.mmp = 0; out.tp = 0;
+        out.seats = 1; out.riders = 1; out.warn = 0; out.warning = ""; out.status = "";
+
+        const p = typeof $gamePlayer !== "undefined" ? $gamePlayer : null;
+        if (!p || !p._vehicleType || p._vehicleType === "walk") return out;
+
+        const V = window.ReactorVehicles;
+        if (p._vehicleType === "reactor") {
+            const ride = V && typeof V.ridden === "function" ? V.ridden() : null;
+            if (!ride) return out;
+            const d = p._rrDrive || null;
+            const vType = V && typeof V.type === "function" && ride._rrVehicle ? V.type(ride._rrVehicle) : null;
+            const C = V && V.Combat;
+            let own = null;
+            const crafts = C && typeof C.crafts === "function" ? C.crafts() : null;
+            if (crafts) for (let i = 0; i < crafts.length; i++) if (crafts[i].event === ride) { own = crafts[i]; break; }
+            const battler = (own && own.battler) || ride._rrBattler || (typeof $gameParty !== "undefined" && $gameParty && $gameParty.leader ? $gameParty.leader() : null);
+            out.active = true;
+            out.id = Number(ride._rrVehicle) || (vType && vType.id) || 0;
+            out.name = (vType && vType.name) || (battler && battler.name ? battler.name() : "");
+            out.kind = (vType && vType.kind) || "motorcycle";
+            out.medium = (vType && vType.medium) || "ground";
+            out.flying = !!(d && (d.fly > 0 || d.air));
+            out.armed = !!(C && typeof C.isArmed === "function" && C.isArmed(ride));
+            out.speed = d ? Math.abs(finite(d.v, 0)) : Math.abs(finite(ride._rrSpeed, 0));
+            out.topSpeed = (own && own.top > 0) ? own.top : ((vType && vType.handling && vType.handling.speed > 0) ? vType.handling.speed : 0);
+            out.speedPct = out.topSpeed > 0 ? clamp(Math.round(out.speed / out.topSpeed * 100), 0, 100) : 0;
+            out.throttle = d ? clamp(Math.round(finite(d.thr, 0) * 100), 0, 100) : 0;
+            out.altitude = d ? finite(d.alt, 0) : finite(ride._reactorAlt, 0);
+            out.ceiling = (vType && vType.flight && vType.flight.ceiling > 0) ? vType.flight.ceiling : 200;
+            const fx = d && Number.isFinite(d.fx) ? d.fx : Math.sin(finite(ride._rrYaw, 0));
+            const fz = d && Number.isFinite(d.fz) ? d.fz : -Math.cos(finite(ride._rrYaw, 0));
+            let deg = Math.round((Math.atan2(fx, -fz) * 180 / Math.PI + 360) % 360);
+            if (deg >= 360) deg = 0;
+            out.heading = deg;
+            out.compass = COMPASS_POINTS[Math.round(deg / 45) % 8];
+            out.hp = battler ? Math.max(0, Math.round(battler.hp)) : 0;
+            out.mhp = battler ? Math.max(0, Math.round(battler.mhp)) : 0;
+            out.mp = battler ? Math.max(0, Math.round(battler.mp)) : 0;
+            out.mmp = battler ? Math.max(0, Math.round(battler.mmp)) : 0;
+            out.tp = battler ? Math.max(0, Math.round(battler.tp)) : 0;
+            out.seats = V && typeof V.seatsOf === "function" ? Math.max(1, Number(V.seatsOf(ride)) || 1) : Math.max(1, Number(vType && vType.seats) || 1);
+            const partySize = typeof $gameParty !== "undefined" && $gameParty && $gameParty.members ? $gameParty.members().length : 1;
+            out.riders = Math.min(out.seats, Math.max(1, partySize));
+            out.warn = d && d.air ? finite(d.warn, 0) : 0;
+            out.warning = out.warn === 2 ? "STALL" : out.warn === 1 ? "LOW SPEED" : "";
+            out.status = out.flying ? "Airborne" : out.medium === "water" ? "Water" : "Grounded";
+            return out;
+        }
+
+        // Stock RPG Maker vehicles (boat, ship, airship)
+        const vTypeKey = p._vehicleType;
+        if (vTypeKey === "boat" || vTypeKey === "ship" || vTypeKey === "airship") {
+            const stock = typeof $dataSystem !== "undefined" && $dataSystem ? $dataSystem[vTypeKey] : null;
+            const ext = stock && stock.reactorVehicle ? stock.reactorVehicle : null;
+            const leader = typeof $gameParty !== "undefined" && $gameParty && $gameParty.leader ? $gameParty.leader() : null;
+            const veh = typeof $gameMap !== "undefined" && $gameMap && typeof $gameMap.vehicle === "function" ? $gameMap.vehicle(vTypeKey) : null;
+            out.active = true;
+            out.id = vTypeKey === "boat" ? -3 : vTypeKey === "ship" ? -2 : -1;
+            out.name = (ext && ext.name) || (vTypeKey === "boat" ? "Boat" : vTypeKey === "ship" ? "Ship" : "Airship");
+            out.kind = vTypeKey === "ship" ? "boat" : vTypeKey;
+            out.medium = vTypeKey === "airship" ? "air" : "water";
+            out.flying = vTypeKey === "airship" && (!veh || !veh._driving || veh._altitude > 0);
+            out.altitude = veh && Number.isFinite(veh._altitude) ? veh._altitude : 0;
+            out.ceiling = 48;
+            out.speed = p.isMoving && p.isMoving() ? (p.realMoveSpeed ? p.realMoveSpeed() * 3 : 12) : 0;
+            out.topSpeed = (p.moveSpeed ? p.moveSpeed() * 3 : 15);
+            out.speedPct = out.topSpeed > 0 ? clamp(Math.round(out.speed / out.topSpeed * 100), 0, 100) : 0;
+            const dir = p.direction ? p.direction() : 2;
+            out.heading = dir === 8 ? 0 : dir === 6 ? 90 : dir === 2 ? 180 : 270;
+            out.compass = COMPASS_POINTS[Math.round(out.heading / 45) % 8];
+            out.hp = leader ? leader.hp : 0; out.mhp = leader ? leader.mhp : 0;
+            out.mp = leader ? leader.mp : 0; out.mmp = leader ? leader.mmp : 0;
+            out.tp = leader ? leader.tp : 0;
+            const partySize = typeof $gameParty !== "undefined" && $gameParty && $gameParty.members ? $gameParty.members().length : 1;
+            out.seats = Math.max(4, partySize);
+            out.riders = partySize;
+            out.status = out.flying ? "Airborne" : out.medium === "water" ? "Water" : "Grounded";
+        }
+        return out;
+    };
+
+    ReactorUI.vehicleTextValue = function(token) {
+        const info = this.vehicleTelemetry();
+        if (!info.active) return "";
+        switch (String(token).toLowerCase()) {
+            case "name": return info.name;
+            case "kind": return info.kind;
+            case "medium": return info.medium;
+            case "speed": return String(Math.round(info.speed));
+            case "topspeed": return String(Math.round(info.topSpeed));
+            case "speedpct": return String(info.speedPct);
+            case "throttle": return String(info.throttle);
+            case "altitude": return String(Math.round(info.altitude));
+            case "heading": return String(info.heading).padStart(3, "0");
+            case "compass": return info.compass;
+            case "hp": return String(info.hp);
+            case "mhp": case "maxhp": return String(info.mhp);
+            case "mp": return String(info.mp);
+            case "mmp": case "maxmp": return String(info.mmp);
+            case "tp": return String(info.tp);
+            case "seats": return String(info.seats);
+            case "riders": return String(info.riders);
+            case "armed": return info.armed ? "Armed" : "Unarmed";
+            case "warning": return info.warning;
+            case "status": return info.status;
+            default: return "";
+        }
+    };
+
     ReactorUI.resolveActorTokens = function(value, node, scene) {
         // No brace, no token: nothing to look up (this runs for every label, every frame it may change).
         const source = String(value == null ? "" : value);
         if (source.indexOf("{") < 0) return source;
         const actor = this.resolveActor(node, scene);
         const contextBound = this.resolveContextTokens(value, node, scene);
-        return contextBound.replace(/\{actor\.(name|nickname|class|level|profile|hp|mp|tp|mhp|maxHp|mmp|maxMp|maxTp|currentExp|totalExp|nextExp|nextRequiredExp|atk|def|mat|mdf|agi|luk)\}/gi,
+        const actorBound = contextBound.replace(/\{actor\.(name|nickname|class|level|profile|hp|mp|tp|mhp|maxHp|mmp|maxMp|maxTp|currentExp|totalExp|nextExp|nextRequiredExp|atk|def|mat|mdf|agi|luk)\}/gi,
             (match, token) => this.actorTextValue(actor, token));
+        return actorBound.replace(/\{vehicle\.(name|kind|medium|speed|topSpeed|speedPct|throttle|altitude|heading|compass|hp|mhp|maxHp|mp|mmp|maxMp|tp|seats|riders|armed|warning|status)\}/gi,
+            (match, token) => this.vehicleTextValue(token));
     };
 
     // Party codes are slot-based like \P[n] and resolve before the stock
@@ -3492,7 +3633,7 @@
             this._uiGauge = new (ReactorUI.gaugeSpriteClass())(node);
             this.addInnerChild(this._uiGauge);
         }
-        const battler = node.gauge === "variable" ? null : ReactorUI.resolveActor(node, this._uiScene);
+        const battler = (node.gauge === "variable" || ReactorUI.VEHICLE_GAUGES.includes(node.gauge)) ? null : ReactorUI.resolveActor(node, this._uiScene);
         this._uiGauge.setup(battler, node.gauge);
         this._uiGaugeBattler = battler;
     };
@@ -3575,6 +3716,7 @@
             }
         };
         P.isVariable = function() { return this._uiNode.gauge === "variable"; };
+        P.isVehicleGauge = function() { return ReactorUI.VEHICLE_GAUGES.includes(this._uiNode.gauge); };
         P.isExp = function() { return this._uiNode.gauge === "exp"; };
         P.isActorParam = function() { return ReactorUI.ACTOR_PARAMS.includes(this._uiNode.gauge); };
         P.bitmapWidth = function() { return Math.max(1, this._uiNode.width); };
@@ -3586,6 +3728,9 @@
         P.gaugeX = function() { return this._uiNode.showLabel ? Sprite_Gauge.prototype.gaugeX.call(this) : 0; };
         P.label = function() {
             if (this._uiNode.label) return this._uiNode.label;
+            if (this.isVehicleGauge()) {
+                return { vehicleHp: "HP", vehicleMp: "MP", vehicleTp: "TP", vehicleSpeed: "SPD", vehicleThrottle: "THR", vehicleAltitude: "ALT" }[this._uiNode.gauge] || "";
+            }
             if (this.isExp()) return typeof TextManager !== "undefined" ? TextManager.expA : "EXP";
             if (this.isActorParam()) {
                 const id = ReactorUI.ACTOR_PARAMS.indexOf(this._uiNode.gauge);
@@ -3595,18 +3740,32 @@
         };
         P.measureLabelWidth = function() {
             if (this.label().includes("\\")) return Math.ceil(ReactorUI.gaugeLabelRenderer(this).textSizeEx(this.label()).width);
-            if (!this.isVariable()) return Sprite_Gauge.prototype.measureLabelWidth.call(this);
+            if (!this.isVariable() && !this.isVehicleGauge()) return Sprite_Gauge.prototype.measureLabelWidth.call(this);
             this.setupLabelFont();
             return Math.ceil(this.bitmap.measureTextWidth(this.label()));
         };
         P.isValid = function() {
             if (this.isVariable()) return true;
+            if (this.isVehicleGauge()) return ReactorUI.vehicleTelemetry().active;
             if (this.isExp() || this.isActorParam()) return !!this._battler;
             if (this._statusType === "tp") return !!this._battler;
             return Sprite_Gauge.prototype.isValid.call(this);
         };
         P.currentValue = function() {
             if (this.isVariable()) return Number($gameVariables.value(this._uiNode.variableId)) || 0;
+            if (this.isVehicleGauge()) {
+                const info = ReactorUI.vehicleTelemetry();
+                if (!info.active) return 0;
+                switch (this._uiNode.gauge) {
+                    case "vehicleHp": return info.hp;
+                    case "vehicleMp": return info.mp;
+                    case "vehicleTp": return info.tp;
+                    case "vehicleSpeed": return Math.round(info.speed);
+                    case "vehicleThrottle": return info.throttle;
+                    case "vehicleAltitude": return Math.max(0, Math.round(info.altitude));
+                    default: return 0;
+                }
+            }
             if (this.isExp()) {
                 if (!this._battler || (this._battler.isMaxLevel && this._battler.isMaxLevel())) return this._battler ? 1 : 0;
                 return Math.max(0, this._battler.currentExp() - this._battler.currentLevelExp());
@@ -3616,6 +3775,18 @@
         };
         P.currentMaxValue = function() {
             if (this.isVariable()) return this._uiNode.maxVariableId > 0 ? Math.max(1, Number($gameVariables.value(this._uiNode.maxVariableId)) || 0) : this._uiNode.max;
+            if (this.isVehicleGauge()) {
+                const info = ReactorUI.vehicleTelemetry();
+                switch (this._uiNode.gauge) {
+                    case "vehicleHp": return Math.max(1, info.mhp || 100);
+                    case "vehicleMp": return Math.max(1, info.mmp || 100);
+                    case "vehicleTp": return 100;
+                    case "vehicleSpeed": return Math.max(1, Math.round(info.topSpeed) || this._uiNode.max || 100);
+                    case "vehicleThrottle": return 100;
+                    case "vehicleAltitude": return Math.max(1, Math.round(info.ceiling) || this._uiNode.max || 200);
+                    default: return Math.max(1, this._uiNode.max || 100);
+                }
+            }
             if (this.isExp()) {
                 if (!this._battler || (this._battler.isMaxLevel && this._battler.isMaxLevel())) return 1;
                 return Math.max(1, this._battler.nextLevelExp() - this._battler.currentLevelExp());
@@ -5642,6 +5813,7 @@
         this.setFocus(this._nodeWindows.indexOf(selection.source));
         if (selection.use) {
             this.setContext(selection.action.contextName, selection.previous);
+            if (this._layoutDirty) this.refreshNodeLayouts();
             this.updateConditions();
             return;
         }
@@ -6219,6 +6391,9 @@
     // Map overlays and stock-scene bindings
 
     ReactorUI.createOverlay = function(scene, record, options = {}) {
+        const mapLayer = !!options.mapLayer;
+        const interactive = !!(mapLayer && options.interactive);
+        const initialShown = !options.externalCondition || !!options.externalCondition();
         const overlay = {
             _mapScene: scene,
             _interfaceId: record.id,
@@ -6226,25 +6401,122 @@
             _nodeWindows: [],
             _focusIndex: -1,
             _contexts: new Map(),
-            _visibilityAlpha: ReactorUI.evaluateCondition(record.visible, scene) ? 1 : 0,
-            addWindow(window) { if (options.addWindow) options.addWindow(window); else scene.addWindow(window); },
+            _interactive: interactive,
+            _mapLayer: mapLayer,
+            // A screen layer closed by its own Close button stays closed while the player stays on the map
+            // (the layer remembers it over the menu and battles), until its conditions stop holding once.
+            _dismissed: !!options.dismissed,
+            _visibilityAlpha: initialShown && !options.dismissed && ReactorUI.evaluateCondition(record.visible, scene) ? 1 : 0,
+            addWindow(window) {
+                if (options.container && options.container.addChild) options.container.addChild(window);
+                else if (options.addWindow) options.addWindow(window);
+                else if (scene && scene.addWindow) scene.addWindow(window);
+            },
             measureText: Scene_ReactorUI.prototype.measureText,
+            prepareActorContexts: mapLayer ? Scene_ReactorUI.prototype.prepareActorContexts : undefined,
             refreshNodeLayouts: Scene_ReactorUI.prototype.refreshNodeLayouts,
             updateConditions: Scene_ReactorUI.prototype.updateConditions,
             context: Scene_ReactorUI.prototype.context,
             setContext: Scene_ReactorUI.prototype.setContext,
             refreshDependents: Scene_ReactorUI.prototype.refreshDependents,
-            focusedWindow() { return null; },
-            canFocus() { return false; },
-            setFocus() {},
+            refreshAllLists: Scene_ReactorUI.prototype.refreshAllLists,
+            focusedWindow() { return this._interactive && this._focusIndex >= 0 ? (this._nodeWindows[this._focusIndex] || null) : null; },
+            canFocus(window) { return this._interactive ? Scene_ReactorUI.prototype.canFocus.call(this, window) : false; },
+            acceptsInput() {
+                if (!this._interactive || this._dismissed || this._hiddenWhole || this._visibilityAlpha <= 0) return false;
+                if (typeof $gameMessage !== "undefined" && $gameMessage && $gameMessage.isBusy && $gameMessage.isBusy()) return false;
+                return !(scene && scene._menuCalling);
+            },
+            setFocus(index) { if (this._interactive) Scene_ReactorUI.prototype.setFocus.call(this, index); },
             focusInitial() {},
-            activateWindow() {},
-            cancelInterface() {}
+            activateFocused() { if (this._interactive) Scene_ReactorUI.prototype.activateFocused.call(this); },
+            activateWindow(window) { if (this._interactive) Scene_ReactorUI.prototype.activateWindow.call(this, window); },
+            beginInput(window, auto) { if (this._interactive && Scene_ReactorUI.prototype.beginInput) Scene_ReactorUI.prototype.beginInput.call(this, window, auto); },
+            commitInput() { if (this._interactive && Scene_ReactorUI.prototype.commitInput) Scene_ReactorUI.prototype.commitInput.call(this); },
+            cancelInput() { if (this._interactive && Scene_ReactorUI.prototype.cancelInput) Scene_ReactorUI.prototype.cancelInput.call(this); },
+            previousActor() { if (this._interactive && Scene_ReactorUI.prototype.previousActor) Scene_ReactorUI.prototype.previousActor.call(this); },
+            nextActor() { if (this._interactive && Scene_ReactorUI.prototype.nextActor) Scene_ReactorUI.prototype.nextActor.call(this); },
+            pushScene(sceneClass, args = []) {
+                if (typeof SceneManager === "undefined" || typeof sceneClass !== "function") return;
+                try {
+                    SceneManager.push(sceneClass);
+                    if (args && args.length && SceneManager._nextScene && SceneManager._nextScene.prepare) {
+                        SceneManager._nextScene.prepare.apply(SceneManager._nextScene, args);
+                    }
+                } catch (e) { console.error("ReactorUI: map UI pushScene failed", e); }
+            },
+            setDismissed(dismissed) {
+                if (this._dismissed === dismissed) return;
+                this._dismissed = dismissed;
+                if (options.onDismissed) options.onDismissed(dismissed);
+            },
+            close() {},
+            closeAll() {},
+            beginCloseTransition(cb) { if (typeof cb === "function") cb(); },
+            rememberForPush() {},
+            forgetPush() {},
+            cancelClose() {},
+            cancelInterface() {},
+            runAction(action) {
+                if (!action) return;
+                if (action.type === "close" || action.type === "closeAll") {
+                    this.setDismissed(true);
+                    return;
+                }
+                if (action.type === "commonEvent") {
+                    if (typeof $dataCommonEvents !== "undefined" && $dataCommonEvents && $dataCommonEvents[action.id]
+                        && typeof $gameTemp !== "undefined" && $gameTemp) {
+                        $gameTemp.reserveCommonEvent(action.id);
+                    } else if (typeof SoundManager !== "undefined") {
+                        SoundManager.playBuzzer();
+                    }
+                    return;
+                }
+                if (action.type === "callInterface") {
+                    if (!ReactorUI.call(action.id) && typeof SoundManager !== "undefined") SoundManager.playBuzzer();
+                    return;
+                }
+                if (action.type === "scene") {
+                    const sceneClass = ReactorUI.sceneClass(action.scene);
+                    if (typeof sceneClass === "function") {
+                        if (action.scene === "menu" && typeof Window_MenuCommand !== "undefined") Window_MenuCommand.initCommandPosition();
+                        if (action.scene === "title") {
+                            if (ReactorUI.isPreview()) ReactorUI.endPreview();
+                            else SceneManager.goto(sceneClass);
+                        } else {
+                            this.pushScene(sceneClass);
+                        }
+                    } else if (typeof SoundManager !== "undefined") {
+                        SoundManager.playBuzzer();
+                    }
+                    return;
+                }
+                Scene_ReactorUI.prototype.runAction.call(this, action);
+            },
+            hitTest(x, y) {
+                if (!this._interactive || this._visibilityAlpha <= 0 || this._hiddenWhole) return false;
+                for (let i = this._nodeWindows.length - 1; i >= 0; i--) {
+                    const win = this._nodeWindows[i];
+                    if (this.canFocus(win) && win.containsPoint && win.containsPoint(x, y)) return true;
+                }
+                return false;
+            },
+            destroy() {
+                for (const win of this._nodeWindows) {
+                    if (win && win.parent && win.parent.removeChild) win.parent.removeChild(win);
+                    try { win?.destroy?.(); } catch (_) {}
+                }
+                this._nodeWindows.length = 0;
+            }
         };
         Scene_ReactorUI.prototype.createNodes.call(overlay);
         overlay.update = function() {
             // `_standDown`: its owner has it leave for now (a battle HUD while the battle's results are shown).
-            const shown = !this._standDown && ReactorUI.evaluateCondition(this._interface.visible, scene);
+            const shown = !this._standDown && ReactorUI.evaluateCondition(this._interface.visible, scene)
+                && !this._dismissed && (!options.externalCondition || !!options.externalCondition());
+            // Closed by its button and no longer asked for: the next time its conditions hold, it opens again.
+            if (this._dismissed && !(ReactorUI.evaluateCondition(this._interface.visible, scene)
+                && (!options.externalCondition || !!options.externalCondition()))) this.setDismissed(false);
             // Hidden as a whole and staying so (a HUD behind a switch, a battle HUD standing down): its
             // windows were hidden on the frame it faded out, and they do no work until it shows again.
             if (!shown && this._hiddenWhole && this._visibilityAlpha <= 0) return;
@@ -6256,18 +6528,55 @@
                 const leave = shown ? -1 : 1 - this._visibilityAlpha;
                 for (const window of this._motionWindows) ReactorUI.motionLeave(window, leave);
             }
+            if (this._layoutDirty) this.refreshNodeLayouts();
             this.updateConditions();
             // Slides move the whole overlay in over its fade.
             const slide = 1 - this._visibilityAlpha;
             const moving = transition === "slideLeft" || transition === "slideUp";
+            const extAlpha = options.externalOpacity ? Math.max(0, Math.min(1, Number(options.externalOpacity()))) : 1;
+            const finalAlpha = (moving ? 1 : this._visibilityAlpha) * extAlpha;
             for (const window of this._nodeWindows) {
-                window._uiTransitionAlpha = moving ? 1 : this._visibilityAlpha;
+                window._uiTransitionAlpha = finalAlpha;
                 window._uiTransitionX = transition === "slideLeft" ? Math.round(96 * slide) : 0;
                 window._uiTransitionY = transition === "slideUp" ? Math.round(96 * slide) : 0;
                 window.syncVisualState();
-                if (this._visibilityAlpha <= 0) window.visible = false;
+                if (this._visibilityAlpha <= 0 || extAlpha <= 0) window.visible = false;
+                if (this._mapLayer && typeof window.update === "function" && window.visible) window.update();
             }
-            this._hiddenWhole = this._visibilityAlpha <= 0;
+            this._hiddenWhole = this._visibilityAlpha <= 0 || extAlpha <= 0;
+            if (this._interactive && shown && !this._hiddenWhole && typeof TouchInput !== "undefined") {
+                const busy = (typeof $gameMessage !== "undefined" && $gameMessage && $gameMessage.isBusy && $gameMessage.isBusy())
+                    || (scene && scene._menuCalling);
+                if (!busy) {
+                    let hitIdx = -1;
+                    if (TouchInput.isHovered() || TouchInput.isTriggered() || TouchInput.isPressed()) {
+                        for (let i = this._nodeWindows.length - 1; i >= 0; i--) {
+                            const win = this._nodeWindows[i];
+                            if (this.canFocus(win) && win.containsPoint && win.containsPoint(TouchInput.x, TouchInput.y)) {
+                                hitIdx = i;
+                                break;
+                            }
+                        }
+                    }
+                    if (hitIdx >= 0) {
+                        const win = this._nodeWindows[hitIdx];
+                        const hadFocus = hitIdx === this._focusIndex;
+                        this.setFocus(hitIdx);
+                        if (TouchInput.isTriggered()) {
+                            if (scene) scene._rrMapUiConsumedTouch = true;
+                            win.setPressed(true);
+                            if (win.node().type !== "list") this.activateFocused();
+                            else if (!hadFocus && win.onTouchSelect) win.onTouchSelect(true);
+                        } else {
+                            win.setPressed(TouchInput.isPressed());
+                        }
+                    } else if (this._focusIndex >= 0 && (TouchInput.isHovered() || TouchInput.isTriggered())) {
+                        const prev = this.focusedWindow();
+                        if (prev) prev.setPressed(false);
+                        this.setFocus(-1);
+                    }
+                }
+            }
         };
         overlay.update();
         return overlay;
@@ -6303,8 +6612,22 @@
     const _Scene_Map_update = Scene_Map.prototype.update;
     if (typeof _Scene_Map_update === "function") {
         Scene_Map.prototype.update = function() {
+            this._rrMapUiConsumedTouch = false;
             _Scene_Map_update.apply(this, arguments);
             if (this._reactorUIOverlays) for (const overlay of this._reactorUIOverlays.values()) overlay.update();
+        };
+    }
+
+    const _Scene_Map_isMapTouchOk = Scene_Map.prototype.isMapTouchOk;
+    if (typeof _Scene_Map_isMapTouchOk === "function") {
+        Scene_Map.prototype.isMapTouchOk = function() {
+            if (this._rrMapUiConsumedTouch) return false;
+            if (typeof ReactorImageLayers !== "undefined" && typeof ReactorImageLayers.hitsInteractiveUI === "function"
+                && typeof TouchInput !== "undefined"
+                && ReactorImageLayers.hitsInteractiveUI(this._spriteset, TouchInput.x, TouchInput.y)) {
+                return false;
+            }
+            return _Scene_Map_isMapTouchOk.apply(this, arguments);
         };
     }
 
@@ -6928,7 +7251,48 @@
         paint(entry) {
             const R = Reactor3D, size = this.SIZE, drawn = this.DRAWN;
             const viewport = R.acquireViewport();
-            if (!viewport || !viewport.createTarget || !viewport.renderer || (viewport.isShared && !viewport.isShared())) return -1;
+            if (!viewport) return -1;
+            // WebGPU portrait path: render directly via Reactor3D.WebGPU.paintBattler into our scratch 2D canvas
+            // (already sRGB and top-down) and auto-crop into entry.staged/canvas in ~1-2 ms!
+            if (viewport.isWebGPU && viewport.isWebGPU() && R.WebGPU && typeof R.WebGPU.paintBattler === "function") {
+                if (!this.scratch) {
+                    this.scratch = document.createElement("canvas");
+                    this.scratch.width = this.scratch.height = drawn;
+                    this.lut = new Uint8Array(256);
+                    for (let i = 0; i < 256; i++) { const c = i / 255; this.lut[i] = Math.round(255 * (c <= 0.0031308 ? 12.92 * c : 1.055 * Math.pow(c, 1 / 2.4) - 0.055)); }
+                }
+                const scratch = this.scratch.getContext("2d", this.CONTEXT);
+                const ok = R.WebGPU.paintBattler(viewport, { scene: entry.scene, camera: entry.camera, size: drawn, context: scratch });
+                if (!ok) return -1;
+                const data = scratch.getImageData(0, 0, drawn, drawn).data;
+                let filled = 0, left = drawn, top = drawn, right = -1, bottom = -1;
+                for (let y = 0; y < drawn; y++) {
+                    let p = y * drawn * 4;
+                    for (let x = 0; x < drawn; x++, p += 4) {
+                        if (data[p + 3] > 24) {
+                            filled++;
+                            if (x < left) left = x; if (x > right) right = x; if (y < top) top = y; if (y > bottom) bottom = y;
+                        }
+                    }
+                }
+                if (!entry.canvas && !entry.staged) {
+                    entry.staged = document.createElement("canvas");
+                    entry.staged.width = entry.staged.height = size;
+                }
+                const context = (entry.canvas || entry.staged).getContext("2d", this.CONTEXT);
+                context.clearRect(0, 0, size, size);
+                if (right < left) return 0;
+                if (entry.head) {
+                    context.drawImage(this.scratch, 0, 0, drawn, drawn, 0, 0, size, size);
+                } else {
+                    const side = Math.min(drawn, Math.ceil(Math.max(right - left + 1, bottom - top + 1) * 1.08));
+                    const sx = Math.round((left + right + 1 - side) / 2), sy = Math.round((top + bottom + 1 - side) / 2);
+                    context.drawImage(this.scratch, sx, sy, side, side, 0, 0, size, size);
+                }
+                entry._wgpuOnce = true;
+                return filled / (drawn * drawn);
+            }
+            if (!viewport.createTarget || !viewport.renderer || (viewport.isShared && !viewport.isShared())) return -1;
             const renderer = viewport.renderer();
             if (!this.target || this.targetGeneration !== R.contextGeneration) {
                 if (this.target) { try { this.target.dispose(); } catch (e) { /* already gone */ } }
@@ -7063,8 +7427,9 @@
         settle(entry, coverage) {
             const queue = this.queue;
             entry.tries++;
-            // Shown once something is in the picture; done when two drawings in a row fill the same share of it.
-            const settled = coverage > 0.02 && Math.abs(coverage - entry.coverage) < 0.004;
+            // Shown once something is in the picture; done when two drawings in a row fill the same share of it
+            // (or immediately on WebGPU where paintBattler renders the full portrait synchronously in one pass).
+            const settled = coverage > 0.02 && (entry._wgpuOnce || Math.abs(coverage - entry.coverage) < 0.004);
             if (coverage > 0.02) {
                 if (!entry.canvas) entry.canvas = entry.staged;
                 this.version++;
@@ -7983,20 +8348,69 @@
     // The craft past which a pilot's mode is a wreck (reactor_vehicles_combat.js WRECK).
     const PILOT_WRECK = 4;
 
-    /** The ridden craft while the player flies freely, else null. A battle on the map that is not in the air (a Tactical one aboard) has its own HUD. */
+    /** The ridden vehicle while the player drives or flies freely (or a stock boat/ship/airship with a bound Vehicle Interface), else null. A battle on the map that is not in the air (a Tactical one aboard) has its own HUD. */
     ReactorUI.flightNow = function() {
         const p = typeof $gamePlayer !== "undefined" ? $gamePlayer : null, d = p ? p._rrDrive : null;
-        if (!p || p._vehicleType !== "reactor" || !p._rrFree || !d || !(d.fly > 0)) return null;
         const fight = typeof $gameFight !== "undefined" ? $gameFight : null;
         if (fight && fight._active && !fight._air && typeof fight.isHere === "function" && fight.isHere()) return null;
+        const key = p && p._vehicleType;
+        if ((key === "boat" || key === "ship" || key === "airship") && typeof $dataSystem !== "undefined" && $dataSystem) {
+            const ext = $dataSystem[key] && $dataSystem[key].reactorVehicle;
+            if (ext && Number.isInteger(ext.interfaceId) && ext.interfaceId > 0) {
+                return { _rrStockVehicle: key, _realX: p._realX || 0, _realY: p._realY || 0, _reactorAlt: 0 };
+            }
+        }
+        if (!p || p._vehicleType !== "reactor" || !p._rrFree || !d) return null;
         const V = window.ReactorVehicles;
         return V && typeof V.ridden === "function" ? V.ridden() || null : null;
     };
 
-    /** Whether a Flight HUD is up on the map scene: the free flight's sights and the dogfight's own bars give way to it. */
+    /** Whether a Flight/Vehicle HUD is up on the map scene: the free flight's sights and the dogfight's own bars give way to it. */
     ReactorUI.flightHudShown = function() {
         const scene = typeof SceneManager !== "undefined" && SceneManager ? SceneManager._scene : null;
         return !!(scene && scene._reactorFlightHud);
+    };
+
+    /** True when the currently ridden vehicle explicitly chose "(None)" for its interface (interfaceId === -1). */
+    ReactorUI.vehicleHudSuppressed = function() {
+        const scene = typeof SceneManager !== "undefined" && SceneManager ? SceneManager._scene : null;
+        return !!(scene && scene._reactorFlightHudNone);
+    };
+
+    /**
+     * Resolve the User Interface record for the currently ridden vehicle:
+     *   - vehicle.interfaceId === -1  -> null (explicitly None; suppresses HUD)
+     *   - vehicle.interfaceId > 0     -> that UserInterfaces.json record (flight or overlay presentation)
+     *   - vehicle.interfaceId === 0 / unset -> System's default Flight/Vehicle HUD (`actionInterface("flight")`)
+     */
+    ReactorUI.vehicleInterfaceFor = function(ride) {
+        const V = window.ReactorVehicles;
+        const vId = ride && ride._rrVehicle ? Number(ride._rrVehicle) : 0;
+        const rawVehicle = vId > 0 && typeof $dataReactorVehicles !== "undefined" && Array.isArray($dataReactorVehicles)
+            ? $dataReactorVehicles[vId] : null;
+        const vType = V && typeof V.type === "function" && vId > 0 ? V.type(vId) : null;
+        let interfaceId = rawVehicle && Number.isInteger(rawVehicle.interfaceId)
+            ? rawVehicle.interfaceId
+            : (vType && Number.isInteger(vType.interfaceId) ? vType.interfaceId : 0);
+        // Stock vehicles (boat/ship/airship) can also bind an interface on System[key].reactorVehicle.interfaceId.
+        if (!vId && typeof $gamePlayer !== "undefined" && $gamePlayer && typeof $dataSystem !== "undefined" && $dataSystem) {
+            const key = $gamePlayer._vehicleType;
+            const ext = (key === "boat" || key === "ship" || key === "airship") && $dataSystem[key] && $dataSystem[key].reactorVehicle;
+            if (ext && Number.isInteger(ext.interfaceId)) interfaceId = ext.interfaceId;
+        }
+        if (interfaceId === -1) return { none: true, record: null, key: "none" };
+        if (interfaceId > 0) {
+            const list = window.$dataUserInterfaces;
+            const raw = Array.isArray(list) ? list[interfaceId] : null;
+            if (raw && typeof raw === "object") {
+                const record = this.normalizeInterface(raw);
+                if (record.id === interfaceId && (record.mode === "flight" || record.mode === "overlay")) {
+                    return { none: false, record, key: "id:" + interfaceId };
+                }
+            }
+        }
+        const fallback = this.actionInterface("flight");
+        return { none: false, record: fallback, key: fallback ? "default:" + fallback.id : "default:0" };
     };
 
     /** How far the aim cursor reaches (a share of the screen's smaller side) while a Flight HUD with a Reticle is up; 0 otherwise. */
@@ -8127,13 +8541,14 @@
 
     /** The flight object filled in place for this frame, from the ride, the map's craft and the map. */
     ReactorUI.fillFlight = function(hud, data, state, ride) {
-        const shared = ActionHud(), p = $gamePlayer, d = p._rrDrive, V = window.ReactorVehicles, SIDE = shared.SIDE;
+        const shared = ActionHud(), p = $gamePlayer, d = (p && p._rrDrive) || {}, V = window.ReactorVehicles, SIDE = shared.SIDE;
         const C = V && V.Combat, crafts = C && typeof C.crafts === "function" ? C.crafts() : null, num = finiteOr;
         let own = null;
         if (crafts) for (let i = 0; i < crafts.length; i++) if (crafts[i].event === ride) { own = crafts[i]; break; }
-        const battler = own && own.battler ? own.battler : null;
+        const battler = (own && own.battler) || (ride && ride._rrBattler) || (typeof $gameParty !== "undefined" && $gameParty && $gameParty.leader ? $gameParty.leader() : null);
+        const vType = V && typeof V.type === "function" && ride && ride._rrVehicle ? V.type(ride._rrVehicle) : null;
         data.hull = battler ? 1 : 0;
-        if (battler !== state.battler) { state.battler = battler; state.lastHp = -1; data.name = battler && battler.name ? battler.name() : ""; }
+        if (battler !== state.battler) { state.battler = battler; state.lastHp = -1; data.name = (vType && vType.name) || (battler && battler.name ? battler.name() : ""); }
         data.hp = battler ? battler.hp : 0; data.mhp = battler ? battler.mhp : 0;
         data.mp = battler ? battler.mp : 0; data.mmp = battler ? battler.mmp : 0; data.tp = battler ? battler.tp : 0;
         // Hurt: a pulse, and the low-HP edge by the hull.
@@ -8141,8 +8556,8 @@
         else if (state.pulse > 0) state.pulse = Math.max(0, state.pulse - 1 / 40);
         state.lastHp = data.hp;
         data.damage.pulse = state.pulse; data.damage.angle = null;
-        data.speed = Math.abs(num(d.v, 0)); data.top = own && own.top > 0 ? own.top : 0;
-        data.throttle = num(d.thr, 0); data.alt = num(d.alt, 0);
+        data.speed = Math.abs(num(d.v, 0)); data.top = own && own.top > 0 ? own.top : (vType && vType.handling && vType.handling.speed > 0 ? vType.handling.speed : 0);
+        data.throttle = num(d.thr, 0); data.alt = num(d.alt, 0); data.warn = d.air ? num(d.warn, 0) : 0;
         const aim = V && V.Drive && V.Drive.aim;
         data.aimX = aim ? num(aim.x, 0) : 0; data.aimY = aim ? num(aim.y, 0) : 0;
         shared.radarHeading(num(d.fx, 0), num(d.fy, 0), num(d.fz, -1), num(d.ux, 0), num(d.uz, 0), data.heading);
@@ -8175,11 +8590,11 @@
         for (let i = 0; crafts && i < crafts.length; i++) {
             const c = crafts[i], e = c.event;
             if (e === ride || e._erased) continue;
-            const P = e._rrPilot, awake = !!(c.hostile && P && P.mode > 0 && P.mode < PILOT_WRECK);
-            if (c.hostile && P && P.mode >= PILOT_WRECK) continue;
+            const P = e._rrPilot, flown = !!(c.piloted || c.hostile), awake = !!(flown && P && P.mode > 0 && P.mode < PILOT_WRECK);
+            if (flown && P && P.mode >= PILOT_WRECK) continue;
             const x = awake ? P.x : e._realX + 0.5, z = awake ? P.z : e._realY + 0.5;
             const y = (awake ? P.alt : num(e._reactorAlt, num(c.restY, 0))) + (e._rrFlyLift > 0 ? e._rrFlyLift : c.lift || 0);
-            const side = c.hostile ? SIDE.enemy : c.unit && c.unit.team === "ally" ? SIDE.ally : SIDE.neutral;
+            const side = c.hostile ? SIDE.enemy : c.friend || (c.unit && c.unit.team === "ally") ? SIDE.ally : SIDE.neutral;
             const dx = x - px, dy = y - py, dz = z - pz;
             if ((needs & 1) && data.blipCount < shared.RADAR_MOST) {
                 const blip = data.blips[data.blipCount++];
@@ -8344,7 +8759,7 @@
         view.sprite.alpha = opacity;
         const mix = shared.mix;
         let key = mix(mix(mix(mix(mix(17, data.hp), data.mhp), data.mp), data.mmp), data.tp);
-        key = mix(mix(mix(mix(key, Math.round(data.speed)), Math.round(data.throttle * 100)), Math.round(data.alt)), data.hull);
+        key = mix(mix(mix(mix(mix(key, Math.round(data.speed)), Math.round(data.throttle * 100)), Math.round(data.alt)), data.hull), data.warn);
         const theme = this.fightTheme();
         if ((key !== view.key && (state.frame - view.drawn >= this.FLIGHT_REDRAW || data.hp !== view.hp)) || (view.awaited && theme.settled && theme.settled())) {
             view.key = key; view.drawn = state.frame; view.hp = data.hp; view.awaited = false;
@@ -8586,18 +9001,28 @@
         }
     };
 
-    /** Once a frame on the map: the Flight HUD exists exactly while the player flies freely. */
+    /** Once a frame on the map: the Vehicle / Flight HUD exists while the player drives or flies a vehicle. */
     ReactorUI.updateFlightScene = function(scene) {
         const ride = this.flightNow();
         let hud = scene._reactorFlightHud;
         if (!ride) {
             if (hud) this.destroyFlightHud(scene, hud);
             scene._reactorFlightHud = null;
+            scene._reactorFlightHudNone = false;
+            scene._reactorFlightHudKey = null;
             return;
         }
+        const resolved = this.vehicleInterfaceFor(ride);
+        if (scene._reactorFlightHudKey !== resolved.key) {
+            if (hud) this.destroyFlightHud(scene, hud);
+            scene._reactorFlightHud = hud = null;
+            scene._reactorFlightHudNone = !!resolved.none;
+            scene._reactorFlightHudKey = resolved.key;
+        }
+        if (resolved.none) return;
         if (hud === null || hud === undefined) {
             if (!scene._windowLayer || !ActionHud()) return;
-            const record = this.actionInterface("flight");
+            const record = resolved.record;
             scene._reactorFlightHud = hud = record ? this.createFlightHud(scene, record) : false;
             // Made on this frame, drawn from the next.
             if (hud) { for (const window of hud._nodeWindows) window.visible = false; return; }

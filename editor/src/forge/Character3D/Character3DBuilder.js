@@ -196,6 +196,8 @@ class Character3DBuilder {
     _replace(recipe, rerender = true) {
         this._rangeDrag = this._rangeSettle = null;
         this.recipe = RRCharacterModel.normalize(recipe);
+        const shadingEl = this.root && this.root.querySelector('.rr-c3d-shading');
+        if (shadingEl) shadingEl.value = this.recipe.shading || 'standard';
         if (this._openingDesign && this._openingDesign.recipe !== JSON.stringify(this.recipe)) this._openingDesign = null;
         this._commit();
         // Queue the off-page worker build before rebuilding the panel DOM so worker execution overlaps DOM layout.
@@ -287,6 +289,11 @@ class Character3DBuilder {
                     <button class="rr-btn-chip rr-c3d-reset">↻ ${this._t('Reset')}</button>
                     <button class="rr-btn-chip rr-c3d-open">${this._t('Open')}</button>
                     <label class="rr-c3d-name rr-c3d-group-pick"><span>${this._t('Group')}</span><select class="rr-select rr-c3d-design-group" title="${this._t('Where Save Design keeps this character')}"></select></label>
+                    <label class="rr-c3d-name rr-c3d-shading-pick"><span>${this._t('Shading')}</span><select class="rr-select rr-c3d-shading" title="${this._t('Shading style written to model.json and rendered in-game')}">
+                        <option value="standard">${this._t('Standard PBR')}</option>
+                        <option value="toon">${this._t('Anime Toon')}</option>
+                        <option value="ps2">${this._t('PS2 Retro')}</option>
+                    </select></label>
                     <button class="rr-btn-chip rr-c3d-keep" title="${this._t('Keep this character\'s settings in the Forge to open and change later. No model is made.')}">${this._t('Save Design')}</button>
                     <span class="rr-c3d-spacer"></span>
                     <span class="rr-c3d-status" aria-live="polite"></span>
@@ -333,6 +340,14 @@ class Character3DBuilder {
         q('.rr-c3d-open').addEventListener('click', () => this._showGallery());
         q('.rr-c3d-keep').addEventListener('click', () => this.saveDesign());
         q('.rr-c3d-design-group').addEventListener('change', e => this._chooseDesignGroup(e.target.value));
+        const shadingEl = q('.rr-c3d-shading');
+        if (shadingEl) {
+            shadingEl.value = this.recipe?.shading || 'standard';
+            shadingEl.addEventListener('change', e => {
+                const next = Object.assign({}, this.recipe, { shading: e.target.value });
+                this._replace(next);
+            });
+        }
         this._renderDesignGroups();
         q('.rr-c3d-save').addEventListener('click', () => this.save());
         q('.rr-c3d-save-to')?.addEventListener('click', () => RRForgeSaveAs.folder(this._lastExportDir || null, chosen => { this._lastExportDir = chosen; this.save({ folder: chosen }); }));
@@ -429,7 +444,7 @@ class Character3DBuilder {
         // The character's own emotion (recipe.emotion): how far every expression goes, and its blush. The face
         // sheet's portraits and the saved model's expressions follow them.
         const R = X.EMOTION_RANGE;
-        return this._section('Expression') + this._select('view.expression', 'Expression', X.EXPRESSIONS.map(e => [e.id, e.label]), this.expression || 'neutral')
+        return this._section('Expression¦face') + this._select('view.expression', 'Expression¦face', X.EXPRESSIONS.map(e => [e.id, e.label]), this.expression || 'neutral')
             + `<div class="rr-c3d-row"><span class="rr-c3d-label"></span><button class="rr-btn-chip rr-c3d-talk" data-act="talk">${this._talk ? '■ ' + this._t('Stop') : '▶ ' + this._t('Talk')}</button></div>`
             + this._slider({ path: 'emotion.strength', label: 'Expressiveness', natural: R.strength, step: 0.05, ends: ['Subtle', 'Anime'] })
             + this._slider({ path: 'emotion.blush', label: 'Blushing', natural: R.blush, step: 0.05 })
@@ -970,7 +985,7 @@ class Character3DBuilder {
                     + this._slider({ path: 'anatomy.clitoris', label: 'Clitoris size', natural: [0, 2], extreme: [0, 3], format: 'x' })
                     + this._slider({ path: 'anatomy.fold', label: 'Fold depth', natural: [0, 2], format: 'x' }));
         }
-        return this._extremeToggle(true) + this._section('Build') + macro.map(s => this._slider(s)).join('') + shownAs
+        return this._extremeToggle(true) + this._section('Build¦body') + macro.map(s => this._slider(s)).join('') + shownAs
             + this._shapeSliders(['Proportions', 'Torso', 'Bust', 'Arms and legs'], { Bust: { before: bustTop, after: nipples }, 'Arms and legs': { after: toes + this._bodyFeature('arms') }, Torso: { after: this._slider({ path: 'buttBounce', label: 'Butt bounce', natural: M.buttBounce.natural, extreme: M.buttBounce.extreme, step: .01, ends: ['Off', 'Bouncy'] }) + this._bodyFeature('spines') + this._bodyFeature('machinery') } })
             + this._section('Head') + this._select('headId', 'Head', RRCharacterSpecies.heads(), RRCharacterSpecies.headId(this.recipe.head))
             + ['horns','ears','antennae','fangs','beak','tusks','whiskers','alienEyes'].map(key => this._bodyFeature(key)).join('')
@@ -1066,7 +1081,7 @@ class Character3DBuilder {
                 { path: 'hair.hairline', label: 'Receding', natural: [0, 1] },
                 { path: 'hair.highlights', label: 'Highlights', natural: [0, 1] },
                 { path: 'hair.gloss', label: 'Gloss', natural: [0, 1] }
-            ].map(s => this._slider(s)).join('') + this._select('hair.part', 'Part', (H.PARTS || ['center', 'left', 'right', 'none']).map(p => [p, this._cap(p === 'none' ? 'None' : p)]));
+            ].map(s => this._slider(s)).join('') + this._select('hair.part', 'Part¦hair', (H.PARTS || ['center', 'left', 'right', 'none']).map(p => [p, this._cap(p === 'none' ? 'None' : p)]));
         }
         out += this._section('Facial hair') + this._picker('hair.facial.style', 'Style', options(H.FACIAL), 'facial');
         if (h.facial.style !== 'none') {
@@ -1900,6 +1915,14 @@ class Character3DBuilder {
     }
 
     /** NW's Node workers use a different JS realm; WebGL needs views from the page's realm. */
+    /** A part's colors for the view, with its points' own cutout strength (`alphas`) in the fourth place where it has them. */
+    static colorAttribute(part) {
+        if (!part.alphas) return new THREE.BufferAttribute(new Float32Array(part.colors), 3);
+        const n = part.alphas.length, all = new Float32Array(n * 4);
+        for (let i = 0; i < n; i++) { all[i * 4] = part.colors[i * 3]; all[i * 4 + 1] = part.colors[i * 3 + 1]; all[i * 4 + 2] = part.colors[i * 3 + 2]; all[i * 4 + 3] = part.alphas[i]; }
+        return new THREE.BufferAttribute(all, 4);
+    }
+
     _previewArray(value) {
         const types = { Float32Array, Float64Array, Uint32Array, Uint16Array, Uint8Array, Uint8ClampedArray, Int32Array, Int16Array, Int8Array };
         const Type = types[value.constructor.name] || Uint8Array;
@@ -2009,7 +2032,7 @@ class Character3DBuilder {
             g.setAttribute('normal', new THREE.BufferAttribute(this._previewArray(part.normals), 3));
             if (part.uvs) g.setAttribute('uv', new THREE.BufferAttribute(this._previewArray(part.uvs), 2));
             if (part.uvs1) g.setAttribute('uv1', new THREE.BufferAttribute(this._previewArray(part.uvs1), 2));
-            if (part.colors) g.setAttribute('color', new THREE.BufferAttribute(this._previewArray(part.colors), 3));
+            if (part.colors) g.setAttribute('color', Character3DBuilder.colorAttribute(part));
             g.setIndex(new THREE.BufferAttribute(this._previewArray(part.index), 1));
             const mesh = new THREE.Mesh(g, this._thumbnailMaterial(part, result, textureFor, tv.reflections));
             group.add(mesh);
@@ -3548,8 +3571,8 @@ class Character3DBuilder {
             }
             const c = g.getAttribute('color');
             // Shading worked out for the last shape stays until this one's comes: it hardly differs.
-            if (c && part.colors && part.colors.length === c.array.length && (!part.texture || part.keepColors)) {
-                if (!prev || prev.colors !== part.colors) { c.array.set(part.colors); c.needsUpdate = true; }
+            if (c && part.colors && part.colors.length / 3 === c.count && (!part.texture || part.keepColors)) {
+                if (!prev || prev.colors !== part.colors || part.alphas) { c.array.set(part.alphas ? Character3DBuilder.colorAttribute(part).array : part.colors); c.needsUpdate = true; }
             }
             // A reused topology can change from a small fish to a whale. Both
             // BufferGeometry and SkinnedMesh cache bounds independently.
@@ -3624,7 +3647,7 @@ class Character3DBuilder {
                     else {
                         const ca = prev.g.getAttribute('color');
                         if (ca && ca.array.length === part.colors.length) { ca.array.set(part.colors); ca.needsUpdate = true; }
-                        else prev.g.setAttribute('color', new THREE.BufferAttribute(new Float32Array(part.colors), 3));
+                        else prev.g.setAttribute('color', Character3DBuilder.colorAttribute(part));
                     }
                     prev.g.userData.aoAdded = false;
                 }
@@ -3656,7 +3679,7 @@ class Character3DBuilder {
                 if (part.uvs) g.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(part.uvs), 2));
                 // A cloth's tiles (RRCharacterFabric) on their own coordinates, as the saved file's TEXCOORD_1.
                 if (part.uvs1) g.setAttribute('uv1', new THREE.BufferAttribute(new Float32Array(part.uvs1), 2));
-                if (part.colors) g.setAttribute('color', new THREE.BufferAttribute(new Float32Array(part.colors), 3));
+                if (part.colors) g.setAttribute('color', Character3DBuilder.colorAttribute(part));
                 // The strand's direction, for highlights that run along the hair.
                 if (part.tangents && part.tangents.length === part.positions.length) {
                     const t4 = new Float32Array(part.positions.length / 3 * 4);
@@ -3739,15 +3762,16 @@ class Character3DBuilder {
             if (!result || !view || result.shaded) return;
             const apply = ao => {
                 if (this._result !== result || !this._view) return;
-                RRCharacterShading.chestFromBody(result.parts, ao, this.pack);
-                RRCharacterShading.headFromBody(result.parts, ao, this.pack);
+                const person = this.recipe?.plan === 'quadruped' ? null : this.pack;
+                RRCharacterShading.chestFromBody(result.parts, ao, person);
+                RRCharacterShading.headFromBody(result.parts, ao, person);
                 result.parts.forEach((p, k) => { if (p.kind === 'eye' || p.name === 'Eyes') delete ao[k]; });
                 const shaded = RRCharacterShading.applyOcclusion(result.parts, ao);
                 shaded.forEach((part, k) => {
                     result.parts[k] = part;
                     const mesh = view.meshes[k];
                     if (!mesh || !part.colors) return;
-                    mesh.geometry.setAttribute('color', new THREE.BufferAttribute(part.colors, 3));
+                    mesh.geometry.setAttribute('color', part.alphas ? Character3DBuilder.colorAttribute(part) : new THREE.BufferAttribute(part.colors, 3));
                     if (mesh.geometry.userData) mesh.geometry.userData.aoAdded = true;
                     if (!mesh.material.vertexColors) { mesh.material.vertexColors = true; mesh.material.needsUpdate = true; }
                 });
@@ -4597,7 +4621,9 @@ class Character3DBuilder {
                 delete next.animations;
                 delete next.rig;
                 delete next.creature;
+                delete next.shading;
                 if (result.sidecar) Object.assign(next, result.sidecar);
+                if (recipe && recipe.shading && recipe.shading !== 'standard') next.shading = recipe.shading;
                 if (ready) {
                     if (Array.isArray(ready.sidecar.animations)) next.animations = ready.sidecar.animations;
                     if (ready.sidecar.rig) next.rig = ready.sidecar.rig;

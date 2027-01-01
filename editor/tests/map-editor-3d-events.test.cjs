@@ -140,7 +140,7 @@ test('the outline is not cut by what it lies on', () => {
 });
 
 test('the outline leaves with the cursor', () => {
-    assert.match(source, /_onPointerLeave = \(\) => this\.updateHoverCell\(null\)/);
+    assert.match(source, /_onPointerLeave = \(\) => \{\s*this\.updateHoverCell\(null\);/);
     assert.match(source, /addEventListener\('pointerleave', this\._onPointerLeave\)/);
     assert.match(source, /removeEventListener\('pointerleave', this\._onPointerLeave\)/);
 });
@@ -154,7 +154,7 @@ test('the outline is thrown away with the scene', () => {
 test('a hover costs one raycast, not three', () => {
     // Every pointer move over the canvas runs this, and a raycast against the
     // ground meshes is not free.
-    assert.match(source, /const tile = this\.tileAt\(event\.clientX, event\.clientY\);\n\s*this\.updateHover\(event\.clientX, event\.clientY, tile\)/);
+    assert.match(source, /const tile = this\.tileAt\(pending\.x, pending\.y\);\n\s*this\.updateHover\(pending\.x, pending\.y, tile\)/);
     assert.match(methodBody('updateHover'),
         /updateHover\(clientX, clientY, tile = this\.tileAt\(clientX, clientY\)\)/,
         'and it still works when called without one');
@@ -171,7 +171,7 @@ test('dragging an event needs the event tool and an empty hand', () => {
 test('a drag only starts on an event', () => {
     // Starting anywhere else has to keep orbiting, or the camera is lost. A Database vehicle's placement is
     // dragged too: dragEventTo moves its start in the Database (vehicles-starting-position.test.cjs).
-    assert.match(source, /const mesh = this\.eventAt\(event\.clientX, event\.clientY\);\n\s*if \(mesh\) \{\n\s*this\.pointer\.drag = mesh;/);
+    assert.match(source, /const mesh = this\.eventAt\(event\.clientX, event\.clientY[^;]*\);\n\s*if \(mesh\) \{\n\s*this\.pointer\.drag = mesh;/);
     assert.match(source, /!this\.pointer\.paint && !this\.pointer\.propHold && this\.canDragEvents\(\)/,
         'and never while a stroke is being painted or a prop is being held');
 });
@@ -185,10 +185,9 @@ test('undo is captured on the first cell crossed, not on the press', () => {
     assert.match(body, /if \(!this\._eventDragSaved\) \{[\s\S]*?saveState\?\.\(\)/);
 });
 
-test('an event cannot be dragged off the map or onto another', () => {
+test('an event cannot be dragged off the map', () => {
     const body = methodBody('dragEventTo');
     assert.match(body, /tile\.x >= mapData\.width \|\| tile\.y >= mapData\.height/);
-    assert.match(body, /manager\?\.canPlaceEvent && !manager\.canPlaceEvent\(event, tile\.x, tile\.y\)/, 'no other event under its footprint');
     assert.match(body, /tile\.x === event\.x && tile\.y === event\.y/,
         'and moving onto its own cell is not a move');
 });
@@ -320,7 +319,7 @@ test('the keys stand down for typing, dialogs and shortcuts', () => {
     // camera across the map. Nor should typing a name into a field.
     const body = methodBody('acceptsFlyKey');
     assert.match(body, /event\.ctrlKey \|\| event\.altKey \|\| event\.metaKey/);
-    assert.match(body, /tagName === 'INPUT' \|\| target\.tagName === 'TEXTAREA'/);
+    assert.match(body, /UIManager\.isTextEntry\(target\)[\s\S]*if \(isTyping\) return false;/);
     assert.match(body, /modal-overlay/);
     assert.match(body, /!this\.isEnabled\(\)/, 'and they do nothing outside the 3D view');
 });
@@ -435,7 +434,7 @@ test('flying moves; the mouse still turns', () => {
     assert.doesNotMatch(source, /lookAround/);
     assert.doesNotMatch(source, /_lookDelta/);
     // A bare pointer move goes back to being a hover, flying or not.
-    assert.match(source, /if \(!this\.pointer\) \{\s*\n\s*\/\/ One raycast answers both questions\./);
+    assert.match(source, /if \(!this\.pointer\) \{\s*\n\s*\/\/ Coalesce high-rate mouse hover moves to at most one 3D raycast per animation frame\./);
     assert.match(methodBody('orbit'), /this\.view\.yaw -= dx \* 0\.4/, 'and a drag still turns');
 });
 

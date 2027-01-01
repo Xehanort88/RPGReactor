@@ -27,9 +27,24 @@ const imported = () => ({ name: '43_Ground', layer: 'ground', variable: 19, vari
 const owners = () => ({ name: 'Space-01', layer: 'over' });
 
 test('each thing Add makes is a layer the game accepts and draws; a 3D map is offered only what it draws', () => {
-    assert.deepEqual(M.choices(false).map(c => c.key), ['painted', 'fog', 'far', 'overlay', 'solid']);
-    const made = Object.fromEntries(M.choices(false).map(c => [c.key, M.make(c.key, 'Picture')]));
+    assert.deepEqual(M.choices(false).map(c => c.key), ['painted', 'fog', 'far', 'overlay', 'solid', 'video', 'ui', 'filter']);
+    const made = Object.fromEntries(M.choices(false).map(c => [c.key, M.make(c.key, c.key === 'filter' ? 'crt' : c.key === 'video' ? 'rain.webm' : c.key === 'ui' ? 3 : 'Picture')]));
     for (const [key, layer] of Object.entries(made)) {
+        if (key === 'filter') {
+            assert.equal(M.isFilter(layer), true);
+            assert.deepEqual(layer, { kind: 'filter', filter: 'crt', layer: 'over' });
+            continue;
+        }
+        if (key === 'video') {
+            assert.equal(M.isVideo(layer), true);
+            assert.deepEqual(layer, { kind: 'video', movie: 'rain.webm', layer: 'over' });
+            continue;
+        }
+        if (key === 'ui') {
+            assert.equal(M.isUI(layer), true);
+            assert.deepEqual(layer, { kind: 'ui', interfaceId: 3, layer: 'over' });
+            continue;
+        }
         assert.deepEqual(R.write(R.normalize(layer)), layer, `${key} is in the game's stored form`);
         assert.equal(layer.name, 'Picture');
         assert.equal(R.drawn(R.normalize(layer), false), true, `${key} is drawn on a 2D map`);
@@ -45,25 +60,28 @@ test('each thing Add makes is a layer the game accepts and draws; a 3D map is of
     assert.ok(far.follow > 0 && far.follow < 1, 'a far background moves slower than the map');
     assert.deepEqual([far.repeat, fog.repeat], ['x', 'both'], 'a far background starts as a strip that repeats across only; fog repeats both ways');
     assert.deepEqual(made.far, { name: 'Picture', layer: 'back', fit: 'repeat', repeat: 'x', follow: 0.5 });
-    assert.deepEqual(M.choices(true).map(c => c.key), ['fog', 'overlay']);
-    for (const choice of M.choices(true)) assert.equal(R.drawnOn3D(R.normalize(M.make(choice.key, 'Picture'))), true);
+    assert.deepEqual(M.choices(true).map(c => c.key), ['fog', 'overlay', 'video', 'ui', 'filter']);
+    for (const choice of M.choices(true)) {
+        if (choice.key === 'filter' || choice.key === 'video' || choice.key === 'ui') continue;
+        assert.equal(R.drawnOn3D(R.normalize(M.make(choice.key, 'Picture'))), true);
+    }
     for (const choice of M.choices(false)) assert.ok(choice.label && choice.hint, 'every choice says what it makes');
     assert.match(M.choices(false)[0].hint, /parallax mapping/);
 });
 
 test('the settings rows are the ones that apply to the layer', () => {
     const rows = (layer, is3D) => M.rows(layer, is3D).join(' ');
-    assert.equal(rows({ name: 'A', layer: 'ground' }), 'picture depth placement opacity blend shown versions');
+    assert.equal(rows({ name: 'A', layer: 'ground' }), 'picture depth placement position opacity blend shown versions');
     assert.equal(rows({ name: 'A', layer: 'over', fit: 'repeat' }), 'picture depth placement repeats drift follow opacity blend shown versions');
     assert.equal(rows({ name: 'A', layer: 'back', fit: 'repeat', repeat: 'x' }), 'picture depth placement repeats drift follow opacity blend shown versions');
     assert.equal(rows({ name: 'A', layer: 'over', fit: 'fill' }), 'picture depth placement opacity blend shown versions');
-    assert.equal(rows({ name: 'A', layer: 'same' }), 'picture depth placement solid opacity blend shown versions');
-    assert.equal(rows({ name: 'A', layer: 'over', switch: 1 }), 'picture depth placement opacity blend shown fade versions');
-    assert.equal(rows({ name: 'A', layer: 'over', when: { variable: 1, op: '=', value: 2 } }), 'picture depth placement opacity blend shown fade versions');
+    assert.equal(rows({ name: 'A', layer: 'same' }), 'picture depth placement position solid opacity blend shown versions');
+    assert.equal(rows({ name: 'A', layer: 'over', switch: 1 }), 'picture depth placement position opacity blend shown fade versions');
+    assert.equal(rows({ name: 'A', layer: 'over', when: { variable: 1, op: '=', value: 2 } }), 'picture depth placement position opacity blend shown fade versions');
     // A 3D map draws a repeating layer on the screen: how far it follows the map has nothing to say.
     assert.equal(rows({ name: 'A', layer: 'over', fit: 'repeat' }, true), 'picture depth placement repeats drift opacity blend shown versions');
-    // Same as Characters takes a picture locked to the map and nothing else.
-    assert.deepEqual(R.FITS.map(fit => M.fitAllowed('same', fit)), [true, false, false, false]);
+    // Same as Characters takes map-anchored placements (map or place), not screen-space repeat/fill.
+    assert.deepEqual(R.FITS.map(fit => M.fitAllowed('same', fit)), [true, false, false, true]);
     assert.deepEqual(R.FITS.map(fit => M.fitAllowed('over', fit)), [true, true, true, true]);
 });
 
@@ -121,7 +139,7 @@ test('the pictures a variable chooses are rows: each says "When it is N show P",
     assert.equal(plain(M.versionsRest({ name: 'Town', layer: 'ground', variable: 3 })), 'No picture is listed yet: the layer shows its own picture, Town.');
     assert.equal(plain(M.versionsRest(imported())), 'Any other value shows the layer\'s own picture, 43_Ground.');
     // What it is for, in one line, before a variable is chosen: no file name, no rule.
-    assert.equal(M.versionsIntro(), 'For day and night, seasons, or a bridge that breaks. It never hides the layer.');
+    assert.equal(M.versionsIntro(), 'Swap this layer\'s picture based on a variable\'s value (e.g. 1 = Night, 2 = Winter). Any other value keeps the default picture above.');
     // The rows are what the game shows.
     for (const row of M.versionRows(layer)) assert.equal(R.pictureName(R.normalize(layer), row.value), row.name);
     assert.equal(R.pictureName(R.normalize(layer), 4), 'Town');
@@ -884,10 +902,10 @@ test('a placed structure\'s pictures are listed as part of it and never changed,
     assert.equal(manager.commit({ opacity: 100 }), true);
     assert.deepEqual([map.rrImageLayers[1], map.rrImageLayers[3]], [below, over]);
     assert.deepEqual(below, { name: 'Inn-below', layer: 'ground', fit: 'place', at: [3, 4], structure2d: 1 });
-    // A layer placed at a tile offers that placement; any other layer is not offered it.
+    // Every layer offers all placements including Placed at a tile.
     manager.select(manager.session.idOf(town));
     const fits = () => panel().querySelector('[data-focus="placement"]').querySelectorAll('option').map(option => option.value);
-    assert.deepEqual(fits(), ['map', 'repeat', 'fill'], 'no "place" for a layer locked to the map');
+    assert.deepEqual(fits(), ['map', 'repeat', 'fill', 'place'], 'all placements offered');
     map.rrImageLayers = map.rrImageLayers.concat([{ name: 'Sign', layer: 'over', fit: 'place', at: [1, 2] }]);
     manager.select(manager.session.idOf(map.rrImageLayers[4]));
     assert.deepEqual(fits(), ['map', 'repeat', 'fill', 'place'], 'a placed layer of the map\'s own shows its placement');
@@ -1154,7 +1172,7 @@ test('the tiles a Same as Characters picture blocks are marked only while that l
     manager.select(fog);
     assert.deepEqual(marks(), [], 'another layer is in hand');
     manager.select(trees);
-    assert.deepEqual(marks(), [[49, 1, 46, 46]], 'the one tile the picture is solid on');
+    assert.deepEqual(marks(), [[48, 0, 48, 48]], 'the one tile the picture is solid on');
     manager.setHidden(trees, true);
     assert.deepEqual(marks(), []);
     manager.setHidden(trees, false);
@@ -1209,12 +1227,12 @@ test('Add offers a 3D map only what it draws; the picture grid takes the keyboar
         const rows = editor.document.body.querySelectorAll('.rr-image-layer-menu-row');
         return { rows, keys: rows.map(row => row.dataset.choice) };
     };
-    assert.deepEqual(choicesOf(flat).keys, ['painted', 'fog', 'far', 'overlay', 'solid']);
+    assert.deepEqual(choicesOf(flat).keys, ['painted', 'fog', 'far', 'overlay', 'solid', 'video', 'ui', 'filter']);
     flat.manager.close();
     const { manager, document, panel, focused, key } = makeEditor({ width: 200, height: 200 }, { files, is3D: true });
     await manager.open();
     const menu = choicesOf({ manager, document, panel });
-    assert.deepEqual(menu.keys, ['fog', 'overlay']);
+    assert.deepEqual(menu.keys, ['fog', 'overlay', 'video', 'ui', 'filter']);
     const placed = [], place = manager._placeGrid.bind(manager);
     manager._placeGrid = (grid, anchor) => { placed.push(grid.className); return place(grid, anchor); };
     menu.rows[0].click();
@@ -1361,10 +1379,14 @@ test('a number field: one visit or one held arrow is one undo step, an emptied f
     assert.equal(stored().follow, 0.75);
     assert.equal(follow.value, '75');
     assert.equal(session.undoStack.length, 2);
-    // Past its limit: the limit, shown in the field.
+    // High scroll speeds (e.g. 1000, 5000) are accepted without truncating or clamping at 999; past the new limit clamps cleanly.
     const right = field('drift-x');
+    step(right, '1000');
+    assert.deepEqual([stored().drift[0], right.value], [1000, '1000']);
     step(right, '5000');
-    assert.deepEqual([stored().drift[0], right.value], [999, '999']);
+    assert.deepEqual([stored().drift[0], right.value], [5000, '5000']);
+    step(right, '200000');
+    assert.deepEqual([stored().drift[0], right.value], [99999, '99999']);
     right.fire('keyup', { key: 'Enter' });
     assert.equal(session._gesture, null, 'Enter closes the step');
     // Typed, then taken back by the field's own undo before leaving it: no step that undoes nothing stays.
@@ -1400,9 +1422,9 @@ test('Change the picture with a variable in the panel: a variable, rows with a n
     const group = () => panel().querySelector('.rr-image-layer-versions-meta').parentNode.parentNode;
     const texts = selector => group().querySelectorAll(selector).map(el => plain(el.textContent));
     // Off: its name, what it is for in one line, and the variable field at None. No rows, no Add, nothing about file names.
-    assert.equal(group().querySelector('.lit-group-title').children[0].textContent, 'Change the picture with a variable');
+    assert.equal(group().querySelector('.lit-group-title').children[0].textContent, 'Swap Picture by Variable');
     assert.equal(panel().querySelector('.rr-image-layer-versions-meta').textContent, 'Off');
-    assert.deepEqual(texts('.lit-note'), ['For day and night, seasons, or a bridge that breaks. It never hides the layer.']);
+    assert.deepEqual(texts('.lit-note'), ['Swap this layer\'s picture based on a variable\'s value (e.g. 1 = Night, 2 = Winter). Any other value keeps the default picture above.']);
     assert.equal(field('versions').querySelector('.rr-image-layer-reference-label').textContent, 'None');
     assert.deepEqual([field('version-add'), group().querySelector('.rr-image-layer-version')], [null, null]);
     // A variable chosen with the editor's own window: the field names it, Add appears, and the panel says what is shown meanwhile.
@@ -1829,7 +1851,7 @@ test('what stops the tool is said in the editor\'s own dialog: no runtime file, 
     const ensure = manager.ensureRuntime;
     manager.ensureRuntime = async () => false;
     assert.equal(await manager.open(), false);
-    assert.deepEqual(said, [['menu.imageLayers', 'Image Layers needs the runtime file reactor_image_layers.js.']]);
+    assert.deepEqual(said, [['menu.imageLayers', 'Screen Layers needs the runtime file reactor_image_layers.js.']]);
     assert.deepEqual([manager.panel, claimed], [null, []], 'the map stays with the tool that had it');
     manager.ensureRuntime = ensure;
     await manager.open();
@@ -1940,4 +1962,100 @@ test('the panel names a picture whole: in the list, on the tile and in the card\
     assert.equal(panel().querySelector('.rr-image-layer-settings'), settings, 'the card was not drawn again');
     assert.equal(document.body.querySelectorAll('.rr-image-layer-menu').length, 1);
     manager.close();
+});
+
+test('audit regressions: Repeating updates PIXI 8 TextureStyle, Position offsets map/same layers, blocked-tile toggle, and 3D fix button', async () => {
+    const map = { width: 10, height: 8, rrImageLayers: [{ name: 'Clouds', layer: 'ground', fit: 'map' }] };
+    const { manager, tm, panel } = makeEditor(map, { files: ['Clouds'] });
+    await manager.open();
+
+    // 1) Switching cached texture to Repeating calls style.update() so WebGL switches from CLAMP_TO_EDGE to REPEAT
+    let updates = 0;
+    const origLoad = global.PIXI.Assets.load;
+    const cachedTex = { width: 64, height: 64, source: { width: 64, height: 64, style: { scaleMode: 'linear', addressMode: 'clamp-to-edge', update() { updates++; } } } };
+    global.PIXI.Assets.load = async () => cachedTex;
+    try {
+        await manager.drawFlat(tm);
+        const beforeRepeat = updates;
+        manager.commit({ fit: 'repeat' });
+        await manager.drawFlat(tm);
+        assert.equal(cachedTex.source.style.addressMode, 'repeat');
+        assert.ok(updates > beforeRepeat, 'style.update() called when switching cached texture to repeat');
+        const beforeClamp = updates;
+        manager.commit({ fit: 'map' });
+        await manager.drawFlat(tm);
+        assert.equal(cachedTex.source.style.addressMode, 'clamp-to-edge');
+        assert.ok(updates > beforeClamp, 'style.update() called when switching back to clamp-to-edge');
+    } finally {
+        global.PIXI.Assets.load = origLoad;
+    }
+
+    // 2) Position (X, Y tiles) moves a map-locked layer and shifts Same as Characters blocked tiles
+    manager.commit({ at: [2, 3] });
+    await manager.drawFlat(tm);
+    const groundNode = tm.layers.imageGround.children[0];
+    assert.deepEqual([groundNode.position.x, groundNode.position.y], [96, 144]);
+
+    const samples = R.SOLID.samples, alpha = new Uint8Array(map.width * samples * map.height * samples);
+    for (let y = 0; y < samples; y++) for (let x = 0; x < samples; x++) alpha[y * map.width * samples + x] = 255;
+    manager._grids.set(manager._gridKey('Clouds', tm), R.solidTiles(alpha, map.width, map.height));
+    manager.commit({ layer: 'same', at: [2, 1] });
+    await manager.drawFlat(tm);
+    const marks = () => tm.layers.imageMarks.children.flatMap(node => node.rects);
+    assert.deepEqual(marks(), [[96, 48, 48, 48]], 'blocked tile shifts by layer Position (at)');
+
+    // 3) Show blocked tiles (editor only) toggle hides/shows blocked tile overlay
+    const toggle = panel().querySelector('[data-focus="show-blocked"]');
+    assert.ok(toggle && toggle.checked === true);
+    toggle.checked = false; toggle.fire('change');
+    assert.deepEqual(marks(), [], 'blocked marks hidden when toggled off');
+    toggle.checked = true; toggle.fire('change');
+    assert.deepEqual(marks(), [[96, 48, 48, 48]], 'blocked marks restored when toggled on');
+
+    // 4) In 3D view on a non-3D layer, 1-click "Make visible in 3D" switches to over + fill
+    manager.view3DSurface = () => ({ id: 'map-3d-input', parentElement: null });
+    manager.render();
+    const fixBtn = panel().querySelector('[data-focus="fix-3d"]');
+    assert.ok(fixBtn, 'Make visible in 3D button shown in 3D view');
+    fixBtn.click();
+    assert.deepEqual([map.rrImageLayers[0].layer, map.rrImageLayers[0].fit], ['over', 'fill']);
+    manager.close();
+});
+
+test('high scroll speeds (1000+ px/s) work without clamping, inputs stay untruncated, and 2D animation wakes scheduler', async () => {
+    const map = { width: 20, height: 15, rrImageLayers: [{ name: 'Wind', layer: 'over', fit: 'repeat', drift: [1000, -2500] }] };
+    const { manager, tm, panel } = makeEditor(map, { files: ['Wind'] });
+    const animStates = [];
+    tm.app.setAnimating = (key, active) => animStates.push([key, active]);
+    await manager.open();
+
+    const dx = panel().querySelector('[data-focus="drift-x"]');
+    const dy = panel().querySelector('[data-focus="drift-y"]');
+    assert.equal(dx.value, '1000');
+    assert.equal(dy.value, '-2500');
+    assert.equal(dx.max, '99999');
+    assert.equal(dx.min, '-99999');
+    assert.ok(dx.parentNode.classList.contains('rr-image-layer-axis'), 'each scroll speed axis sits in its own full-flex cell');
+    assert.ok(animStates.some(([k, on]) => k === 'imageLayers' && on === true), '2D drift registers active animation with MapRenderScheduler');
+
+    // Verify _placeRepeat advances proportionally at 1000 px/s and -2500 px/s
+    const node = new global.PIXI.TilingSprite({ texture: { width: 1000, height: 1000 }, width: 960, height: 720 });
+    const record = R.normalize(map.rrImageLayers[0]);
+    manager.clock = 0;
+    manager._placeRepeat(tm, node, record, { width: 1000, height: 1000 }, { width: 960, height: 720 }, false);
+    const startX = node.tilePosition.x, startY = node.tilePosition.y;
+    manager.clock = 0.25;
+    manager._placeRepeat(tm, node, record, { width: 1000, height: 1000 }, { width: 960, height: 720 }, false);
+    // 1000 px/s * 0.25s = 250px right; -2500 px/s * 0.25s = -625px (up)
+    const diffX = ((node.tilePosition.x - startX) % 1000 + 1000) % 1000;
+    const diffY = ((node.tilePosition.y - startY) % 1000 + 1000) % 1000;
+    assert.equal(diffX, 250);
+    assert.equal(diffY, 375, '-625 mod 1000 = 375');
+
+    // Closing releases scheduler animation state cleanly
+    manager.close();
+    assert.deepEqual(animStates[animStates.length - 1], ['imageLayers', false]);
+    const css = read('css/styles.css');
+    assert.match(css, /\.rr-image-layer-axis > \.rr-number-stepper/);
+    assert.match(css, /\.rr-image-layer-menu-label \{[^}]*border-inline-start: 3px solid var\(--color-accent\)[^}]*text-transform: capitalize/);
 });

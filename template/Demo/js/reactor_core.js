@@ -1303,6 +1303,38 @@ Graphics._frameChanged = function(updates) {
     return !now || last.stage !== this._app.stage || now.groups !== last.groups || now.pending !== last.pending;
 };
 
+/**
+ * Whether the stage, drawn now, would give the picture it gave last: nothing queued since (`_frameChanged`), and
+ * nothing in it that only settles what it shows while it is drawn: a tiling sprite whose origin moved, a window's
+ * pulsing cursor, a filter that moves by itself, a plugin's own drawing.
+ */
+Graphics._stageStill = function() {
+    if (this._frameChanged(0)) return false;
+    const root = this._app.stage.renderGroup;
+    return !!root && !this._drawsAnew(root);
+};
+
+Graphics._drawsAnew = function(group) {
+    const drawn = group._onRenderContainers;
+    if (drawn) for (let i = 0; i < drawn.length; i++) {
+        const item = drawn[i];
+        if (item.globalDisplayStatus < 7) continue;
+        if (typeof TilingSprite !== "undefined" && item instanceof TilingSprite) {
+            if (item.tilePosition.x !== Math.round(-item.origin.x) || item.tilePosition.y !== Math.round(-item.origin.y)) return true;
+        } else if (typeof Window !== "undefined" && item._windowskin !== undefined && item instanceof Window) {
+            if (item.active && item._cursorRect && item._cursorRect.width > 0 && item.openness > 0) return true;
+        } else if (!(typeof Tilemap !== "undefined" && item instanceof Tilemap) && !item._rrBigWatch) return true;
+    }
+    const steps = group.instructionSet && group.instructionSet.instructions, count = steps ? group.instructionSet.instructionSize : 0;
+    for (let i = 0; i < count; i++) {
+        const filters = steps[i].renderPipeId === "filter" && steps[i].filterEffect && steps[i].filterEffect.filters;
+        if (filters) for (const filter of filters) if (!(filter instanceof ColorFilter) && filter.enabled !== false) return true;
+    }
+    const children = group.renderGroupChildren;
+    if (children) for (let i = 0; i < children.length; i++) if (this._drawsAnew(children[i])) return true;
+    return false;
+};
+
 /** What the composite just drawn left behind, for the next refresh to compare with. */
 Graphics._noteComposite = function() {
     const last = this._lastComposite || (this._lastComposite = { textures: 0, stage: null, groups: 0, pending: 0 });
@@ -1350,7 +1382,9 @@ Graphics.FramePacing = {
     _display: new Float64Array(2), _camera: new Float64Array(8), _cameraValid: false,
     _poses: [], _poseRoots: [], _poseEnds: [], _poseMoved: [], _posePrev: new Float64Array(2560), _poseLive: new Float64Array(2560), _poseCache: new WeakMap(), _poseApplied: false, _poseTick: -1, _poseSpan: 1,
     _applied: false, _objects: [], _objectCount: 0, _sprites: [], _spriteCount: 0, _spriteAt: new Float64Array(64),
+    _anims: [], _animTargets: [], _animCount: 0, _animAt: new Float64Array(64),
     _posed: [], _posedAt: new Float64Array(128), _posedCount: 0, _posedTick: -1, _posedSet: null,
+    _posedAnims: [], _posedAnimTargets: [], _posedAnimAt: new Float64Array(64), _posedAnimCount: 0,
     _cameraSaved: new Float64Array(8), _cameraObject: null, _origin: null,
 
     /** Frames per update at the frames' own interval; 0 until it is known. */
@@ -1428,6 +1462,13 @@ Graphics.FramePacing = {
         if (spriteset._reactor3dPending) return null;
         return spriteset;
     },
+    /** Drop the previous-tick interpolation snapshot so a teleport or tunnel/opening angle cut renders cleanly on the new pose. */
+    cut() {
+        this._cameraValid = false;
+        this._capturedAt = -1;
+        this._prevCount = 0;
+        this._poseTick = -1;
+    },
     /** A border crossing without a break is under way (Reactor3D.Neighbors). */
     crossing() {
         return typeof Reactor3D !== "undefined" && !!(Reactor3D.Neighbors && Reactor3D.Neighbors.crossing);
@@ -1447,7 +1488,7 @@ Graphics.FramePacing = {
         if (!allowed) {
             this._poses.length = 0; this._poseRoots.length = 0; this._chars.length = 0;
             this._prevCount = 0; this._capturedAt = -1; this._cameraValid = false; this._poseTick = -1;
-            this._posedTick = -1; this._posedSet = null;
+            this._posedTick = -1; this._posedSet = null; this._posedAnimCount = 0;
         }
         if (this._active) {
             this._index++;
@@ -1472,7 +1513,8 @@ Graphics.FramePacing = {
     },
     /** How far between the update before last and the last this frame stands: 1 at the last. */
     alpha() {
-        if (this._capturedAt !== Graphics.frameCount - 1) return 1;
+        const fc = Graphics.frameCount;
+        if (this._capturedAt !== fc - 1) return 1;
         // An update is made a tenth of a tick early (SceneManager.determineRepeatNumber). The picture is drawn when
         // the frame's own work is done, not when the frame began: on a frame carrying an update that is 3 to 4 ms
         // later, and a picture timed for the frame's start showed a fast camera turn 0.6 degrees behind, then
@@ -1482,7 +1524,18 @@ Graphics.FramePacing = {
         const at = phase <= 0 ? 0 : phase >= 1 ? 1 : phase;
         // Eased from the updates' own moment (1) to the paced one over EASE_FRAMES, and back.
         const ease = this._ease / this.EASE_FRAMES;
-        return 1 - ease * (1 - at);
+        let a = 1 - ease * (1 - at);
+        // Keep interpolation strictly monotonic within the same logic tick: if the refresh carrying the 60 Hz
+        // update had larger `late` than a subsequent spare refresh, never step backward to a smaller alpha!
+        if (this._alphaFrame !== fc) {
+            this._alphaFrame = fc;
+            this._alphaFloor = a;
+        } else if (a < this._alphaFloor) {
+            a = this._alphaFloor;
+        } else {
+            this._alphaFloor = a;
+        }
+        return a;
     },
     /**
      * `alpha` for a scene the pacing does not draw itself (a battle room, which keeps its own places before each
@@ -1490,10 +1543,20 @@ Graphics.FramePacing = {
      * 0 (the updates' own moment) to 1 (the paced one).
      */
     alphaNow(ease) {
+        const fc = Graphics.frameCount;
         const late = Graphics.REAL_CLOCK && this._frameStart > 0 ? Math.max(0, performance.now() - this._frameStart) * 0.06 : 0;
         const phase = (SceneManager._elapsedTime || 0) + 0.1 + late;
         const at = phase <= 0 ? 0 : phase >= 1 ? 1 : phase;
-        return 1 - Math.max(0, Math.min(1, ease)) * (1 - at);
+        let a = 1 - Math.max(0, Math.min(1, ease)) * (1 - at);
+        if (this._alphaNowFrame !== fc) {
+            this._alphaNowFrame = fc;
+            this._alphaNowFloor = a;
+        } else if (a < this._alphaNowFloor) {
+            a = this._alphaNowFloor;
+        } else {
+            this._alphaNowFloor = a;
+        }
+        return a;
     },
     /** The characters the engine places, in a list kept between updates. */
     gather() {
@@ -1505,9 +1568,14 @@ Graphics.FramePacing = {
             if (followers) for (let i = 0; i < followers.length; i++) if (followers[i]) list[n++] = followers[i];
         }
         if (typeof $gameMap !== "undefined" && $gameMap) {
-            // The map's own list of its events (the props' ids start at 10000: the raw array is mostly holes).
-            const events = typeof $gameMap.events === "function" ? $gameMap.events() : $gameMap._events || [];
-            for (let i = 0; i < events.length; i++) if (events[i]) list[n++] = events[i];
+            // Use authored events only (skips hundreds of static synthetic 3D props with id >= PROP_EVENT_BASE in O(1)!)
+            const events = typeof $gameMap._authoredEventsList === "function" ? $gameMap._authoredEventsList()
+                : (typeof $gameMap.events === "function" ? $gameMap.events() : $gameMap._events || []);
+            for (let i = 0; i < events.length; i++) {
+                const ev = events[i];
+                if (!ev) continue;
+                list[n++] = ev;
+            }
             const vehicles = $gameMap._vehicles;
             if (vehicles) for (let i = 0; i < vehicles.length; i++) if (vehicles[i]) list[n++] = vehicles[i];
         }
@@ -1521,28 +1589,37 @@ Graphics.FramePacing = {
         const n = this.gather();
         if (this._prev.length < n * 4) this._prev = new Float64Array(n * 8);
         const prev = this._prev, list = this._chars;
+        const map = this._charIndex || (this._charIndex = new Map());
+        map.clear();
         for (let i = 0; i < n; i++) {
             const c = list[i], k = i * 4;
+            map.set(c, i);
             prev[k] = c._realX; prev[k + 1] = c._realY;
             prev[k + 2] = c._jumpCount || 0; prev[k + 3] = c._reactorAir || 0;
         }
         this._prevCount = n;
         if (typeof $gameMap !== "undefined" && $gameMap) { this._display[0] = $gameMap._displayX; this._display[1] = $gameMap._displayY; }
-        const camera = this.camera();
+        const spriteset = this.spriteset();
+        const state = spriteset && spriteset._reactor3d;
+        const viewport = state && state.viewport;
+        const camera = viewport && viewport.camera ? viewport.camera() : null;
         this._cameraValid = !!camera;
         if (camera) {
             const c = this._camera, p = camera.position, q = camera.quaternion;
-            c[0] = p.x; c[1] = p.y; c[2] = p.z; c[3] = q.x; c[4] = q.y; c[5] = q.z; c[6] = q.w;
+            c[0] = p.x; c[1] = p.y; c[2] = p.z;
+            c[3] = q._x !== undefined ? q._x : q.x; c[4] = q._y !== undefined ? q._y : q.y;
+            c[5] = q._z !== undefined ? q._z : q.z; c[6] = q._w !== undefined ? q._w : q.w;
             c[7] = Number.isFinite(camera.fov) ? camera.fov : 0;
         }
         // Earlier catch-up updates skip model sync, so the preceding pose may span multiple ticks.
         this._poseSpan = this._poseTick < 0 ? 1 : Math.max(1, Graphics.frameCount + 1 - this._poseTick);
-        this.capturePoses();
+        this._captureSpriteset = spriteset;
+        try { this.capturePoses(); } finally { this._captureSpriteset = null; }
         this._capturedAt = Graphics.frameCount;
     },
     /** Model roots and articulated parts before the update; cached lists avoid a scene traversal per refresh. */
     capturePoses() {
-        const models = this.spriteset()?._reactor3d?.scene?._modelInstances;
+        const models = (this._captureSpriteset || this.spriteset())?._reactor3d?.scene?._modelInstances;
         const poses = this._poses, roots = this._poseRoots;
         let count = 0, rootCount = 0;
         if (models) for (const holder of models.values()) {
@@ -1551,39 +1628,65 @@ Graphics.FramePacing = {
             // A body out of view or small on screen (Reactor3D.animationDue) shows the update's own pose and place:
             // blending each of its bones, and walking them twice a draw, was most of a crowd's presentation cost
             // (62 players online, 2.5 to 4 ms a frame), for a figure under a twentieth of the view's height.
-            // A body whose matrices are held (still, its pose settled: a sleeper) has nothing to blend either.
-            if (holder.blendPose === false || holder.matricesHeld) continue;
+            // A body whose matrices are held (still, its pose settled: a sleeper) or a static prop with no
+            // active animation mixer or procedural rules has nothing to blend between logic ticks.
+            // Note: when `skipIdleBlend` is set (idle/walk step boundary), skip bone blending but STILL capture
+            // the character's root transform so walking position never snaps ahead/back relative to the camera!
+            if (holder.blendPose === false || holder.matricesHeld || root.__rrCullHide) continue;
+            if (holder.stillNow && !holder.mixer && (!holder.rules || !holder.rules.length)) continue;
             roots[rootCount] = root;
-            let nodes = this._poseCache.get(root);
-            if (!nodes || nodes._childCount !== root.children?.length) {
-                nodes = [];
-                nodes._childCount = root.children?.length;
-                // A parked model can thaw without changing its children. Keep
-                // its root in the cache and check the live flag at draw time.
-                const take = node => { if (node.position) nodes.push(node); };
-                if (root.traverse) root.traverse(take); else take(root);
-                this._poseCache.set(root, nodes);
-            }
-            for (const node of nodes) {
-                if (this._posePrev.length < (count + 1) * 10) {
-                    const size = Math.max(this._posePrev.length * 2, (count + 1) * 10);
-                    const prev = new Float64Array(size); prev.set(this._posePrev); this._posePrev = prev;
-                    this._poseLive = new Float64Array(size);
+            let nodes;
+            if (holder.skipIdleBlend) {
+                const rc = this._rootOnlyCache || (this._rootOnlyCache = new WeakMap());
+                nodes = rc.get(root);
+                if (!nodes) { nodes = [root]; rc.set(root, nodes); }
+            } else {
+                nodes = this._poseCache.get(root);
+                if (!nodes || nodes._childCount !== root.children?.length) {
+                    nodes = [];
+                    nodes._childCount = root.children?.length;
+                    // A parked model can thaw without changing its children. Keep its root in the cache and check
+                    // the live flag at draw time; skip non-root frozen/still-parts/static-wrapper nodes that swapPoses never blends.
+                    const take = node => {
+                        if (!node.position) return;
+                        if (node !== root) {
+                            if (node.matrixAutoUpdate === false || (node.userData && node.userData.rrStillParts)) return;
+                            if (!node.isBone && node.name !== "anim-root" && !(node.userData && ((node.userData.parts && node.userData.parts.length) || node.userData.__rrPivotLocal))) return;
+                        }
+                        nodes.push(node);
+                    };
+                    if (root.traverse) root.traverse(take); else take(root);
+                    this._poseCache.set(root, nodes);
                 }
-                poses[count] = node;
-                this.readPose(node, this._posePrev, count++ * 10);
+            }
+            const nn = nodes.length;
+            if (this._posePrev.length < (count + nn) * 10) {
+                const size = Math.max(this._posePrev.length * 2, (count + nn) * 10);
+                const prev = new Float64Array(size); prev.set(this._posePrev); this._posePrev = prev;
+                this._poseLive = new Float64Array(size);
+            }
+            const prev = this._posePrev;
+            for (let ni = 0; ni < nn; ni++) {
+                const node = nodes[ni], p = node.position, q = node.quaternion, s = node.scale;
+                const k = count * 10;
+                poses[count++] = node;
+                prev[k] = p.x; prev[k + 1] = p.y; prev[k + 2] = p.z;
+                if (q) {
+                    prev[k + 3] = q._x !== undefined ? q._x : q.x;
+                    prev[k + 4] = q._y !== undefined ? q._y : q.y;
+                    prev[k + 5] = q._z !== undefined ? q._z : q.z;
+                    prev[k + 6] = q._w !== undefined ? q._w : q.w;
+                } else {
+                    prev[k + 3] = 0; prev[k + 4] = 0; prev[k + 5] = 0; prev[k + 6] = 1;
+                }
+                if (s) { prev[k + 7] = s.x; prev[k + 8] = s.y; prev[k + 9] = s.z; }
+                else { prev[k + 7] = 1; prev[k + 8] = 1; prev[k + 9] = 1; }
+                const ud = node.userData;
+                if (ud && ud.__rrSpinRad !== undefined) ud.__rrSpinPrevRad = ud.__rrSpinRad;
             }
             this._poseEnds[rootCount++] = count;
         }
         poses.length = count; roots.length = rootCount; this._poseEnds.length = rootCount;
-    },
-    readPose(node, into, k) {
-        const p = node.position, q = node.quaternion, s = node.scale;
-        into[k] = p.x; into[k + 1] = p.y; into[k + 2] = p.z;
-        if (q) { into[k + 3] = q.x; into[k + 4] = q.y; into[k + 5] = q.z; into[k + 6] = q.w; }
-        else { into[k + 3] = 0; into[k + 4] = 0; into[k + 5] = 0; into[k + 6] = 1; }
-        if (s) { into[k + 7] = s.x; into[k + 8] = s.y; into[k + 9] = s.z; }
-        else { into[k + 7] = 1; into[k + 8] = 1; into[k + 9] = 1; }
     },
     /** Whether the draw under way shows a model at a place between two updates (swapPoses moved one). */
     movedNow() {
@@ -1606,30 +1709,96 @@ Graphics.FramePacing = {
                 while (root < ends.length - 1 && i >= ends[root]) root++;
                 const p = node.position, q = node.quaternion, s = node.scale;
                 const px = p.x, py = p.y, pz = p.z;
-                const qx = q ? q.x : 0, qy = q ? q.y : 0, qz = q ? q.z : 0, qw = q ? q.w : 1;
+                const qx = q ? (q._x !== undefined ? q._x : q.x) : 0;
+                const qy = q ? (q._y !== undefined ? q._y : q.y) : 0;
+                const qz = q ? (q._z !== undefined ? q._z : q.z) : 0;
+                const qw = q ? (q._w !== undefined ? q._w : q.w) : 1;
                 const sx = s ? s.x : 1, sy = s ? s.y : 1, sz = s ? s.z : 1;
-                // A part the update left where it was has nothing to blend, and its model's matrices stand.
-                if (px === prev[k] && py === prev[k + 1] && pz === prev[k + 2]
-                    && qx === prev[k + 3] && qy === prev[k + 4] && qz === prev[k + 5] && qw === prev[k + 6]
-                    && sx === prev[k + 7] && sy === prev[k + 8] && sz === prev[k + 9]) continue;
+                // A part the update left virtually unchanged (< 1e-4 pos/scale, < 4e-4 quat) has nothing perceptible
+                // to sub-frame blend, avoiding redundant updateMatrixWorld + skeleton.update() + boneTexture uploads!
+                const dpx = px - prev[k], dpy = py - prev[k + 1], dpz = pz - prev[k + 2];
+                const dqx = qx - prev[k + 3], dqy = qy - prev[k + 4], dqz = qz - prev[k + 5], dqw = qw - prev[k + 6];
+                const dsx = sx - prev[k + 7], dsy = sy - prev[k + 8], dsz = sz - prev[k + 9];
+                if (dpx > -1e-4 && dpx < 1e-4 && dpy > -1e-4 && dpy < 1e-4 && dpz > -1e-4 && dpz < 1e-4
+                    && dqx > -4e-4 && dqx < 4e-4 && dqy > -4e-4 && dqy < 4e-4 && dqz > -4e-4 && dqz < 4e-4 && dqw > -4e-4 && dqw < 4e-4
+                    && dsx > -1e-4 && dsx < 1e-4 && dsy > -1e-4 && dsy < 1e-4 && dsz > -1e-4 && dsz < 1e-4) continue;
                 moved[root] = true;
                 if (node.matrixAutoUpdate === false) continue;
-                if (Math.abs(px - prev[k]) > jump || Math.abs(py - prev[k + 1]) > jump || Math.abs(pz - prev[k + 2]) > jump) continue;
+                const ud = node.userData;
+                const piv = ud && ud.__rrPivotLocal;
+                let axPrevX = 0, axPrevY = 0, axPrevZ = 0, axLiveX = 0, axLiveY = 0, axLiveZ = 0;
+                if (piv) {
+                    // Rotate pivot by prevQ and liveQ to find the axle in parent space:
+                    // pivot-turned wheels/rotors orbit their mesh origin, so chordal position lerp wobbles off-axle.
+                    const vpx = piv[0], vpy = piv[1], vpz = piv[2];
+                    const p0x = prev[k + 3], p0y = prev[k + 4], p0z = prev[k + 5], p0w = prev[k + 6];
+                    const t0x = 2 * (p0y * vpz - p0z * vpy), t0y = 2 * (p0z * vpx - p0x * vpz), t0z = 2 * (p0x * vpy - p0y * vpx);
+                    axPrevX = prev[k] + vpx + p0w * t0x + (p0y * t0z - p0z * t0y);
+                    axPrevY = prev[k + 1] + vpy + p0w * t0y + (p0z * t0x - p0x * t0z);
+                    axPrevZ = prev[k + 2] + vpz + p0w * t0z + (p0x * t0y - p0y * t0x);
+                    const t1x = 2 * (qy * vpz - qz * vpy), t1y = 2 * (qz * vpx - qx * vpz), t1z = 2 * (qx * vpy - qy * vpx);
+                    axLiveX = px + vpx + qw * t1x + (qy * t1z - qz * t1y);
+                    axLiveY = py + vpy + qw * t1y + (qz * t1x - qx * t1z);
+                    axLiveZ = pz + vpz + qw * t1z + (qx * t1y - qy * t1x);
+                    if (Math.abs(axLiveX - axPrevX) > jump || Math.abs(axLiveY - axPrevY) > jump || Math.abs(axLiveZ - axPrevZ) > jump) continue;
+                } else if (Math.abs(px - prev[k]) > jump || Math.abs(py - prev[k + 1]) > jump || Math.abs(pz - prev[k + 2]) > jump) continue;
                 live[k] = px; live[k + 1] = py; live[k + 2] = pz;
                 live[k + 3] = qx; live[k + 4] = qy; live[k + 5] = qz; live[k + 6] = qw;
                 live[k + 7] = sx; live[k + 8] = sy; live[k + 9] = sz;
                 changed.push(i);
-                p.set(prev[k] + (px - prev[k]) * alpha, prev[k + 1] + (py - prev[k + 1]) * alpha, prev[k + 2] + (pz - prev[k + 2]) * alpha);
+                let iqx = qx, iqy = qy, iqz = qz, iqw = qw;
                 if (q) {
-                    const sign = prev[k + 3] * qx + prev[k + 4] * qy + prev[k + 5] * qz + prev[k + 6] * qw < 0 ? -1 : 1;
-                    const x = prev[k + 3] * sign + (qx - prev[k + 3] * sign) * alpha;
-                    const y = prev[k + 4] * sign + (qy - prev[k + 4] * sign) * alpha;
-                    const z = prev[k + 5] * sign + (qz - prev[k + 5] * sign) * alpha;
-                    const w = prev[k + 6] * sign + (qw - prev[k + 6] * sign) * alpha;
-                    const inv = 1 / (Math.hypot(x, y, z, w) || 1);
-                    q.set(x * inv, y * inv, z * inv, w * inv);
+                    const p0x = prev[k + 3], p0y = prev[k + 4], p0z = prev[k + 5], p0w = prev[k + 6];
+                    let dot = p0x * qx + p0y * qy + p0z * qz + p0w * qw;
+                    // For high-speed spinning parts (wheels/rotors) that rotate past 180 deg in a catch-up tick,
+                    // match the hemisphere sign to the true unwrapped spin delta instead of flipping backward.
+                    let sign = dot < 0 ? -1 : 1;
+                    if (ud && ud.__rrSpinRad !== undefined && ud.__rrSpinPrevRad !== undefined) {
+                        const dRad = ud.__rrSpinRad - ud.__rrSpinPrevRad;
+                        const absD = Math.abs(dRad);
+                        if (absD > 2.8 && absD < 6.0) {
+                            const wantNeg = Math.cos(dRad * 0.5) < 0;
+                            if ((dot < 0) !== wantNeg) sign = -1; else sign = 1;
+                        }
+                    }
+                    const s0x = p0x * sign, s0y = p0y * sign, s0z = p0z * sign, s0w = p0w * sign;
+                    const adjDot = dot * sign;
+                    if (Math.abs(adjDot) < 0.992) {
+                        // Exact SLERP for large rotations (spinning tires/rotors) so angular velocity is 100% uniform.
+                        const clamped = adjDot < -1 ? -1 : adjDot > 1 ? 1 : adjDot;
+                        const theta = Math.acos(clamped);
+                        const sinT = Math.sin(theta);
+                        if (sinT > 1e-5) {
+                            const w0 = Math.sin((1 - alpha) * theta) / sinT;
+                            const w1 = Math.sin(alpha * theta) / sinT;
+                            iqx = s0x * w0 + qx * w1; iqy = s0y * w0 + qy * w1; iqz = s0z * w0 + qz * w1; iqw = s0w * w0 + qw * w1;
+                        } else {
+                            iqx = s0x + (qx - s0x) * alpha; iqy = s0y + (qy - s0y) * alpha; iqz = s0z + (qz - s0z) * alpha; iqw = s0w + (qw - s0w) * alpha;
+                        }
+                    } else {
+                        iqx = s0x + (qx - s0x) * alpha; iqy = s0y + (qy - s0y) * alpha; iqz = s0z + (qz - s0z) * alpha; iqw = s0w + (qw - s0w) * alpha;
+                    }
+                    const inv = 1 / (Math.hypot(iqx, iqy, iqz, iqw) || 1);
+                    iqx *= inv; iqy *= inv; iqz *= inv; iqw *= inv;
+                    q.set(iqx, iqy, iqz, iqw);
+                }
+                if (piv) {
+                    // Exact arc position around the interpolated axle: zero off-axle wobble on intermediate refreshes.
+                    const vpx = piv[0], vpy = piv[1], vpz = piv[2];
+                    const tx = 2 * (iqy * vpz - iqz * vpy), ty = 2 * (iqz * vpx - iqx * vpz), tz = 2 * (iqx * vpy - iqy * vpx);
+                    const rx = vpx + iqw * tx + (iqy * tz - iqz * ty);
+                    const ry = vpy + iqw * ty + (iqz * tx - iqx * tz);
+                    const rz = vpz + iqw * tz + (iqx * ty - iqy * tx);
+                    p.set(
+                        axPrevX + (axLiveX - axPrevX) * alpha - rx,
+                        axPrevY + (axLiveY - axPrevY) * alpha - ry,
+                        axPrevZ + (axLiveZ - axPrevZ) * alpha - rz
+                    );
+                } else {
+                    p.set(prev[k] + (px - prev[k]) * alpha, prev[k + 1] + (py - prev[k + 1]) * alpha, prev[k + 2] + (pz - prev[k + 2]) * alpha);
                 }
                 if (s) s.set(prev[k + 7] + (sx - prev[k + 7]) * alpha, prev[k + 8] + (sy - prev[k + 8]) * alpha, prev[k + 9] + (sz - prev[k + 9]) * alpha);
+                node.matrixWorldNeedsUpdate = true;
             }
         } else {
             for (let c = 0, cn = changed.length; c < cn; c++) {
@@ -1637,15 +1806,55 @@ Graphics.FramePacing = {
                 node.position.set(live[k], live[k + 1], live[k + 2]);
                 if (node.quaternion) node.quaternion.set(live[k + 3], live[k + 4], live[k + 5], live[k + 6]);
                 if (node.scale) node.scale.set(live[k + 7], live[k + 8], live[k + 9]);
+                node.matrixWorldNeedsUpdate = true;
             }
             changed.length = 0;
         }
         this._poseApplied = into;
-        // The viewport caches the rest of the scene's matrices by logic tick.
-        // Publish these intermediate transforms on every draw, including bones.
-        // Only the models that moved: a crowd standing still was every bone's matrices twice a draw.
+        // Publish intermediate transforms ONLY on `into` (before draw): on restore (`!into`), nothing reads
+        // matrixWorld before either the next intermediate swapPoses(alpha2, true) or the next 60 Hz logic tick
+        // (beforeUpdate reads only local TRS, followed by syncCharacterModels) -> cuts swapPoses matrix work in HALF!
+        // Also track exact per-root movement (`root.__rrFpMoved`) and global `_anyPoseMoved` so stationary
+        // characters and SkeletonUpdates skip intermediate 144 Hz work in O(1) even while another actor moves!
         const roots = this._poseRoots;
-        for (let r = 0; r < roots.length; r++) if (moved[r]) roots[r].updateMatrixWorld?.(true);
+        if (into) {
+            let anyMoved = false;
+            for (let r = 0; r < roots.length; r++) {
+                const m = !!moved[r];
+                const rt = roots[r];
+                rt.__rrFpMoved = m;
+                if (m) {
+                    anyMoved = true;
+                    rt.updateMatrixWorld?.(false);
+                    const skels = rt.__rrCharSkels || (rt.userData && rt.userData.rrHolder && rt.userData.rrHolder.skeletons);
+                    if (skels && skels.length) {
+                        for (let si = 0; si < skels.length; si++) {
+                            if (skels[si]) skels[si].__rrAnimSeq = (skels[si].__rrAnimSeq | 0) + 1;
+                        }
+                    }
+                }
+            }
+            this._anyPoseMoved = anyMoved;
+        } else {
+            for (let r = 0; r < roots.length; r++) {
+                const rt = roots[r];
+                if (rt.__rrFpMoved) {
+                    rt.__rrFpMoved = false;
+                    // Re-publish authoritative live matrixWorld immediately on restore: Viewport.renderPass sets
+                    // scene.matrixWorldAutoUpdate = false and skips scene.updateMatrixWorld() on subsequent refreshes
+                    // of the same logic tick (alpha === 1), so skipping this left characters stuck at the earlier
+                    // intermediate alpha matrixWorld (visibly snapping backward while walking!).
+                    rt.updateMatrixWorld?.(false);
+                    const skels = rt.__rrCharSkels || (rt.userData && rt.userData.rrHolder && rt.userData.rrHolder.skeletons);
+                    if (skels && skels.length) {
+                        for (let si = 0; si < skels.length; si++) {
+                            if (skels[si]) skels[si].__rrAnimSeq = (skels[si].__rrAnimSeq | 0) + 1;
+                        }
+                    }
+                }
+            }
+            this._anyPoseMoved = false;
+        }
     },
     camera() {
         const spriteset = this.spriteset(), state = spriteset && spriteset._reactor3d;
@@ -1654,6 +1863,12 @@ Graphics.FramePacing = {
     },
     /** The index of `character` in the list gathered at the update's start, or -1. */
     indexOf(character) {
+        const map = this._charIndex;
+        if (map && map.size) {
+            const idx = map.get(character);
+            if (idx !== undefined && idx < this._prevCount && this._chars[idx] === character) return idx;
+            return -1;
+        }
         const list = this._chars;
         for (let i = 0; i < this._prevCount; i++) if (list[i] === character) return i;
         return -1;
@@ -1667,14 +1882,15 @@ Graphics.FramePacing = {
             const c = list[i], k = i * 4;
             if (!c) continue;
             if (into) {
-                const x = c._realX, y = c._realY;
-                keep[k] = x; keep[k + 1] = y; keep[k + 2] = c._jumpCount || 0; keep[k + 3] = c._reactorAir || 0;
+                const x = c._realX, y = c._realY, air = c._reactorAir || 0;
+                if (x === prev[k] && y === prev[k + 1] && !(prev[k + 2] > 0) && air === prev[k + 3]) { keep[k] = NaN; continue; }
+                keep[k] = x; keep[k + 1] = y; keep[k + 2] = c._jumpCount || 0; keep[k + 3] = air;
                 if (!(Math.abs(x - prev[k]) <= this.JUMP && Math.abs(y - prev[k + 1]) <= this.JUMP)) { keep[k] = NaN; continue; }
                 c._realX = prev[k] + (x - prev[k]) * alpha;
                 c._realY = prev[k + 1] + (y - prev[k + 1]) * alpha;
                 // Mid-jump or landing only: a jump that began this update starts from where it is.
                 if (prev[k + 2] > 0) c._jumpCount = prev[k + 2] + (keep[k + 2] - prev[k + 2]) * alpha;
-                if (c._reactorAir || prev[k + 3]) c._reactorAir = prev[k + 3] + (keep[k + 3] - prev[k + 3]) * alpha;
+                if (air || prev[k + 3]) c._reactorAir = prev[k + 3] + (air - prev[k + 3]) * alpha;
             } else if (keep[k] === keep[k]) {
                 c._realX = keep[k]; c._realY = keep[k + 1];
                 if (prev[k + 2] > 0) c._jumpCount = keep[k + 2];
@@ -1699,15 +1915,19 @@ Graphics.FramePacing = {
         const spriteset = this.spriteset();
         if (!spriteset) return;
         this._applied = true;
-        this._objectCount = 0; this._spriteCount = 0; this._origin = null; this._cameraObject = null;
+        this._objectCount = 0; this._spriteCount = 0; this._animCount = 0; this._origin = null; this._cameraObject = null;
         const alpha = this.alpha(), poseAlpha = 1 - (1 - alpha) / this._poseSpan, state = spriteset._reactor3d;
         this._poseTick = Graphics.frameCount;
         const between = alpha < 1 && this._prevCount > 0;
         if (state) {
             const camera = state.viewport.camera ? state.viewport.camera() : null;
             const sprites = spriteset._characterSprites || [];
-            // The sprites over the world: where they are now, first.
-            if (between && camera) this.noteSprites(sprites, sp => sp.reactor3DScreenPoint ? sp.reactor3DScreenPoint(camera, this._point || (this._point = {})) : null, true);
+            // The sprites and target-anchored animations over the world: where they are now, first.
+            if (between && camera) {
+                const proj3d = sp => sp.reactor3DScreenPoint ? sp.reactor3DScreenPoint(camera, this._point || (this._point = {})) : null;
+                this.noteSprites(sprites, proj3d, true);
+                this.noteAnims(spriteset, proj3d, true);
+            }
             if (between) {
                 this.swapCharacters(alpha, true);
                 this.swapPoses(poseAlpha, true);
@@ -1721,7 +1941,30 @@ Graphics.FramePacing = {
                 }
             }
             if (camera && between && this._cameraValid) this.easeCamera(camera, alpha);
-            if (between && camera) this.moveSprites(sprite => sprite.reactor3DScreenPoint(camera, this._point));
+            // Smooth drifting sky textures and lock sky dome to the eased camera between 60 Hz logic ticks.
+            if (between && state.scene && state.scene._sky) {
+                const dome = state.scene._sky;
+                const sk = dome.userData && dome.userData.sky;
+                const tex = dome.material && dome.material.map;
+                if (sk && tex && (sk.stepX || sk.stepY)) {
+                    const sd = this._skyDrift || (this._skyDrift = { tex: null, ox: 0, oy: 0 });
+                    sd.tex = tex; sd.ox = tex.offset.x; sd.oy = tex.offset.y;
+                    tex.offset.x = ((sd.ox - sk.stepX * (1 - alpha)) % 1 + 1) % 1;
+                    tex.offset.y = ((sd.oy - sk.stepY * (1 - alpha)) % 1 + 1) % 1;
+                }
+                if (camera && camera.position) {
+                    const sdPos = this._skyPos || (this._skyPos = { dome: null, x: 0, y: 0, z: 0 });
+                    sdPos.dome = dome; sdPos.x = dome.position.x; sdPos.y = dome.position.y; sdPos.z = dome.position.z;
+                    dome.position.copy(camera.position);
+                    dome.updateMatrix();
+                    dome.updateMatrixWorld(true);
+                }
+            }
+            if (between && camera) {
+                const proj3d = sprite => sprite.reactor3DScreenPoint ? sprite.reactor3DScreenPoint(camera, this._point || (this._point = {})) : null;
+                this.moveSprites(proj3d);
+                this.moveAnims(proj3d);
+            }
             if (between) this.swapCharacters(alpha, false);
             spriteset.drawReactor3D(state);
             return;
@@ -1737,15 +1980,17 @@ Graphics.FramePacing = {
             spriteset._tilemap?._prepareV8Frame?.();
             return;
         }
-        // A flat map: the scroll and the sprites.
+        // A flat map: the scroll, the sprites, and any target-anchored animations/balloons.
         const map = $gameMap, sprites = spriteset._characterSprites || [];
-        const screenOf = sprite => { const c = sprite._character, p = this._point || (this._point = {}); p.x = c.screenX(); p.y = c.screenY(); return p; };
-        if (posed) this.notePosed(); else this.noteSprites(sprites, screenOf, false);
+        const screenOf = sprite => { const c = sprite && sprite._character; if (!c || typeof c.screenX !== "function") return null; const p = this._point || (this._point = {}); p.x = c.screenX(); p.y = c.screenY(); return p; };
+        if (posed) { this.notePosed(); this.notePosedAnims(); }
+        else { this.noteSprites(sprites, screenOf, false); this.noteAnims(spriteset, screenOf, false); }
         const dx = map._displayX, dy = map._displayY;
         const jump = Math.abs(dx - this._display[0]) > this.JUMP || Math.abs(dy - this._display[1]) > this.JUMP;
         if (!jump) { map._displayX = this._display[0] + (dx - this._display[0]) * alpha; map._displayY = this._display[1] + (dy - this._display[1]) * alpha; }
         this.swapCharacters(alpha, true);
         this.moveSprites(screenOf);
+        this.moveAnims(screenOf);
         const tilemap = spriteset._tilemap, parallax = spriteset._parallax;
         // One record, filled again each refresh.
         const origin = this._origin = this._originHeld || (this._originHeld = { tx: 0, ty: 0, px: 0, py: 0, tilemap: null, parallax: null });
@@ -1789,6 +2034,148 @@ Graphics.FramePacing = {
         }
         for (let i = n; i < this._posedCount; i++) list[i] = null;
         this._posedCount = n; this._posedTick = this._capturedAt; this._posedSet = spriteset;
+        // Also record target-anchored map animations & balloons (including those on invisible/empty events):
+        // without this, looping map animations stay 1 tick behind the scrolled map while walking.
+        const pAnims = this._posedAnims, pTargets = this._posedAnimTargets;
+        let an = 0;
+        const recAnim = (sp, target) => {
+            if (!sp || sp.destroyed || !target || !target._character || typeof target._character.screenX !== "function") return;
+            if (this._posedAnimAt.length < (an + 1) * 2) {
+                const next = new Float64Array(Math.max(64, (an + 1) * 4));
+                next.set(this._posedAnimAt);
+                this._posedAnimAt = next;
+            }
+            pAnims[an] = sp;
+            pTargets[an] = target;
+            this._posedAnimAt[an * 2] = target._character.screenX();
+            this._posedAnimAt[an * 2 + 1] = target._character.screenY();
+            an++;
+        };
+        const anims = spriteset._animationSprites;
+        if (anims && anims.length) {
+            for (let i = 0; i < anims.length; i++) {
+                const a = anims[i];
+                if (!a || a.destroyed || !a._animation || a._animation.position === 3 || a._animation.displayType === 2) continue;
+                const t = a._targets && a._targets[0];
+                if (t && t._character) recAnim(a, t);
+            }
+        }
+        const balloons = spriteset._balloonSprites;
+        if (balloons && balloons.length) {
+            for (let i = 0; i < balloons.length; i++) {
+                const b = balloons[i];
+                if (!b || b.destroyed) continue;
+                const t = b._target || b.targetObject;
+                if (t && t._character) recAnim(b, t);
+            }
+        }
+        // MV-hosted animations/balloons attached directly to character sprites (reactor_mv_compat.js).
+        for (let i = 0; i < sprites.length; i++) {
+            const cs = sprites[i];
+            if (!cs || !cs._character) continue;
+            const hostAnims = cs._animationSprites;
+            if (hostAnims && hostAnims.length) {
+                for (let j = 0; j < hostAnims.length; j++) {
+                    const a = hostAnims[j];
+                    if (!a || a.destroyed || !a._animation || a._animation.position === 3 || a._animation.displayType === 2) continue;
+                    recAnim(a, cs);
+                }
+            }
+            if (cs._balloonSprite && !cs._balloonSprite.destroyed) recAnim(cs._balloonSprite, cs);
+        }
+        for (let i = an; i < this._posedAnimCount; i++) { pAnims[i] = null; pTargets[i] = null; }
+        this._posedAnimCount = an;
+    },
+    /** `noteAnims` from what `posed` kept for 2D flat maps. */
+    notePosedAnims() {
+        const pAnims = this._posedAnims, pTargets = this._posedAnimTargets, from = this._posedAnimAt;
+        const list = this._anims, targets = this._animTargets;
+        if (this._animAt.length < this._posedAnimCount * 6) this._animAt = new Float64Array(Math.max(64, this._posedAnimCount * 12));
+        const at = this._animAt;
+        let n = 0;
+        for (let i = 0; i < this._posedAnimCount; i++) {
+            const sp = pAnims[i], target = pTargets[i];
+            if (!sp || sp.destroyed || !target || target.destroyed || !target._character) continue;
+            list[n] = sp; targets[n] = target;
+            const k = n * 6;
+            at[k] = from[i * 2]; at[k + 1] = from[i * 2 + 1];
+            at[k + 2] = sp.x; at[k + 3] = sp.y;
+            at[k + 4] = target.x; at[k + 5] = target.y;
+            n++;
+        }
+        this._animCount = n;
+    },
+    /** Record target-anchored map animations & balloons (including invisible/3D-billboard targets) before pacing. */
+    noteAnims(spriteset, pointOf) {
+        const list = this._anims, targets = this._animTargets;
+        let n = 0;
+        const add = (sp, target) => {
+            if (!sp || sp.destroyed || !target || target.destroyed || !target._character) return;
+            const p = pointOf(target);
+            if (!p) return;
+            if (this._animAt.length < (n + 1) * 6) {
+                const next = new Float64Array(Math.max(64, (n + 1) * 12));
+                next.set(this._animAt);
+                this._animAt = next;
+            }
+            const at = this._animAt, k = n * 6;
+            list[n] = sp; targets[n] = target;
+            at[k] = p.x; at[k + 1] = p.y;
+            at[k + 2] = sp.x; at[k + 3] = sp.y;
+            at[k + 4] = target.x; at[k + 5] = target.y;
+            n++;
+        };
+        const anims = spriteset._animationSprites;
+        if (anims && anims.length) {
+            for (let i = 0; i < anims.length; i++) {
+                const a = anims[i];
+                if (!a || a.destroyed || !a._animation || a._animation.position === 3 || a._animation.displayType === 2) continue;
+                const t = a._targets && a._targets[0];
+                if (t && t._character) add(a, t);
+            }
+        }
+        const balloons = spriteset._balloonSprites;
+        if (balloons && balloons.length) {
+            for (let i = 0; i < balloons.length; i++) {
+                const b = balloons[i];
+                if (!b || b.destroyed) continue;
+                const t = b._target || b.targetObject;
+                if (t && t._character) add(b, t);
+            }
+        }
+        const charSprites = spriteset._characterSprites;
+        if (charSprites && charSprites.length) {
+            for (let i = 0; i < charSprites.length; i++) {
+                const cs = charSprites[i];
+                if (!cs || !cs._character) continue;
+                const hostAnims = cs._animationSprites;
+                if (hostAnims && hostAnims.length) {
+                    for (let j = 0; j < hostAnims.length; j++) {
+                        const a = hostAnims[j];
+                        if (!a || a.destroyed || !a._animation || a._animation.position === 3 || a._animation.displayType === 2) continue;
+                        add(a, cs);
+                    }
+                }
+                if (cs._balloonSprite && !cs._balloonSprite.destroyed) add(cs._balloonSprite, cs);
+            }
+        }
+        this._animCount = n;
+    },
+    /** Shift recorded map animations/balloons (and any hidden target sprite for Effekseer) to the paced screen point. */
+    moveAnims(pointOf) {
+        const list = this._anims, targets = this._animTargets, at = this._animAt;
+        for (let i = 0; i < this._animCount; i++) {
+            const sp = list[i], target = targets[i], p = pointOf(target);
+            if (!p) continue;
+            const k = i * 6;
+            const dx = p.x - at[k], dy = p.y - at[k + 1];
+            sp.x = at[k + 2] + dx;
+            sp.y = at[k + 3] + dy;
+            if (!target.visible) {
+                target.x = at[k + 4] + dx;
+                target.y = at[k + 5] + dy;
+            }
+        }
     },
     /** `noteSprites` from what `posed` kept: each sprite's point when it was placed, and where the sprite is now. */
     notePosed() {
@@ -1865,12 +2252,34 @@ Graphics.FramePacing = {
             camera.updateMatrixWorld();
             this._cameraObject = null;
         }
+        if (this._skyPos && this._skyPos.dome) {
+            const sp = this._skyPos, d = sp.dome;
+            d.position.set(sp.x, sp.y, sp.z);
+            d.updateMatrix();
+            d.updateMatrixWorld(true);
+            sp.dome = null;
+        }
+        if (this._skyDrift && this._skyDrift.tex) {
+            const sd = this._skyDrift;
+            sd.tex.offset.x = sd.ox; sd.tex.offset.y = sd.oy;
+            sd.tex = null;
+        }
         const list = this._objects;
         for (let i = 0; i < this._objectCount; i += 4) { list[i].position.set(list[i + 1], list[i + 2], list[i + 3]); list[i].updateMatrixWorld?.(true); list[i] = null; }
         this._objectCount = 0;
         const sprites = this._sprites, at = this._spriteAt;
         for (let i = 0; i < this._spriteCount; i++) { sprites[i].x = at[i * 4 + 2]; sprites[i].y = at[i * 4 + 3]; sprites[i] = null; }
         this._spriteCount = 0;
+        const anims = this._anims, aTargets = this._animTargets, aAt = this._animAt;
+        for (let i = 0; i < this._animCount; i++) {
+            const k = i * 6;
+            anims[i].x = aAt[k + 2]; anims[i].y = aAt[k + 3];
+            if (aTargets[i] && !aTargets[i].visible) {
+                aTargets[i].x = aAt[k + 4]; aTargets[i].y = aAt[k + 5];
+            }
+            anims[i] = null; aTargets[i] = null;
+        }
+        this._animCount = 0;
         const origin = this._origin;
         if (origin) {
             if (origin.tilemap) { origin.tilemap.origin.x = origin.tx; origin.tilemap.origin.y = origin.ty; }
@@ -2115,7 +2524,7 @@ Graphics.FrameLimit = {
      * way were worse (1.9 to 10.8, the longest 31): they crowd out the browser's own work. The ticker's own ticks
      * still come, and find the frame begun or not yet due.
      */
-    NEAR_MS: 1.5, HOP_MS: 4.5,
+    NEAR_MS: 1.0, HOP_MS: 1.5,
     _armed: false, _channel: null, _hopTo: null,
     arm() {
         if (this._armed || !(this._next > 0) || typeof setTimeout !== "function") return;
@@ -2233,16 +2642,16 @@ Graphics.GpuPace = {
     GIVE_UP_MS: 400,
     /** The share of the going time between frames that must have passed since the last frame was begun. */
     EVEN: 0,
+    /** Optional frame-spacing share under WebGPU (0 disables spacing so _period cannot feedback-lock to half refresh). */
+    WGPU_EVEN: 0,
     /** Ticks that did nothing, and frames marked, since the game began (for whoever measures). */
     waited: 0, marked: 0,
     /** Frames further apart than this are paced; closer, only after stops (see above). */
     UNDER_MS: 10,
-    /** Paced frames closer than this for a second: the card keeps up, and a hold after stops is let go. */
-    FAST_MS: 5,
-    /** Paced frames closer than this for a second let a hold after stops go (125 a second: twice what any paced machine short of its card delivers; a 5070 with every frame marked makes 176 to 185, and never the 200 FAST_MS asked). */
+    /** Paced frames closer than this for a second let a hold after stops go (125 a second: twice what any paced machine short of its card delivers; a 5070 with every frame marked makes 176 to 185). */
     LET_GO_MS: 8,
     STALL_MS: 100, STALLS: 2, STALL_WINDOW: 4000, ARM_MS: 30000, ARM_MOST: 600000,
-    _gl: null, _pending: [], _since: 0, _period: 0, _begunAt: 0, _stalls: [], _armedUntil: 0, _armFor: 0, _rate: 0, _rateHeld: false, _secStart: 0, _secCount: 0,
+    _gl: null, _pending: [], _wgpuDev: null, _wgpuPending: 0, _since: 0, _period: 0, _begunAt: 0, _stalls: [], _armedUntil: 0, _armFor: 0, _rate: 0, _rateHeld: false, _secStart: 0, _secCount: 0,
     /** A frame is begun now: the pace they come at, smoothed (a pause is not a pace), and the stops between them. */
     begun(now) {
         const gap = now - this._begunAt;
@@ -2275,6 +2684,23 @@ Graphics.GpuPace = {
         const governor = typeof Graphics !== "undefined" ? Graphics.FrameGovernor : null;
         try { return !governor || typeof governor.judged !== "function" || governor.judged() !== false; } catch (error) { return true; }
     },
+    /** A 3D world drawn in the last frame, or within this time, is what the card works on; else it is PIXI's own frames. */
+    WGPU_DRAWN_MS: 1000,
+    /**
+     * Active WebGPU GPUDevice while the 3D viewport draws on it; null under WebGL2, and where nothing is drawn in 3D
+     * (a flat map, a Classic battle, a menu). The title screen makes the device ready in every project
+     * (Reactor3D.ShaderPrewarm); an idle one has always finished, so its queue said nothing of the frames PIXI draws
+     * on WebGL and a flat game was never held back for a card that is behind.
+     */
+    wgpuDevice() {
+        const R = typeof Reactor3D !== "undefined" ? Reactor3D : null;
+        const dev = R && R.isWebGPU && R.isWebGPU() && R.WebGPU && R.WebGPU._preinit && !R.WebGPU._deviceLost
+            && (R.WebGPU._drawnAt >= this._begunAt || performance.now() - R.WebGPU._drawnAt < this.WGPU_DRAWN_MS)
+            ? R.WebGPU._preinit.device : null;
+        if (!dev || !dev.queue || typeof dev.queue.onSubmittedWorkDone !== "function") return null;
+        if (dev !== this._wgpuDev) { this._wgpuDev = dev; this._wgpuPending = 0; this._since = 0; }
+        return dev;
+    },
     /** Whether frames are marked and waited for now: this machine is near what it can do, or it has been stopping. */
     armed(now) {
         if (!this.enabled) return false;
@@ -2282,8 +2708,12 @@ Graphics.GpuPace = {
         // frames faster than its card finishes them: the limit paces it, and marking its frames as well gave an
         // RTX 5070 held to 180 about 52 frames a second, 22 ms apart (a marker is looked for only on a tick the
         // limit lets through; 2026-11-14). A 60 Hz monitor's 16.7 ms is also over UNDER_MS on any machine.
+        // Under WebGPU, if a weak GPU falls behind 60 Hz (_period >= 20 ms) or recently stalled, allow async
+        // onSubmittedWorkDone() pacing even under vsync so Dawn's D3D12 command queue cannot back up into 500-3800 ms stalls.
         const fl = typeof Graphics !== "undefined" ? Graphics.FrameLimit : null;
-        if (fl && ((fl.spare && fl.spare()) || (fl.vsync && fl.vsync()))) return false;
+        const wgpu = !!this.wgpuDevice();
+        if (fl && fl.spare && fl.spare()) return false;
+        if (fl && fl.vsync && fl.vsync() && !(wgpu && (this._period >= 20 || now < this._armedUntil))) return false;
         if (now < this._armedUntil) {
             // Paced, frames come as fast as the card finishes them: one that finishes over 200 a second for a
             // second running was not what stopped (a fast machine's stops as a map arrives), and is let go.
@@ -2291,6 +2721,24 @@ Graphics.GpuPace = {
             if (this._rateHeld && this._rate >= 1000 / this.LET_GO_MS) { this._armedUntil = 0; this._armFor = 0; }
             if (now < this._armedUntil) return true;
         }
+        // Skip WebGL2 fenceSync+flush while a map is still loading/warming, or when the GPU itself is fast (CPU-bound frames under 100 FPS): pacing a fast GPU only adds IPC stalls.
+        // Under WebGPU, onSubmittedWorkDone() is 100% async (zero IPC flush stall), so keep pacing active during background
+        // GeometryDetail worker jobs and only stand aside while Arrival.pacing is actively warming behind a dark screen.
+        if (this.CPU_BOUND_SKIP !== false && typeof Reactor3D !== "undefined" && Reactor3D.Quality) {
+            if (wgpu) {
+                if (Reactor3D.Arrival && Reactor3D.Arrival.pacing) return false;
+            } else {
+                if (Reactor3D.Quality.loading && Reactor3D.Quality.loading()) return false;
+                const clock = Reactor3D.Quality.GpuClock;
+                if (clock) {
+                    const gpuMs = clock.recent;
+                    if (gpuMs > 0 && gpuMs < this.UNDER_MS * 0.7) return false;
+                }
+            }
+        }
+        // Under WebGPU on weak integrated GPUs, onSubmittedWorkDone() is 100% async (zero CPU/IPC cost) and must stay
+        // armed so brief fast frames cannot disarm pacing and let Dawn queue 200+ frames into a 4-8 s drain freeze.
+        if (wgpu && typeof Reactor3D !== "undefined" && Reactor3D.isWeakGpu && Reactor3D.isWeakGpu()) return true;
         // (Nothing known of its pace yet: paced, as a slow machine's first frames are.)
         return !(this._period > 0) || this._period >= this.UNDER_MS;
     },
@@ -2304,6 +2752,33 @@ Graphics.GpuPace = {
     /** Whether this tick should do nothing: the card has not reached the marker MOST frames back. */
     behind(now) {
         if (!this.enabled) return false;
+        const wgpuDev = this.wgpuDevice();
+        if (wgpuDev) {
+            if (!this.armed(now)) {
+                this._since = 0;
+                this.begun(now);
+                return false;
+            }
+            if (this._wgpuPending < this.MOST) {
+                this._since = 0;
+                const even = this.WGPU_EVEN > 0 ? this.WGPU_EVEN : this.EVEN;
+                if (this._wgpuPending > 0 && even > 0 && this._period >= 12 && this._begunAt > 0 && now - this._begunAt < this._period * even) {
+                    this.waited++;
+                    if (typeof Graphics !== "undefined" && Graphics._fpsCounter) Graphics._fpsCounter.duration = 0;
+                    return true;
+                }
+                this.begun(now);
+                return false;
+            }
+            if (!this._since) this._since = now;
+            if (now - this._since > this.GIVE_UP_MS) {
+                this._wgpuPending = 0; this._since = 0; this.begun(now);
+                return false;
+            }
+            this.waited++;
+            if (typeof Graphics !== "undefined" && Graphics._fpsCounter) Graphics._fpsCounter.duration = 0;
+            return true;
+        }
         const pending = this._pending;
         if (!this.armed(now)) {
             // Not paced: the markers still out are let go, and nothing waits.
@@ -2339,6 +2814,22 @@ Graphics.GpuPace = {
     mark() {
         // (By the clock of the tick this frame was begun in: `behind` runs first.)
         if (!this.enabled || !this.armed(this._begunAt)) return;
+        const wgpuDev = this.wgpuDevice();
+        if (wgpuDev) {
+            if (this._wgpuPending > 8) return;
+            this._wgpuPending++;
+            this.marked++;
+            try {
+                wgpuDev.queue.onSubmittedWorkDone().then(() => {
+                    if (this._wgpuDev === wgpuDev && this._wgpuPending > 0) this._wgpuPending--;
+                }, () => {
+                    if (this._wgpuDev === wgpuDev) this._wgpuPending = 0;
+                });
+            } catch (error) {
+                if (this._wgpuDev === wgpuDev && this._wgpuPending > 0) this._wgpuPending--;
+            }
+            return;
+        }
         const gl = this.context();
         if (!gl || this._pending.length > 8) return;
         try {
@@ -2409,32 +2900,89 @@ Graphics._onTick = function(deltaTime) {
         if (this._canRender() && (paced === pacing.DRAW || (paced !== pacing.SKIP && this._frameChanged(updates))
             || (paced === pacing.SKIP && this._mustComposite()))) {
             const tRender = performance.now();
-            if (paced === pacing.DRAW) pacing.draw();
-            // Draws from here to the composite are its own (Graphics._frameChanged).
-            this._compositing = true;
-            try {
+            const fightActive = !!(typeof $gameFight !== "undefined" && $gameFight && $gameFight.isActive && $gameFight.isActive());
+            if (paced === pacing.DRAW) {
+                pacing.draw();
+                if (fightActive && typeof ReactorFight !== "undefined" && typeof ReactorFight.refreshScreenOverlays === "function") {
+                    const ssFp = pacing.spriteset();
+                    if (ssFp) ReactorFight.refreshScreenOverlays(ssFp);
+                }
+            }
+            // On direct WebGPU compositing, intermediate FramePacing.DRAW refreshes only ease the 3D world canvas
+            // (#reactor3dCanvas); when no 2D sprites moved and no 2D redraw was requested, skip the redundant
+            // 1920x1080 PixiJS WebGL2 clear/composite pass (browser keeps existing 2D HUD overlay untouched).
+            const isDirectWgpu = typeof Reactor3D !== "undefined" && Reactor3D.isWebGPU && Reactor3D.isWebGPU()
+                && Reactor3D.WebGPU && !!Reactor3D.WebGPU._directOwner;
+            let skipIdle2DPixi = false;
+            if (isDirectWgpu && updates && !fightActive && !this._mustComposite() && (this.frameCount % 6) !== 0
+                && typeof SceneManager !== "undefined" && typeof Scene_Map !== "undefined"
+                && SceneManager._scene instanceof Scene_Map) {
+                const sc = SceneManager._scene;
+                const scr = typeof $gameScreen !== "undefined" ? $gameScreen : null;
+                const msg = typeof $gameMessage !== "undefined" ? $gameMessage : null;
+                const p = typeof $gamePlayer !== "undefined" ? $gamePlayer : null;
+                const idleUi = !(sc._fadeDuration > 0)
+                    && !(sc._mapNameWindow && sc._mapNameWindow.contentsOpacity > 0)
+                    && !(sc._messageWindow && (sc._messageWindow.isOpen() || sc._messageWindow.isOpening() || sc._messageWindow.isClosing()))
+                    && !(msg && msg.isBusy && msg.isBusy())
+                    && !(p && (p._rrFree || p._rrDrive || p._rrRide))
+                    && !(scr && (scr._fadeInDuration > 0 || scr._fadeOutDuration > 0 || scr._flashDuration > 0
+                        || scr._shakeDuration > 0 || scr._weatherPower > 0
+                        || (scr._pictures && scr._pictures.some(pic => !!pic))))
+                    && !(sc._spriteset && sc._spriteset._animationSprites && sc._spriteset._animationSprites.length > 0)
+                    && !(sc._spriteset && sc._spriteset._balloonSprites && sc._spriteset._balloonSprites.length > 0);
+                if (idleUi) {
+                    // Only skip when every character sprite on the 3D map is hidden/model-drawn (no 2D billboards on PIXI)
+                    const cs = sc._spriteset && sc._spriteset._characterSprites;
+                    let any2d = false;
+                    if (cs) for (let ci = 0, cn = cs.length; ci < cn; ci++) {
+                        const sp = cs[ci];
+                        if (sp && sp.visible && !sp._rrDrawnByModel) { any2d = true; break; }
+                    }
+                    // And only when the stage would draw the same picture again: fog drifts, a video plays, and a
+                    // plugin's display moves while the map and its characters stand still.
+                    if (!any2d && this._stageStill() && Reactor3D.WebGPU.Stage.still()) skipIdle2DPixi = true;
+                }
+            }
+            const skipUnchangedPixi = isDirectWgpu && !fightActive && (
+                (!updates && paced === pacing.DRAW && pacing._spriteCount === 0 && pacing._animCount === 0 && !this._mustComposite())
+                || skipIdle2DPixi
+            );
+            if (skipUnchangedPixi) {
                 for (const hook of this._reactorBeforeRender) {
                     try { hook(); } catch (e) { console.warn("Graphics._onTick: a before-render hook threw", e); }
                 }
-                this._app.render();
                 composited = true;
-            } finally { this._compositing = false; }
-            this._noteComposite();
-            this.GpuPace.mark();
-            drawMs = performance.now() - tRender;
-            if (prof) prof.phase("render", drawMs);
-            // v8: Sprite_Animation._render runs via the onRender bridge, which v8
-            // invokes BEFORE the actual GPU draws happen. Effekseer's draws would
-            // therefore be overwritten by v8's subsequent rendering. Instead, on
-            // v8, Sprite_Animation._render registers the instance in a class-level
-            // queue and we flush that queue here -- AFTER v8's render() returns --
-            // so Effekseer draws on top of the rendered scene.
-            if (window.Sprite_Animation &&
-                typeof window.Sprite_Animation.renderActive === "function") {
+                this.GpuPace.mark();
+                drawMs = performance.now() - tRender;
+                if (prof) prof.phase("render", drawMs);
+            } else {
+                // Draws from here to the composite are its own (Graphics._frameChanged).
+                this._compositing = true;
                 try {
-                    window.Sprite_Animation.renderActive(this._app.renderer);
-                } catch (e) {
-                    console.warn("Graphics._onTick: renderActive threw", e);
+                    for (const hook of this._reactorBeforeRender) {
+                        try { hook(); } catch (e) { console.warn("Graphics._onTick: a before-render hook threw", e); }
+                    }
+                    this._app.render();
+                    composited = true;
+                } finally { this._compositing = false; }
+                this._noteComposite();
+                this.GpuPace.mark();
+                drawMs = performance.now() - tRender;
+                if (prof) prof.phase("render", drawMs);
+                // v8: Sprite_Animation._render runs via the onRender bridge, which v8
+                // invokes BEFORE the actual GPU draws happen. Effekseer's draws would
+                // therefore be overwritten by v8's subsequent rendering. Instead, on
+                // v8, Sprite_Animation._render registers the instance in a class-level
+                // queue and we flush that queue here -- AFTER v8's render() returns --
+                // so Effekseer draws on top of the rendered scene.
+                if (window.Sprite_Animation &&
+                    typeof window.Sprite_Animation.renderActive === "function") {
+                    try {
+                        window.Sprite_Animation.renderActive(this._app.renderer);
+                    } catch (e) {
+                        console.warn("Graphics._onTick: renderActive threw", e);
+                    }
                 }
             }
         }
@@ -3026,7 +3574,10 @@ window.$reactorAnimWatch = function(animId) {
 };
 
 Graphics._canRender = function() {
-    return !!this._app.stage;
+    if (!this._app || !this._app.stage || this._contextLost) return false;
+    const gl = this._app.renderer && this._app.renderer.gl;
+    if (gl && typeof gl.isContextLost === "function" && gl.isContextLost()) return false;
+    return true;
 };
 
 /**
@@ -3290,16 +3841,35 @@ Graphics._createCanvas = function() {
 
 Graphics._updateCanvas = function() {
     if (this._app && this._app.renderer) {
-        // The renderer owns the backing store: at pixel ratios above 1 the
-        // canvas holds ratio-times the game size and PIXI renders into all of
-        // it, so the CSS stretch below is 1:1 with physical pixels. One call
-        // carries the resolution — assigning `.resolution` first and resizing
-        // second walks the target system through a half-updated state that
-        // the filter pipeline crashed on (F4 spam with a screen tint active).
-        this._app.renderer.resize(this._width, this._height, this.canvasPixelRatio());
+        const gl = this._app.renderer.gl;
+        if (gl && typeof gl.isContextLost === "function" && gl.isContextLost()) {
+            this._pendingCanvasResize = true;
+        } else {
+            const ratio = this.canvasPixelRatio();
+            const needResize = this._pendingCanvasResize
+                || this._lastCanvasStoreW !== this._width
+                || this._lastCanvasStoreH !== this._height
+                || this._lastCanvasStoreRatio !== ratio;
+            this._pendingCanvasResize = false;
+            if (needResize) {
+                // The renderer owns the backing store: at pixel ratios above 1 the
+                // canvas holds ratio-times the game size and PIXI renders into all of
+                // it, so the CSS stretch below is 1:1 with physical pixels. One call
+                // carries the resolution — assigning `.resolution` first and resizing
+                // second walks the target system through a half-updated state that
+                // the filter pipeline crashed on (F4 spam with a screen tint active).
+                // Skip redundant renderer.resize() when the backing store dimensions
+                // and ratio are unchanged (e.g., F4 fullscreen toggle at the same 1:1
+                // store) so ANGLE/D3D11 does not churn swapchains unnecessarily.
+                this._app.renderer.resize(this._width, this._height, ratio);
+                this._lastCanvasStoreW = this._width;
+                this._lastCanvasStoreH = this._height;
+                this._lastCanvasStoreRatio = ratio;
+            }
+        }
     } else {
-        this._canvas.width = this._width;
-        this._canvas.height = this._height;
+        if (this._canvas.width !== this._width) this._canvas.width = this._width;
+        if (this._canvas.height !== this._height) this._canvas.height = this._height;
     }
     // A resized canvas is a cleared one.
     this._redrawWanted = true;
@@ -3337,8 +3907,11 @@ Graphics.showEffekseerOverlay = function(visible) {
 
 Graphics._updateEffekseerCanvas = function() {
     if (!this._effekseerCanvas) return;
-    this._effekseerCanvas.width = this._width;
-    this._effekseerCanvas.height = this._height;
+    // Only touch canvas width/height when they actually change: reassigning the
+    // same dimensions on an active WebGL canvas forces the browser to discard and
+    // reallocate its drawing buffer on every resize / F4 fullscreen toggle.
+    if (this._effekseerCanvas.width !== this._width) this._effekseerCanvas.width = this._width;
+    if (this._effekseerCanvas.height !== this._height) this._effekseerCanvas.height = this._height;
     // z-index 2 = above game canvas (z=1), below loading spinner / video.
     this._effekseerCanvas.style.zIndex = 2;
     this._centerElement(this._effekseerCanvas);
@@ -3367,8 +3940,8 @@ Graphics._createFPSCounter = function() {
 };
 
 Graphics._centerElement = function(element) {
-    const width = element.width * this._realScale;
-    const height = element.height * this._realScale;
+    const width = (element._rrLogicalWidth || element.width) * this._realScale;
+    const height = (element._rrLogicalHeight || element.height) * this._realScale;
     element.style.position = "absolute";
     element.style.margin = "auto";
     element.style.top = 0;
@@ -3459,8 +4032,17 @@ Graphics._switchFullScreen = function() {
     }
 };
 
+Graphics._nwWindow = function() {
+    try {
+        return typeof nw !== "undefined" && nw && nw.Window && typeof nw.Window.get === "function" ? nw.Window.get() : null;
+    } catch (e) { return null; }
+};
+
 Graphics._isFullScreen = function() {
-    return (
+    const win = this._nwWindow();
+    if (win && win.isFullscreen) return true;
+    return !!(
+        document.fullscreenElement ||
         document.fullScreenElement ||
         document.mozFullScreen ||
         document.webkitFullscreenElement
@@ -3468,8 +4050,15 @@ Graphics._isFullScreen = function() {
 };
 
 Graphics._requestFullScreen = function() {
+    const win = this._nwWindow();
+    if (win && typeof win.enterFullscreen === "function") {
+        win.enterFullscreen();
+        return;
+    }
     const element = document.body;
-    if (element.requestFullScreen) {
+    if (element.requestFullscreen) {
+        element.requestFullscreen();
+    } else if (element.requestFullScreen) {
         element.requestFullScreen();
     } else if (element.mozRequestFullScreen) {
         element.mozRequestFullScreen();
@@ -3479,11 +4068,17 @@ Graphics._requestFullScreen = function() {
 };
 
 Graphics._cancelFullScreen = function() {
-    if (document.cancelFullScreen) {
+    const win = this._nwWindow();
+    if (win && win.isFullscreen && typeof win.leaveFullscreen === "function") {
+        win.leaveFullscreen();
+    }
+    if (document.fullscreenElement && document.exitFullscreen) {
+        document.exitFullscreen();
+    } else if (document.cancelFullScreen) {
         document.cancelFullScreen();
     } else if (document.mozCancelFullScreen) {
         document.mozCancelFullScreen();
-    } else if (document.webkitCancelFullScreen) {
+    } else if (document.webkitFullscreenElement && document.webkitCancelFullScreen) {
         document.webkitCancelFullScreen();
     }
 };
@@ -3510,27 +4105,19 @@ Graphics._createPixiApp = async function() {
         let app;
         if (isV8App) {
             app = new PIXI.Application();
+            // When WebGPU 3D is active or eligible, #gameCanvas needs an alpha channel in its
+            // drawing buffer so 3D maps & Battle Rooms can composite #reactor3dCanvas (z-index 0)
+            // underneath #gameCanvas (z-index 1) zero-copy by toggling renderer.background.alpha.
+            // Pure WebGL2 machines keep backgroundAlpha: 1 (opaque buffer) as before.
+            const wantsWebGPUAlpha = typeof Reactor3D !== "undefined" && Reactor3D.WebGPU
+                && typeof Reactor3D.WebGPU.resolvePreference === "function"
+                && Reactor3D.WebGPU.resolvePreference() !== "webgl"
+                && typeof navigator !== "undefined" && !!navigator.gpu;
             await app.init({
                 canvas: this._canvas,
                 autoStart: false,
                 powerPreference: this.gpuPowerPreference,
-                // No alpha channel in the drawing buffer: the canvas is opaque
-                // at the compositor level. v8 decides this once, at init, from
-                // `background.alpha < 1`. A 3D map once drew on a canvas
-                // underneath this one and needed it transparent; it draws into
-                // the scene now (shared context, or the canvas copy), and an
-                // alpha channel only made the browser blend the whole canvas
-                // over the page every frame: on an integrated GPU at 144 Hz
-                // that blend pushed most frames past the refresh (91 against
-                // 101 fps walking the Demo's start map, the median frame 13.7
-                // against 7 ms).
-                backgroundAlpha: 1
-                // (Note) useBackBuffer was previously enabled here for the
-                // PSYCHRONIC_RaveLighting MULTIPLY-blend path. That approach
-                // was abandoned in favor of an alpha-composited tone sprite,
-                // so we no longer need useBackBuffer -- and keeping it on
-                // causes Effekseer's post-render GL draws to be lost when v8
-                // copies the back-buffer to screen each frame.
+                backgroundAlpha: wantsWebGPUAlpha ? 0 : 1
             });
             // Install no-op stubs for the v5/6/7 renderer subsystems that v8
             // removed (batch, geometry, state, shader, framebuffer, projection).
@@ -3571,7 +4158,25 @@ Graphics._createPixiApp = async function() {
                 return render.apply(this, arguments);
             };
         }
-        if (this._canvas && this._canvas.addEventListener) this._canvas.addEventListener("webglcontextrestored", () => this.requestRedraw());
+        if (this._canvas && this._canvas.addEventListener) {
+            this._canvas.addEventListener("webglcontextlost", event => {
+                if (event && typeof event.preventDefault === "function") event.preventDefault();
+                this._contextLost = true;
+                if (this.GpuPace) { this.GpuPace._pending.length = 0; this.GpuPace._since = 0; this.GpuPace._gl = null; }
+            });
+            this._canvas.addEventListener("webglcontextrestored", () => {
+                this._contextLost = false;
+                this._lastCanvasStoreW = -1;
+                this._lastCanvasStoreH = -1;
+                this._lastCanvasStoreRatio = -1;
+                if (this.GpuPace) { this.GpuPace._pending.length = 0; this.GpuPace._since = 0; this.GpuPace._gl = null; }
+                // (On WebGPU nothing else tells the timer: its queries are the old context's, and every frame asked one.)
+                const clock = typeof Reactor3D !== "undefined" && Reactor3D.Quality ? Reactor3D.Quality.GpuClock : null;
+                if (clock) { clock._gl = null; clock._ext = null; clock._open = null; clock._pending.length = 0; clock._sum = 0; clock._count = 0; }
+                if (this._pendingCanvasResize) this._updateCanvas();
+                this.requestRedraw();
+            });
+        }
         if (this._startRequested) {
             this._app.start();
         }
@@ -3952,15 +4557,52 @@ Graphics.FPSCounter.prototype._update = function() {
     // The PIXI app initializes asynchronously, so the mode is read here
     // (every 15 ticks) rather than once at creation. Blank until known.
     const app = Graphics.app;
-    let mode = app && app.renderer ? Graphics.rendererModeName(app.renderer) : "";
+    const isWebGPU = typeof Reactor3D !== "undefined" && typeof Reactor3D.isWebGPU === "function" && Reactor3D.isWebGPU();
+    let mode = isWebGPU ? "WebGPU" : (app && app.renderer ? Graphics.rendererModeName(app.renderer) : "");
     // And what draws it: a graphics card, or the browser drawing in software when it could not get one
     // (SwiftShader, llvmpipe), which runs a quiet map fast and a crowd at a crawl.
-    // Each on a line of its own: "WebGL", "Iris Xe Graphics", "OpenGL".
-    const device = mode ? Graphics.graphicsDeviceName(app.renderer) : "";
+    // Each on a line of its own: "WebGL", "Iris Xe Graphics", "OpenGL" (or "WebGPU", GPU name, "Dawn").
+    let device = mode && app && app.renderer ? Graphics.graphicsDeviceName(app.renderer) : "";
+    if (!device && isWebGPU && Reactor3D.WebGPU && Reactor3D.WebGPU._adapterInfo) {
+        const ai = Reactor3D.WebGPU._adapterInfo;
+        device = [ai.vendor, ai.architecture].filter(Boolean).join(" ");
+    }
     if (device) mode += "\n" + device;
-    const backend = device ? Graphics.graphicsBackendName() : "";
+    const backend = isWebGPU ? Graphics.webgpuBackendName() : (device ? Graphics.graphicsBackendName() : "");
     if (backend) mode += "\n" + backend;
     if (this._modeDiv.textContent !== mode) this._modeDiv.textContent = mode;
+};
+
+/**
+ * Underlying native graphics API that Chromium's Dawn WebGPU backend drives on this platform:
+ * "Dawn (Direct3D 12)" on Windows (or "Dawn (Vulkan)" if Vulkan is forced), "Dawn (Metal)" on macOS,
+ * "Dawn (Vulkan)" on Linux, or "Dawn" when unknown.
+ */
+Graphics.webgpuBackendName = function() {
+    if (this._webgpuBackendName !== undefined) return this._webgpuBackendName;
+    let argv = "";
+    try {
+        if (typeof nw !== "undefined" && nw && nw.App && Array.isArray(nw.App.fullArgv)) {
+            argv = nw.App.fullArgv.join(" ");
+        } else if (typeof process !== "undefined" && process && Array.isArray(process.argv)) {
+            argv = process.argv.join(" ");
+        }
+    } catch (e) { /* ignore */ }
+    const plat = (typeof process !== "undefined" && process && process.platform)
+        ? String(process.platform)
+        : (typeof navigator !== "undefined" ? String(navigator.platform || navigator.userAgent || "") : "");
+    let api = "";
+    if (/--use-angle=vulkan|--enable-vulkan|--use-vulkan|--enable-features=[^\s]*Vulkan/i.test(argv)) {
+        api = "Vulkan";
+    } else if (/^darwin$|mac/i.test(plat)) {
+        api = "Metal";
+    } else if (/^win32$|win/i.test(plat)) {
+        api = "Direct3D 12";
+    } else if (/^linux$|linux/i.test(plat)) {
+        api = "Vulkan";
+    }
+    this._webgpuBackendName = api ? ("Dawn (" + api + ")") : "Dawn";
+    return this._webgpuBackendName;
 };
 
 
@@ -4302,6 +4944,26 @@ Bitmap.snap = function(stage) {
     const height = Math.max(1, Math.floor(Number(Graphics.height) || 0));
     if (stage && Bitmap.SNAP_ON_CARD && PIXI.TextureSource) return Bitmap._snapOnCard(stage, width, height);
     const bitmap = new Bitmap(width, height);
+    // On WebGPU direct compositing, #reactor3dCanvas sits directly behind transparent #gameCanvas rather than
+    // inside Pixi's stage. Render a fresh 3D frame into #reactor3dCanvas and composite it beneath Pixi's stage
+    // so encounter shatter, menu blur backgrounds, and transfer zoom capture the real 3D scene instead of black!
+    if (stage && typeof Reactor3D !== "undefined" && Reactor3D && Reactor3D.isWebGPU && Reactor3D.isWebGPU()) {
+        try {
+            const ss = stage._spriteset;
+            let vp = null;
+            if (ss && ss._reactor3d && ss._reactor3d.viewport && ss._reactor3d.viewport.isWebGPU && ss._reactor3d.viewport.isWebGPU()) {
+                vp = ss._reactor3d.viewport;
+                if (typeof ss.drawReactor3D === "function") ss.drawReactor3D(ss._reactor3d);
+            } else if (ss && ss._reactorRoom && ss._reactorRoom.view && ss._reactorRoom.view.isWebGPU && ss._reactorRoom.view.isWebGPU()) {
+                vp = ss._reactorRoom.view;
+                if (typeof ss._reactorRoom.render === "function") ss._reactorRoom.render();
+            }
+            const c3d = vp && vp.canvas ? vp.canvas() : null;
+            if (c3d && c3d.width > 0 && c3d.height > 0 && !vp._detached) {
+                bitmap.context.drawImage(c3d, 0, 0, width, height);
+            }
+        } catch (error) { /* proceed with Pixi stage snap */ }
+    }
     const renderTexture = PIXI.TextureSource
         ? PIXI.RenderTexture.create({ width: width, height: height, resolution: 1 })
         : PIXI.RenderTexture.create(width, height);
@@ -5640,6 +6302,10 @@ Bitmap.prototype._finishLoad = function(decoded) {
     this._loadingState = "loaded";
     this._createBaseTexture(this._image);
     if (decoded) Bitmap._holdDecoded(this._baseTexture.source, decoded);
+    else if (this._image && typeof Reactor3D !== "undefined" && Reactor3D && Reactor3D.isWebGPU && Reactor3D.isWebGPU()
+        && Reactor3D.WebGPU && Reactor3D.WebGPU.predecodeImage) {
+        Reactor3D.WebGPU.predecodeImage(this._image, false);
+    }
     this._callLoadListeners();
 };
 

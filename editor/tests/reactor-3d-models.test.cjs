@@ -126,7 +126,7 @@ test('a shipped Demo model is a real GLB', () => {
 });
 
 test('GLB materials are unlit like the rest of the 3D scene', () => {
-    const source = source3D();
+    const source = fs.readFileSync(path.join(repoRoot, 'runtime', 'reactor_3d_models.js'), 'utf8');
     assert.match(source, /buildGlbTemplate[\s\S]*MeshBasicMaterial/);
     assert.match(source, /buildGlbTemplate[\s\S]*__reactorModel = true/);
     assert.match(source, /material\.__reactorModel/);
@@ -343,7 +343,7 @@ test('the event Image section authors models into the sidecar', () => {
     assert.match(pageEditor, /Character \{index\} · \{direction\} · Frame \{frame\}/);
     assert.match(pageEditor, /use3d \? tt\('3D Model'\)/);
     assert.match(pageEditor, /applyEventModelPose/);
-    assert.match(pageEditor, /image-dir-btn/);
+    assert.match(pageEditor, /class="image-dir-select"/);
     assert.match(pageEditor, /requestAnimationFrame\(resolve\)/);
     assert.match(pageEditor, /_fitPreviewCanvas/);
     assert.match(pageEditor, /height: 100%/);

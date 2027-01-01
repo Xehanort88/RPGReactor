@@ -20,6 +20,7 @@ const appImage = require('./appimage-utils');
 const nativeDownload = require('./native-download');
 const gameIdentity = require('./game-identity');
 const assetEncryption = require('./asset-encryption');
+const vaultEncryption = require('./vault-encryption');
 const unusedAssets = require('./unused-assets.cjs');
 const { phrase, isPhrase, render, pick } = require('./build-phrases.cjs');
 
@@ -90,7 +91,7 @@ const {
     includeProprietaryCodecs = false,
     runtimeLocales = null,
     assetOptimization = { png: false, ogg: false, oggQuality: 5 },
-    assetEncryption: encryption = { images: false, audio: false, keyText: '' },
+    assetEncryption: encryption = { images: false, audio: false, files: false, keyText: '' },
     createLinuxAppImage = false,
     packWebFiles = false,   // a Web build's files go into a few archives (web-pack.cjs)
     webRemoteUrl = '',      // a Web build that is one page showing the game from this address (web-remote.cjs)
@@ -299,7 +300,7 @@ function steamworksForGame(gameRoot, appDest, nwPlatform) {
 
 function validateProjectRuntime(root) {
     const required = [
-        'reactor_main.js', 'reactor_json.js', 'reactor_core.js', 'reactor_core_display.js', 'reactor_core_io.js', 'reactor_target_flash.js', 'reactor_features.js', 'reactor_3d.js', 'reactor_3d_lighting.js', 'reactor_3d_models.js', 'reactor_3d_effects.js', 'reactor_3d_world.js', 'reactor_3d_speech.js', 'reactor_3d_foliage.js', 'reactor_3d_doors.js', 'reactor_3d_surround.js', 'reactor_3d_vehicles.js', 'reactor_3d_rider.js', 'reactor_managers.js', 'reactor_text.js',
+        'reactor_main.js', 'reactor_json.js', 'reactor_core.js', 'reactor_core_display.js', 'reactor_core_io.js', 'reactor_target_flash.js', 'reactor_features.js', 'reactor_3d.js', 'reactor_3d_lighting.js', 'reactor_3d_models.js', 'reactor_3d_effects.js', 'reactor_3d_world.js', 'reactor_3d_speech.js', 'reactor_3d_foliage.js', 'reactor_3d_doors.js', 'reactor_3d_surround.js', 'reactor_3d_vehicles.js', 'reactor_3d_rider.js', 'reactor_3d_particles.js', 'reactor_3d_webgpu.js', 'reactor_managers.js', 'reactor_text.js',
         'reactor_objects.js', 'reactor_objects_actions.js', 'reactor_objects_battlers.js', 'reactor_objects_map.js', 'reactor_objects_interpreter.js', 'reactor_objects_followers.js', 'reactor_objects_legacy.js',
         'reactor_hdr_overlay.js', 'reactor_scenes.js', 'reactor_sprites.js', 'reactor_picture_extensions.js', 'reactor_screen_fx.js',
         'reactor_media_surfaces.js', 'reactor_quests.js', 'reactor_steam.js', 'reactor_image_layers.js', 'reactor_controls.js', 'reactor_physics.js', 'reactor_rig_motions.js',
@@ -626,6 +627,7 @@ async function installProprietaryCodec(platform, runtimeRoot, runtimeVersion, pr
     }));
     logInfo(phrase('Linux AppImage: {state}', { state: enabledWord(createLinuxAppImage) }));
     logInfo(phrase('Encryption: images {images}, audio {audio}', { images: onWord(encryption.images), audio: onWord(encryption.audio) }));
+    logInfo(phrase('Encryption: data, 3D models and effects {state}', { state: onWord(encryption.files) }));
     logInfo(phrase('Unused files: {state}', { state: phrase(unusedFiles === 'all' ? 'left out of every build' : 'shipped') }));
     logInfo('');
 
@@ -706,8 +708,19 @@ async function installProprietaryCodec(platform, runtimeRoot, runtimeVersion, pr
     // Ensure output exists. NW.js caches are created lazily for desktop misses.
     fs.mkdirSync(outputDir, { recursive: true });
 
-        for (let i = 0; i < platforms.length; i++) {
-            const platform = platforms[i];
+        // An Online Server reads the game's data itself, so it is written before the shared copy is encrypted.
+        const buildOrder = encryption.files ? [...platforms].sort((a, b) => (b === 'online') - (a === 'online')) : platforms;
+        let filesEncrypted = false;
+        for (let i = 0; i < buildOrder.length; i++) {
+            const platform = buildOrder[i];
+            if (encryption.files && platform === 'online') logWarn(phrase('Data, 3D models and effects are not encrypted on an Online Server.'));
+            if (encryption.files && platform !== 'online' && !filesEncrypted) {
+                filesEncrypted = true;
+                logInfo(phrase('Encrypting data, 3D models and effects...'));
+                const system = JSON.parse(fs.readFileSync(path.join(stagingDir, 'data', 'System.json'), 'utf8'));
+                const count = vaultEncryption.encryptStagedFiles(stagingDir, assetEncryption.resolveKey({ keyText: encryption.keyText, system, gameTitle }));
+                logGood(phrase('Encrypted {count} data, 3D model and effect files.', { count }));
+            }
             const nwPlatform = platform === 'mac' ? 'osx' : platform;
             const browserGame = platform === 'web' || platform === 'online';
             const label = phrase(platform === 'online' ? 'Online Server' : platform === 'mac' ? 'macOS' : platform === 'win' ? 'Windows' : platform === 'web' ? 'Web (HTML5)' : 'Linux');

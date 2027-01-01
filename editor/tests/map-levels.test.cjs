@@ -113,7 +113,7 @@ test('a crossing waits where it is for the map there to stand built, held still,
     // No fall gathers speed past a falling body's own: 55 m/s, a tile being 0.6 m.
     assert.ok(Math.abs(ctx.ReactorPhysics.TERMINAL_FALL - 55 / 0.6 / 60) < 1e-9);
     const physics = fs.readFileSync(path.join(root, 'runtime/reactor_physics.js'), 'utf8');
-    assert.match(physics, /vz = Math\.max\(-this\.TERMINAL_FALL, vz - this\.gravityPerFrame\(settings\)\);/);
+    assert.match(physics, /vz = Math\.max\(-\(chute \|\| this\.TERMINAL_FALL\), vz - this\.gravityPerFrame\(settings\)\);/);
 });
 
 test('an event\'s transfer, a forced route, a battle on the map or a map with no such map keeps the player here', () => {
@@ -132,7 +132,7 @@ test('an event\'s transfer, a forced route, a battle on the map or a map with no
     assert.equal(p.leaveByLevel(), false);
     const source = fs.readFileSync(path.join(root, 'runtime/reactor_objects_map.js'), 'utf8');
     // (Not while a transfer is under way already: an opening's crossing, checked first, has the step.)
-    assert.match(source, /if \(\(sceneActive \|\| this\.crossesWhileFading\(\)\) && !this\.isTransferring\(\) && !this\._openingPending\) this\.leaveByLevel\(\);/, 'asked each update the player is played, and while the screen fades in');
+    assert.match(source, /const canCross = sceneActive \|\| this\.crossesWhileFading\(\);[\s\S]{0,300}?if \(canCross && !this\.isTransferring\(\) && !this\._openingPending\) this\.leaveByLevel\(\);/, 'asked each update the player is played, and while the screen fades in');
 });
 
 function edges() {
@@ -754,4 +754,31 @@ test('a closed room clips level bodies inside the room and windows them through 
     p.performTransfer();
     assert.deepEqual([p.x, p.y, p._realY], [3, 4, 3.25], 'target tile (5-2, 5-1) preserved so step finishes forward');
     N.crossing = null; N.live = null; E.Levels.bodies = null; E.Levels.main = null; N.records.delete(2);
+});
+
+test('Levels.applyClip isolates shared cached model materials so clipping a level never hides models on later maps', () => {
+    const L = R.Levels;
+    const origInst = R.instanceModelMaterial;
+    const origList = R.listModelMaterial;
+    const listed = [];
+    R.instanceModelMaterial = (m) => ({ userData: {}, clonedFrom: m });
+    R.listModelMaterial = (sc, m) => listed.push([sc, m]);
+    try {
+        const templateMat = { userData: {} };
+        const sharedTreeMat = { __rrShared: true, __rrSource: templateMat, userData: {} };
+        const treeMeshA = { material: sharedTreeMat };
+        const treeMeshB = { material: sharedTreeMat };
+        const aboveScene = { _scene: { children: [treeMeshA, treeMeshB] } };
+        L.applyClip(aboveScene, 0, 25, 1, false, null);
+        // The globally cached shared model material must NEVER be mutated with a non-zero level clip!
+        assert.equal(sharedTreeMat.__rrLvlClip, undefined, 'shared cached model material stays unclipped for other maps');
+        assert.notEqual(treeMeshA.material, sharedTreeMat, 'above-level mesh gets an isolated per-body clone');
+        assert.equal(treeMeshA.material, treeMeshB.material, 'multiple instances of the same model in the same level body share one clone');
+        assert.deepEqual(Array.from(treeMeshA.material.__rrLvlClip.value), [0, 25, 1]);
+        assert.equal(aboveScene._scene.__rrMatDirty, true, 'WebGPU prepareScene is notified of the swapped clone');
+        assert.equal(listed.length, 1, 'isolated clone is registered on the level scene for teardown');
+    } finally {
+        R.instanceModelMaterial = origInst;
+        R.listModelMaterial = origList;
+    }
 });

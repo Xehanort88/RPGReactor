@@ -69,8 +69,8 @@ test('the editor wires the Play 3D Effect command and the Effects section', () =
     for (const method of ['renderEffectList()', 'renderEffectForm()', 'addModelEffect(extra = null)', 'deleteModelEffect()', '_placeEffectAnchor(event)', '_playEffectPreview(raw)', '_updateEffectPreview()']) {
         assert.ok(db3d.includes('    ' + method), method);
     }
-    assert.match(db3d, /static mergeSidecar\(previousText, animations, parts, pivots, effects, transform, collision, surface, door\)/);
-    assert.match(db3d, /this\.customPivots, this\.rawEffects, this\.rawTransform, this\.rawCollision, this\.rawSurface, this\.rawDoor\)\);/);
+    assert.match(db3d, /static mergeSidecar\(previousText, animations, parts, pivots, effects, transform, collision, surface, door, shading\)/);
+    assert.match(db3d, /this\.customPivots, this\.rawEffects, this\.rawTransform, this\.rawCollision, this\.rawSurface, this\.rawDoor, this\.rawShading\)\);/);
     assert.match(db3d, /mode === 'fxanchor' && stationary/);
     assert.match(db3d, /if \(effect\.effect\) \{\s*const raw = this\.rawEffects\.find/);
     const html = read('editor/index.html');
@@ -90,7 +90,7 @@ test('the picker previews on black by default and does not scroll', () => {
 
 test('a model base transform wraps every instance and effects carry a turn', () => {
     const transform = Reactor3D.readModelTransform({ transform: { offset: [1, '2', 'x'], rotate: [0, 90, 0], scale: '2' } });
-    assert.deepEqual(transform, { offset: [1, 2, 0], rotate: [0, 90, 0], scale: 2, surface: null, look: null });
+    assert.deepEqual(transform, { offset: [1, 2, 0], rotate: [0, 90, 0], scale: 2, surface: null, look: null, shading: 'standard' });
     assert.equal(Reactor3D.isIdentityTransform(Reactor3D.readModelTransform({})), true);
     assert.equal(Reactor3D.isIdentityTransform(transform), false);
     const effects = Reactor3D.readModelEffects({ effects: [{ name: 'a', animation: 1, rotate: [10, 'b', 30], scale: 2 }] });
@@ -116,7 +116,7 @@ test('the 3D editor card chooses model, parts, bones and effects, and edits each
     assert.match(db3d, /r3dcard\.groupModel[\s\S]*?r3dcard\.groupBones[\s\S]*?r3dfx\.title/, 'chooser groups by type');
     assert.match(db3d, /mode = 'fxdrag';/);
     assert.match(db3d, /repeat: !!rule\.repeat,/);
-    assert.match(db3d, /this\.customPivots, this\.rawEffects, this\.rawTransform, this\.rawCollision, this\.rawSurface, this\.rawDoor\)\);/);
+    assert.match(db3d, /this\.customPivots, this\.rawEffects, this\.rawTransform, this\.rawCollision, this\.rawSurface, this\.rawDoor, this\.rawShading\)\);/);
     assert.doesNotMatch(db3d, /class="r3d-card-part"/, 'the native select is gone');
     const select = require(path.join(editorRoot, 'src', 'utils', 'SearchSelect.js'));
     assert.equal(typeof select.create, 'function');
@@ -157,7 +157,7 @@ test('effects play on their own by state, and scale proportionally or per axis',
     assert.deepEqual(stopped, ['a']);
 
     const runtime = source3D();
-    assert.match(runtime, /Reactor3D\.updateTriggeredEffects\(holder, character, \{/);
+    assert.match(runtime, /Reactor3D\.updateTriggeredEffects\(holder, character, (?:fxState|\{)/);
     assert.match(runtime, /this\._handle\.setScale\(uniform \* axes\[0\], uniform \* axes\[1\], uniform \* axes\[2\]\);/);
     assert.match(read('runtime/reactor_main.js'), /runtime revision: \d{8}\.\d+/);
     const db3d = read('editor/src/database/Database3DEditor.js');
@@ -205,7 +205,7 @@ test('video effects, mesh collision, repeat and player-relative controls are wir
     assert.match(db3d, /class="r3d-fx-type"/);
     assert.match(db3d, /_playVideoPreview\(raw\) \{/);
     assert.match(db3d, /class="r3d-tcard-collision"/);
-    assert.match(db3d, /this\.rawTransform, this\.rawCollision, this\.rawSurface, this\.rawDoor\)\);/);
+    assert.match(db3d, /this\.rawTransform, this\.rawCollision, this\.rawSurface, this\.rawDoor, this\.rawShading\)\);/);
     const editor3d = read('editor/src/MapEditor3D.js');
     assert.match(editor3d, /animateModels\(now\) \{/);
     assert.match(editor3d, /ray\.intersectBox\(box, point\)/, 'props pick by bounding box');
@@ -288,9 +288,9 @@ test('anchored Effekseer effects go into the 3D scene at the anchor, in world un
     assert.equal(+play.rotation[1].toFixed(4), +(Math.PI / 2).toFixed(4));
     const source = source3D();
     assert.match(source, /Graphics\.effekseer[\s\S]*efx\.drawHandle\(handle\)/, 'drawn with the overlay context: Effekseer cannot draw on the scene\'s WebGL 2 one, and a second context fights the first');
-    assert.match(source, /ctx\.drawImage\(overlay, drawX, overlay\.height - drawY - drawH, drawW, drawH, 0, 0, drawW, drawH\)/, 'the effect\'s own box is copied out of the overlay canvas');
+    assert.match(source, /ctx\.drawImage\(overlay, drawX, overlay\.height - drawY - drawH, drawW, drawH, 0, (?:dstY|0), drawW, drawH\)/, 'the effect\'s own box is copied out of the overlay canvas');
     assert.match(source, /gl\.scissor\(drawX, drawY, drawW, drawH\)/, 'and only that box is drawn');
-    assert.match(fs.readFileSync(path.join(repoRoot, 'runtime', 'reactor_sprites.js'), 'utf8'), /if \(this\._reactorInScene\) return;/, 'the hidden sprite leaves the handle alone');
+    assert.match(fs.readFileSync(path.join(repoRoot, 'runtime', 'reactor_sprites.js'), 'utf8'), /if \(this\._reactorInScene && !this\._reactorFloor\) return;/, 'the hidden sprite leaves the handle alone');
     assert.match(source, /standQuad\(mesh, world, camera\) \{[\s\S]*mesh\.lookAt\(target\)/, 'a big vertical plane standing on the anchor, facing the camera');
     assert.match(source, /gl_FragCoord\.xy \/ resolution/, 'sampled in screen space');
     assert.match(fs.readFileSync(path.join(repoRoot, 'runtime', 'reactor_sprites.js'), 'utf8'), /Reactor3D\.EffekseerScene\.render\(state\.viewport\)/, 'drawn before the passes');
@@ -401,7 +401,7 @@ test('an in-scene effect is drawn as its own screen box at full resolution, smal
     assert.match(editor, /if \(play\.quad && play\.layer && play\.layer\.active\) return true;/, 'and a playing effect keeps the view rendering at full rate');
     // three allocates a canvas texture immutably at its first size: a resized source must get a new GL texture.
     assert.match(editor, /if \(play\.texWidth !== source\.width \|\| play\.texHeight !== source\.height\) \{[\s\S]*?play\.quad\.texture\.dispose\(\);/, 'the editor lets go of the texture when its canvas changes size');
-    assert.match(runtime, /scratch\.height = drawH;[\s\S]*?play\.quad\.texture\.dispose\(\);\s*\}/, 'so does the game when the box changes size');
+    assert.match(runtime, /scratch\.height = (?:Math\.max\(scratch\.height, needH\)|drawH);[\s\S]{0,400}?play\.quad\.texture\.dispose\(\);/, 'so does the game when the box changes size');
 });
 
 test('a map with models is drawn under one depth buffer, in the editor and the game', () => {

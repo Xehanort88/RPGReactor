@@ -76,7 +76,7 @@ test('the light loop reads the sun from the same two samplers as the rows, and t
         assert.match(glsl, /\treturn sum \+ left;\n\}/, 'past every cascade, lit');
     }
     // One tap shows each texel's step: the weak tier filters the sun with four.
-    assert.match(Reactor3D.lightGlsl(true, 1), /for \(int i = 0; i < 4; i\+\+\) \{\n\t\tvec2 q = s\.xy \+ vec2\(i == 0 \|\| i == 2 \? -h : h, i < 2 \? -h : h\);/);
+    assert.match(Reactor3D.lightGlsl(true, 1), /for \(int i = 0; i < 4; i\+\+\) \{\n\t\tvec2 q = clamp\(s\.xy \+ vec2\(i == 0 \|\| i == 2 \? -h : h, i < 2 \? -h : h\), vec2\(0\.002\), vec2\(0\.998\)\);/);
     // The half-size light pass hands its own normal in, as it does for the volume.
     assert.match(source3D(), /\.replace\("rrSunNormal = cross\(dFdx\(p\), dFdy\(p\)\);", "rrSunNormal = rrPassNormal;"\)/);
     assert.ok(Reactor3D.SUN_SHADOW_NORMAL_OFFSET >= 1 && Reactor3D.SUN_SHADOW_BIAS_TEXELS <= 1, 'a small depth offset, the rest off the surface');
@@ -109,7 +109,7 @@ test('a casting sun lights only the side of a face turned to it, and draws build
     assert.match(glsl, /#ifdef RR_SUN_FACING\n[^#]*rrSF = smoothstep/, 'the facing only where the switch is set');
     // Nor rocks: their facets straddled the turn as a hillside's did (the owner saw triangles on them).
     const worldSource = fs.readFileSync(path.join(repoRoot, 'runtime', 'reactor_3d_world.js'), 'utf8');
-    assert.match(worldSource, /if \(both === "rock" \|\| both === "both"\) material\.__reactorRock = true;/);
+    assert.match(worldSource, /if \(both === "rock" \|\| both === "both" \|\| both === "solid"\) material\.__reactorRock = true;/);
     assert.match(lightingSource, /this\.__reactorRock \? "\|cutaway\|rock" : "\|cutaway"/, 'a program of their own');
     // A neighboring map's rocks are meshed in the background, the near ones too (a quarter-second frame mid-ride).
     assert.match(worldSource, /if \(pool && \(this\._staged \|\| distance > Reactor3D\.ROCK_NEAR\)\)/);
@@ -321,7 +321,7 @@ test('both light packers mark a sun, the map, the editor and the battle room all
     const source = source3D();
     assert.match(source, /lightY: y, spot, beam, sun, dir: sunDir, ax, ay, az, cosHalf, width,/, 'syncVolumeLights marks it too, with its direction');
     // The sun takes no cube row while its cascades cast; the rows go to the lamps.
-    assert.match(source, /const sunJobs = this\._planSun\(sun, focus, scene, staticChange, dynamicChange, quality, rush\);\n\s*const wanted = \[\];\n\s*for \(const candidate of this\._candidates\) \{\n\s*if \(sunJobs && candidate === sun\) continue;/);
+    assert.match(source, /const sunJobs = this\._planSun\(sun, focus, scene, staticChange, dynamicChange, quality, rush\);[\s\S]{0,700}?const candidate = this\._candidates\[ci\];\r?\n\s*if \(sunJobs && candidate === sun\) continue;/);
     // Drawn from the sentinel's flush with the casters swapped, inside the passes that already draw the rows.
     assert.match(source, /for \(const cascade of sunStatics\) \{\n\s*const camera = this\._renderSunCascade\(renderer, scene, this\._sun\.cascades\.indexOf\(cascade\), cascade,\n\s*cascade\.want \|\| cascade\.pose, Reactor3D\.SHADOW_LAYER_STATIC, this\._static, false\);/);
     assert.match(source, /Reactor3D\.SHADOW_LAYER_DYNAMIC, roots, true\);/);

@@ -10,8 +10,8 @@ test('non-humanoid presets normalize, serialize, randomize deterministically and
     for (const k of Forms.KINDS) {
         const r = Q.Creature.kindRecipe(k.kind);
         assert.equal(r.morphology, k.form);
-        assert.deepEqual(Q.Model.normalize(JSON.parse(JSON.stringify(r))), r);
-        assert.deepEqual(Q.Model.normalize({ plan: 'quadruped', kind: k.kind }), r);
+        assert.deepEqual(Q.Model.normalize(JSON.parse(JSON.stringify(r))), {...r,shading:'standard'});
+        assert.deepEqual(Q.Model.normalize({ plan: 'quadruped', kind: k.kind }), {...r,shading:'standard'});
         assert.deepEqual(Q.Creature.randomRecipe(123, k.kind), Q.Creature.randomRecipe(123, k.kind));
         for (const s of Forms.SLIDERS) {
             const n = Q.Creature.normalizeRecipe({ ...r, [s.key]: Infinity });
@@ -208,4 +208,12 @@ test('centipede forcipules and dolphin flippers are rooted in the body', () => {
         const fin = d.parts.find(p => p.name === name);
         assert.ok(fin && near(fin, dBody) < 0.01, name + ' rooted in the body');
     }
+});
+
+test('an animal keeps its colors when the human body is loaded: a person\'s chest shading never reaches it', () => {
+    // A spider's body has fewer points than a person's; the shading wrote numbers that are none past its end, and it drew black.
+    const Shading = require('../src/forge/Character3D/CharacterShading.js');
+    const body = { name: 'Body', positions: new Float32Array(9), normals: new Float32Array([0, 1, 0, 0, 1, 0, 0, 1, 0]) }, ao = { 0: new Float32Array([1, .5, .25]) };
+    Shading.chestFromBody([body], ao, { vertexCount: 6, body: { source: new Uint32Array([0, 1, 2, 3, 4, 5]) } });
+    assert.deepEqual(Array.from(ao[0]), [1, .5, .25]);
 });

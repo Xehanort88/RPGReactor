@@ -2174,7 +2174,7 @@ class EventCommandList {
 
                 const balloonNames = [
                     'Exclamation', 'Question', 'Music Note', 'Heart', 'Anger',
-                    'Sweat', 'Cobweb', 'Silence', 'Light Bulb', 'Zzz',
+                    'Sweat', 'Cobweb', 'Silence¦status', 'Light Bulb', 'Zzz',
                     'User-defined 1', 'User-defined 2', 'User-defined 3',
                     'User-defined 4', 'User-defined 5'
                 ];
@@ -2455,8 +2455,8 @@ class EventCommandList {
             case 104: {
                 // Select Item
                 const varId = params[0] || 1;
-                const itemTypes = { 1: 'Regular', 2: 'Key', 3: 'Hidden A', 4: 'Hidden B' };
-                description = `${tt('Variable')} ${this._fmtVar(varId)}, ${tt(itemTypes[params[1]] || 'Key')} ${tt('Item')}`;
+                const itemTypes = { 1: 'Regular Item', 2: 'Key Item', 3: 'Hidden Item A', 4: 'Hidden Item B' };
+                description = `${tt('Variable')} ${this._fmtVar(varId)}, ${tt(itemTypes[params[1]] || 'Key Item')}`;
                 break;
             }
             case 105: {
@@ -2823,6 +2823,8 @@ class EventCommandList {
                 if (charId === 0) charName = tt('This Event');
                 else if (charId > 0) charName = this._fmtEvent(charId);
                 description = `${charName}, ${tt('Anim')} ${this._fmtAnim(animId)}`;
+                const layer = typeof ShowAnimationEditor !== 'undefined' ? ShowAnimationEditor.layerName(params[3], tt) : '';
+                if (layer) description += `, ${layer}`;
                 if (wait) description += ` (${tt('Wait')})`;
                 break;
             }

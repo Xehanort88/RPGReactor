@@ -309,8 +309,8 @@ Import a project folder (`Data/*.rxdata`) or a released game (`Game.rgssad`).
 
 | XP | Becomes |
 | --- | --- |
-| Tileset image (8 tiles wide) | MZ B–E sheets, cut into their two 8-wide columns; tile ids shift by 384 |
-| Autotiles (96×128, or 3 frames when animated) | MZ A2 kinds; animated ones become A1 water kinds. The 48 shapes are shared. |
+| Tileset image (8 tiles wide) | Sheets B–G, cut into their two 8-wide columns; tile ids shift by 384. See [Tall tilesets](#tall-tilesets) |
+| Autotiles (96×128, or 3 frames when animated) | MZ A2 kinds; animated ones become A1 water kinds. The 48 shapes are shared. An image one tile high is one tile a frame. |
 | Passages, priorities, terrain tags | MZ flags; a priority above 0 is ☆ |
 | Panorama, fog, battleback (on the tileset) | Map parallax, a `<rrFog: …>` map note, map battleback |
 | Character sheets (one character, 4 frames) | `$Name[f4]` with `rrMultiFrames` |
@@ -324,7 +324,39 @@ Import a project folder (`Data/*.rxdata`) or a released game (`Game.rgssad`).
 
 Images in JPEG and BMP are decoded before they are cut.
 
+### Tall tilesets
+
+One tileset holds 1536 tiles of an XP image (192 rows, 6144 pixels). A taller image becomes several tilesets, named after the first: `Outside`, `Outside (2)`, and so on. Each map uses one that has all its tiles. Sheet B is the top of the image in all of them, and together they hold the whole image.
+
+A map that shows tiles from too many parts of the image gets a tileset of its own, named after the map: `Outside (Map012)`. If it shows more than 1535 different tiles, the rest are left blank and the Import Report says how many.
+
 **RR_XpCompat** is installed with every XP game. It keeps XP's rules where MZ's differ: fog, event opacity, blend and hue (set by a comment on the page's first line), Prepare/Execute Transition, Button Input, Wait for Move's Completion, Change Windowskin, XP damage formulas and the 40 fps walking pace. Its settings are in the Plugin Manager.
+
+### Pokémon Essentials
+
+An Essentials game (version 19 or later) keeps its real data outside XP's database, in `Data/*.dat`. The import reads those files from your copy of the game and adds them to the database, after XP's own records:
+
+| Essentials | Becomes |
+| --- | --- |
+| Types | Elements; weaknesses, resistances and immunities as Element Rate traits |
+| Moves | Skills of the type *Moves*, with a damage formula, accuracy, priority and PP |
+| Items | Items with their icons; healing amounts come from the game's own item script |
+| Species | Classes with stats for every level, moves learned, the level they evolve at and the machines they can use |
+| Trainers | Troops |
+| Wild Pokémon | Troops and map encounters; region 1 is painted on grass, region 2 on water |
+| Each Pokémon a trainer or a map uses | An enemy with a level and its front picture |
+
+**RR_PokemonEssentials** runs the events: trainer and wild battles, catching, the bag and marts, receiving Pokémon, storage, badges, coins, the Pokémon Center, temporary and `s:` switches, ledges and the message codes. Battles are one against one in Reactor's own battle screen. Records keep the game's name for them in their note (`<rrKey: POTION>`), which is how events find them: leave it there when you edit one.
+
+What it does not have:
+
+- the Battle Frontier, contests, Safari Zone, Day Care, phone, Pokédex, mini-games, surfing, bridges and fishing; their calls stay in the events as comments
+- abilities, held items, natures, effort values, genders and forms that change in play
+- moves with effects of their own: they do their damage, or nothing. The Import Report counts them (`movesSimplified`)
+- a choice of which move to forget: a new one is added to those a Pokémon knows
+- switching Pokémon during a battle, other than when one faints
+
+Games made with version 18 or earlier import as other XP games do.
 
 ## RPG Maker VX
 

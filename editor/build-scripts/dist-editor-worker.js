@@ -153,7 +153,18 @@ function isTransientTemplateEntry(relPath, entry) {
     if (normalized === 'save' || normalized.startsWith('save/')) return true;
     if (normalized === 'reactor-builder' || normalized.startsWith('reactor-builder/')) return true;
     if (normalized === 'forge/voiceover_studio/revoice' || normalized.startsWith('forge/voiceover_studio/revoice/')) return true;
+    if (normalized === 'forge/voiceover_studio/recordings' || normalized.startsWith('forge/voiceover_studio/recordings/')) return true;
+    if (/^forge\/voiceover_studio\/take-[^/]+\.(?:wav|ogg|mp3|flac)$/i.test(normalized)) return true;
+    if (normalized === 'forge/music_generator/takes' || normalized.startsWith('forge/music_generator/takes/')) return true;
+    if (normalized === 'forge/music_generator/audio' || normalized.startsWith('forge/music_generator/audio/')) return true;
     if (/^data\/Test_.*\.json$/.test(normalized)) return true;
+    return false;
+}
+
+/** Non-runtime demo/example/site/test directories inside staged node_modules packages. */
+function isNonRuntimeNodeModuleEntry(relPath, entry) {
+    const normalized = String(relPath || '').replace(/\\/g, '/').replace(/^\/+/, '');
+    if (/^(?:demo|demos|example|examples|site|test|tests|__tests__|docs)(?:\/|$)/i.test(normalized)) return true;
     return false;
 }
 
@@ -508,6 +519,27 @@ function normalizeArchiveEntries(root, when = new Date('2000-01-01T00:00:00.000Z
     visit(root);
 }
 
+/** Chromium locale packs needed for RPG Reactor's 18 supported editor languages (drops 40+ unused locales and .pak.info). */
+const KEEP_NW_LOCALE_PAKS = new Set([
+    'en-US.pak', 'en-GB.pak', 'ar.pak', 'de.pak', 'el.pak', 'es.pak', 'es-419.pak',
+    'fr.pak', 'id.pak', 'it.pak', 'ja.pak', 'ko.pak', 'pl.pak', 'pt-BR.pak',
+    'pt-PT.pak', 'ru.pak', 'th.pak', 'tr.pak', 'vi.pak', 'zh-CN.pak', 'zh-TW.pak',
+]);
+
+function pruneUnusedNwLocales(appDir) {
+    const localesDir = path.join(appDir, 'locales');
+    if (!fs.existsSync(localesDir)) return;
+    let removed = 0;
+    for (const entry of fs.readdirSync(localesDir, { withFileTypes: true })) {
+        if (!entry.isFile()) continue;
+        if (!KEEP_NW_LOCALE_PAKS.has(entry.name)) {
+            fs.rmSync(path.join(localesDir, entry.name), { force: true });
+            removed++;
+        }
+    }
+    if (removed > 0) logDim(`  Pruned ${removed} unused Chromium locale files from locales/.`);
+}
+
 function createArchive(archiveName, sourceDir, innerDirName, preserveSymlinks) {
     const outPath = path.join(outputDir, archiveName);
     logInfo(phrase('Creating archive: {file}', { file: archiveName }));
@@ -526,7 +558,7 @@ function createArchive(archiveName, sourceDir, innerDirName, preserveSymlinks) {
             env: { ...process.env, TZ: 'UTC' }, stdio: 'pipe'
         });
     } else {
-        const flags = preserveSymlinks ? '-qryX' : '-qrX';
+        const flags = preserveSymlinks ? '-9qryX' : '-9qrX';
         execFileSync('zip', [flags, outPath, innerDirName], {
             cwd: sourceDir, env: { ...process.env, TZ: 'UTC' }, stdio: 'pipe'
         });
@@ -570,7 +602,7 @@ function createNwPackage(sourceDir, destPath) {
             env: { ...process.env, TZ: 'UTC' }, stdio: 'pipe'
         });
     } else {
-        execFileSync('zip', ['-qrX', destPath, '.'], {
+        execFileSync('zip', ['-9qrX', destPath, '.'], {
             cwd: sourceDir, env: { ...process.env, TZ: 'UTC' }, stdio: 'pipe'
         });
     }
@@ -1344,6 +1376,9 @@ function buildWeb(stageRoot, stagingDir) {
         fs.rmSync(path.join(stageRoot, dir, 'save'), { recursive: true, force: true });
         fs.rmSync(path.join(stageRoot, dir, 'reactor-builder'), { recursive: true, force: true });
         fs.rmSync(path.join(stageRoot, dir, 'forge', 'voiceover_studio', 'revoice'), { recursive: true, force: true });
+        fs.rmSync(path.join(stageRoot, dir, 'forge', 'voiceover_studio', 'recordings'), { recursive: true, force: true });
+        fs.rmSync(path.join(stageRoot, dir, 'forge', 'music_generator', 'takes'), { recursive: true, force: true });
+        fs.rmSync(path.join(stageRoot, dir, 'forge', 'music_generator', 'audio'), { recursive: true, force: true });
         const stagedDataDir = path.join(stageRoot, dir, 'data');
         if (fs.existsSync(stagedDataDir)) {
             for (const name of fs.readdirSync(stagedDataDir)) {
@@ -1366,6 +1401,8 @@ function buildWeb(stageRoot, stagingDir) {
             fs.copyFileSync(src, path.join(stageRoot, file));
         }
     }
+    // Storefront promo image is never loaded by the desktop or web editor UI.
+    fs.rmSync(path.join(stageRoot, 'images', 'rpg-reactor-itch.png'), { force: true });
 
     // NW.js derives the Chromium user-data directory from the manifest's
     // `name`, and Chromium migrates a profile forward ONLY: one run of a
@@ -1428,17 +1465,17 @@ function buildWeb(stageRoot, stagingDir) {
     fs.mkdirSync(path.join(stageRoot, 'libs'), { recursive: true });
     fs.copyFileSync(path.join(gifJsPath, 'dist', 'gif.js'), path.join(stageRoot, 'libs', 'gif.js'));
     fs.copyFileSync(path.join(gifJsPath, 'dist', 'gif.worker.js'), path.join(stageRoot, 'libs', 'gif.worker.js'));
-    copyDirRecursive(gifJsPath, path.join(stageRoot, 'node_modules', 'gif.js'));
-    copyDirRecursive(gifuctPath, path.join(stageRoot, 'node_modules', 'gifuct-js'));
-    copyDirRecursive(schemaParserPath, path.join(stageRoot, 'node_modules', 'js-binary-schema-parser'));
-    copyDirRecursive(oxipngPath, path.join(stageRoot, 'node_modules', '@jsquash', 'oxipng'));
-    copyDirRecursive(wasmFeatureDetectPath, path.join(stageRoot, 'node_modules', 'wasm-feature-detect'));
-    copyDirRecursive(pngjsPath, path.join(stageRoot, 'node_modules', 'pngjs'));
+    copyDirRecursive(gifJsPath, path.join(stageRoot, 'node_modules', 'gif.js'), isNonRuntimeNodeModuleEntry);
+    copyDirRecursive(gifuctPath, path.join(stageRoot, 'node_modules', 'gifuct-js'), isNonRuntimeNodeModuleEntry);
+    copyDirRecursive(schemaParserPath, path.join(stageRoot, 'node_modules', 'js-binary-schema-parser'), isNonRuntimeNodeModuleEntry);
+    copyDirRecursive(oxipngPath, path.join(stageRoot, 'node_modules', '@jsquash', 'oxipng'), isNonRuntimeNodeModuleEntry);
+    copyDirRecursive(wasmFeatureDetectPath, path.join(stageRoot, 'node_modules', 'wasm-feature-detect'), isNonRuntimeNodeModuleEntry);
+    copyDirRecursive(pngjsPath, path.join(stageRoot, 'node_modules', 'pngjs'), isNonRuntimeNodeModuleEntry);
     // Steam (src/steam/SteamBridge.js): the Node-API addon and Valve's steam_api library for each desktop system,
     // loaded only when Steam starts the editor. Not the Windows import library (.lib), which only a compiler reads.
     const steamworksPath = dependencyPath('steamworks.js');
     if (!steamworksPath) throw new Error('Editor runtime dependencies are missing. Run npm ci before packaging the editor.');
-    copyDirRecursive(steamworksPath, path.join(stageRoot, 'node_modules', 'steamworks.js'));
+    copyDirRecursive(steamworksPath, path.join(stageRoot, 'node_modules', 'steamworks.js'), isNonRuntimeNodeModuleEntry);
     fs.rmSync(path.join(stageRoot, 'node_modules', 'steamworks.js', 'dist', 'win64', 'steam_api64.lib'), { force: true });
     // The npm Windows addon stops NW.js the moment it loads; ours finds Node-API in node.dll (build-scripts/steamworks-nw).
     fs.copyFileSync(path.join(__dirname, 'steamworks-nw', 'steamworksjs.win32-x64-msvc.node'),
@@ -1452,7 +1489,7 @@ function buildWeb(stageRoot, stagingDir) {
     const runtimeSrc = runtimeCandidates.find(candidate => fs.existsSync(path.join(candidate, 'reactor_main.js')));
     if (runtimeSrc) {
         const requiredRuntimeFiles = [
-            'reactor_main.js', 'reactor_json.js', 'reactor_core.js', 'reactor_core_display.js', 'reactor_core_io.js', 'reactor_target_flash.js', 'reactor_features.js', 'reactor_3d.js', 'reactor_3d_lighting.js', 'reactor_3d_models.js', 'reactor_3d_effects.js', 'reactor_3d_world.js', 'reactor_3d_speech.js', 'reactor_3d_foliage.js', 'reactor_3d_doors.js', 'reactor_3d_surround.js', 'reactor_3d_vehicles.js', 'reactor_3d_rider.js', 'reactor_managers.js', 'reactor_text.js',
+            'reactor_main.js', 'reactor_json.js', 'reactor_core.js', 'reactor_core_display.js', 'reactor_core_io.js', 'reactor_target_flash.js', 'reactor_features.js', 'reactor_3d.js', 'reactor_3d_lighting.js', 'reactor_3d_models.js', 'reactor_3d_effects.js', 'reactor_3d_world.js', 'reactor_3d_speech.js', 'reactor_3d_foliage.js', 'reactor_3d_doors.js', 'reactor_3d_surround.js', 'reactor_3d_vehicles.js', 'reactor_3d_rider.js', 'reactor_3d_particles.js', 'reactor_3d_webgpu.js', 'reactor_managers.js', 'reactor_text.js',
             'reactor_objects.js', 'reactor_objects_actions.js', 'reactor_objects_battlers.js', 'reactor_objects_map.js', 'reactor_objects_interpreter.js', 'reactor_objects_followers.js', 'reactor_objects_legacy.js',
             'reactor_hdr_overlay.js', 'reactor_scenes.js', 'reactor_sprites.js', 'reactor_picture_extensions.js', 'reactor_screen_fx.js',
             'reactor_media_surfaces.js', 'reactor_quests.js', 'reactor_steam.js', 'reactor_image_layers.js', 'reactor_controls.js', 'reactor_physics.js', 'reactor_rig_motions.js',
@@ -1548,6 +1585,7 @@ function buildWeb(stageRoot, stagingDir) {
                     // macOS app payload is copied into the branded .app bundle
                     // during finalization below.
                 } else if (plat === 'win' || plat === 'linux') {
+                    pruneUnusedNwLocales(appDir);
                     // Keep nw.exe/nw clean for playtest. The editor payload is
                     // appended to the branded executable instead of placed in
                     // package.nw, because package.nw contaminates sibling NW

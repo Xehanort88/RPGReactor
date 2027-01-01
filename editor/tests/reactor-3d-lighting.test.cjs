@@ -323,7 +323,9 @@ test('the renderer is told to light the scene every frame', () => {
     const sprites = fs.readFileSync(
         path.join(repoRoot, 'runtime', 'reactor_sprites.js'), 'utf8');
     assert.match(sprites, /Spriteset_Map\.prototype\.updateReactor3DLights = function/);
-    assert.match(sprites, /Reactor3D\.setLights\(wants \? Reactor3D\.collectLights\(\) : \[\]\)/);
+    assert.match(sprites, /const lights = wants \? Reactor3D\.collectLights\(\) : \[\];[\s\S]{0,120}?Reactor3D\.setLights\(lights\);/);
+    // Gathered every time while a light moves, though the player stands still (a light on a moving arm).
+    assert.match(sprites, /const every = pMoving \|\| this\._rrLightsMoved \? qEvery : Math\.max\(qEvery, 4\);/);
     assert.match(sprites, /state\.scene\.syncLights\(focus\)/);
     // And what it borrowed is given back when the map goes.
     assert.match(sprites, /Reactor3D\.suppressFlatLighting\(false\);/);
@@ -418,7 +420,7 @@ test('the scene is told where to spend the budget', () => {
     const sprites = fs.readFileSync(
         path.join(repoRoot, 'runtime', 'reactor_sprites.js'), 'utf8');
     assert.match(sprites, /state\.scene\.syncLights\(focus\)/);
-    assert.match(sprites, /\$gamePlayer\._realX, y: \$gamePlayer\._realY/);
+    assert.match(sprites, /\$gamePlayer\._realX(?:,\s*y:\s*|;\s*focus\.y\s*=\s*)\$gamePlayer\._realY/);
 });
 
 test('a cone shines out of its source, not into it', () => {

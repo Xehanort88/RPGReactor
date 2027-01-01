@@ -1,0 +1,41 @@
+{
+  "transform": {
+    "offset": [
+      0,
+      0,
+      -0.0044
+    ]
+  },
+  "effects": [
+    {
+      "name": "Screen Light",
+      "animation": 0,
+      "anchor": {
+        "part": "",
+        "offset": [
+          0,
+          2,
+          0.55
+        ]
+      },
+      "scale": 1,
+      "loop": false,
+      "rotate": [
+        0,
+        0,
+        0
+      ],
+      "type": "light",
+      "trigger": "always",
+      "light": {
+        "type": "point",
+        "color": "#6ad4ff",
+        "radius": 5.5,
+        "intensity": 1.05,
+        "occlude": true,
+        "shadow": false,
+        "body": false
+      }
+    }
+  ]
+}

@@ -49,7 +49,7 @@
     //-------------------------------------------------------------------------
     // The format
 
-    R.DOOR_STYLES = ["plank", "panelled", "arched", "double", "gate"];
+    R.DOOR_STYLES = ["plank", "panelled", "arched", "double", "gate", "sliding"];
     R.DOOR_OPENS = ["auto", "action", "locked"];
     R.DOOR_MAX_WIDTH = 6;
     /** A leaf's height, in tiles (2.16 m under a 2.64 m doorway; the transom fills the rest). */
@@ -70,8 +70,13 @@
         close: { name: "door-close-02", volume: 60, pitch: 110 },
         locked: { name: "door-locked-01", volume: 80, pitch: 100 }
     };
+    R.SLIDING_SOUNDS = {
+        open: { name: "door-futuristic-01", volume: 80, pitch: 100 },
+        close: { name: "door-futuristic-02", volume: 72, pitch: 100 },
+        locked: { name: "door-locked-01", volume: 85, pitch: 100 }
+    };
     R.DOOR_LOCKED_TEXT = "It's locked.";
-    R.WINDOW_STYLES = ["cottage", "two", "arched", "plain"];
+    R.WINDOW_STYLES = ["cottage", "two", "arched", "plain", "beveled", "round", "oval", "triangle", "pointed"];
     R.SHUTTER_COLOUR = "#3f5f3a";
 
     const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
@@ -129,12 +134,14 @@
         if (shutters) out.shutters = shutters;
         if (shutters && raw.closed === true) out.closed = true;
         if (raw.flowerBox === true) out.flowerBox = true;
+        if (raw.glass === true) out.glass = true;
+        else { const g = hex(raw.glass); if (g) out.glass = g; }
         return out;
     };
 
     /** A sound a door makes: its own over its style's default. Null when silent. */
     R.doorSound = function(piece, key) {
-        const base = (piece && piece.style === "gate" ? R.GATE_SOUNDS : R.DOOR_SOUNDS)[key];
+        const base = (piece && piece.style === "gate" ? R.GATE_SOUNDS : piece && piece.style === "sliding" ? R.SLIDING_SOUNDS : R.DOOR_SOUNDS)[key];
         const own = piece && piece.sound ? piece.sound[key] : null;
         const sound = Object.assign({}, base, own || {});
         return sound.name ? sound : null;
@@ -278,42 +285,75 @@
         return out;
     };
 
-    /** A run of framed windows (one level, one turn, side by side) as boxes in the first one's frame. */
-    R.windowTrimBoxes = function(frame, n, wallMaterial, seed) {
-        const S = R.PIECE_STOREY, sill = 1.5, top = S - 1.4, F = frame.material || "Wood";
+    /** A run of framed windows (one level, one turn, side by side) as boxes/profiles in the first one's frame. */
+    R.windowTrimBoxes = function(frame, n, wallMaterial, seed, span) {
+        const S = R.PIECE_STOREY, sill = span ? span[0] : 1.5, top = span ? span[1] : (S - 1.4), F = frame.material || "Wood";
+        const openH = Math.max(0.2, top - sill);
+        const style = frame.style || "cottage";
         const out = [];
         const add = (material, box, tint) => out.push({ material, box, tint });
-        // The frame in the reveal round the glass, a mullion between cells.
-        add(F, [-0.02, sill, 0.3, 0.1, top, 0.7]);
-        add(F, [n - 0.1, sill, 0.3, n + 0.02, top, 0.7]);
-        add(F, [0, top - 0.12, 0.3, n, top, 0.7]);
-        add(F, [0, sill, 0.3, n, sill + 0.1, 0.7]);
-        for (let k = 1; k < n; k++) add(F, [k - 0.05, sill, 0.34, k + 0.05, top, 0.66]);
-        let glassTop = top - 0.12;
-        if (frame.style === "arched") {
-            const rise = Math.min(0.9, 0.35 + 0.25 * n), from = top - rise, m = Math.max(6, n * 5);
-            for (let i = 0; i < m; i++) {
-                const a = (i / m) * n, b = ((i + 1) / m) * n;
-                add(wallMaterial || F, [a, archAt((a + b) / 2, n, from, rise), 0, b, top, 1]);
+        const addShape = (material, extra, tint) => out.push(Object.assign({ material }, extra, tint ? { tint } : null));
+        const gTint = typeof frame.glass === "string" ? RGB(frame.glass) : null;
+        const shaped = style === "beveled" || style === "round" || style === "oval" || style === "triangle" || style === "pointed" || style === "arched";
+        if (shaped && R.windowProfile && R.ringLoops) {
+            const shift = pts => pts.map(([u, y]) => [u, y + sill]);
+            const hole0 = R.windowProfile(style, n, openH, 0);
+            const [wallOut, wallIn] = R.ringLoops(n, openH, hole0);
+            // Solid wall spandrels sealing the space between the rectangular wall cutout and the shaped opening.
+            addShape(wallMaterial || F, { ring2d: [shift(wallOut), shift(wallIn), 0, 1, false] });
+            // Machined perimeter bezel frame hugging the exact contour.
+            const bt = Math.min(0.11, Math.min(n, openH) * 0.085);
+            const holeShifted = shift(hole0);
+            const innerPts = shift(R.windowProfile(style, n, openH, bt));
+            addShape(F, { ring2d: [holeShifted, innerPts, 0.26, 0.74, false] });
+            // Classic glazing bars for arched windows only (keeping cottage-style charm without jagged steps).
+            if (style === "arched") {
+                const bar = 0.05;
+                const rise = Math.min(openH * 0.48, n * 0.5);
+                const springY = top - rise;
+                for (let k = 1; k < n; k++) add(F, [k - 0.045, sill + bt, 0.36, k + 0.045, springY, 0.64]);
+                for (let k = 0; k < n; k++) {
+                    add(F, [k + 0.5 - bar / 2, sill + bt, 0.41, k + 0.5 + bar / 2, springY, 0.59]);
+                    const h = springY - sill - bt;
+                    if (h > 0.3) for (const f of [1 / 3, 2 / 3]) add(F, [k + 0.1, sill + bt + h * f - bar / 2, 0.41, k + 0.9, sill + bt + h * f + bar / 2, 0.59]);
+                }
             }
-            glassTop = from;
-        }
-        // Glazing bars: a cottage window is six small panes a cell, a sash two.
-        const bar = 0.05;
-        for (let k = 0; k < n; k++) {
-            if (frame.style === "cottage" || frame.style === "arched") {
-                add(F, [k + 0.5 - bar / 2, sill + 0.1, 0.41, k + 0.5 + bar / 2, glassTop, 0.59]);
-                const h = glassTop - sill - 0.1;
-                for (const f of [1 / 3, 2 / 3]) add(F, [k + 0.1, sill + 0.1 + h * f - bar / 2, 0.41, k + 0.9, sill + 0.1 + h * f + bar / 2, 0.59]);
-            } else if (frame.style === "two") {
-                const mid = (sill + 0.1 + glassTop) / 2;
-                add(F, [k + 0.05, mid - 0.05, 0.4, k + 0.95, mid + 0.05, 0.6]);
+            if (frame.glass) {
+                addShape("Glass", { poly2d: [innerPts, 0.49, 0.51] }, gTint);
             }
+            // Traditional sills only on arched windows (or when a flower box is attached); sci-fi/geometric windows stay sleek & flush.
+            if (style === "arched" || frame.flowerBox) {
+                add(F, [-0.15, sill - 0.14, 1, n + 0.15, sill, 1.22]);
+                add(F, [0, sill - 0.08, -0.1, n, sill, 0.3]);
+            }
+        } else {
+            // The frame in the reveal round the glass, a mullion between cells.
+            add(F, [-0.02, sill, 0.3, 0.1, top, 0.7]);
+            add(F, [n - 0.1, sill, 0.3, n + 0.02, top, 0.7]);
+            add(F, [0, top - 0.12, 0.3, n, top, 0.7]);
+            add(F, [0, sill, 0.3, n, sill + 0.1, 0.7]);
+            for (let k = 1; k < n; k++) add(F, [k - 0.05, sill, 0.34, k + 0.05, top, 0.66]);
+            const glassTop = top - 0.12;
+            // Glazing bars: a cottage window is six small panes a cell, a sash two.
+            const bar = 0.05;
+            for (let k = 0; k < n; k++) {
+                if (style === "cottage") {
+                    add(F, [k + 0.5 - bar / 2, sill + 0.1, 0.41, k + 0.5 + bar / 2, glassTop, 0.59]);
+                    const h = glassTop - sill - 0.1;
+                    for (const f of [1 / 3, 2 / 3]) add(F, [k + 0.1, sill + 0.1 + h * f - bar / 2, 0.41, k + 0.9, sill + 0.1 + h * f + bar / 2, 0.59]);
+                } else if (style === "two") {
+                    const mid = (sill + 0.1 + glassTop) / 2;
+                    add(F, [k + 0.05, mid - 0.05, 0.4, k + 0.95, mid + 0.05, 0.6]);
+                }
+            }
+            if (frame.glass) {
+                addShape("Glass", { poly2d: [[[0.08, sill + 0.08], [n - 0.08, sill + 0.08], [n - 0.08, glassTop], [0.08, glassTop]], 0.49, 0.51] }, gTint);
+            }
+            // A sill out front and a board inside, a band over the head.
+            add(F, [-0.15, sill - 0.14, 1, n + 0.15, sill, 1.22]);
+            add(F, [0, sill - 0.08, -0.1, n, sill, 0.3]);
+            add(F, [-0.15, top, 1, n + 0.15, top + 0.16, 1.05]);
         }
-        // A sill out front and a board inside, a band over the head.
-        add(F, [-0.15, sill - 0.14, 1, n + 0.15, sill, 1.22]);
-        add(F, [0, sill - 0.08, -0.1, n, sill, 0.3]);
-        add(F, [-0.15, top, 1, n + 0.15, top + 0.16, 1.05]);
         if (frame.shutters) {
             const tint = RGB(frame.shutters), dark = tint.map(c => c * 0.72), w = Math.min(1.2, n / 2);
             const leaves = frame.closed ? [[0, n / 2], [n / 2, n]] : [[-w - 0.03, -0.03], [n + 0.03, n + w + 0.03]];
@@ -337,19 +377,29 @@
         return out;
     };
 
-    /** The pieces of a box list, one per material, standing where `at` stands and turned as it is. */
-    const trimPieces = (at, boxes, out) => {
+    /** The pieces of a shape/box list, one per material, standing where `at` stands and turned as it is. */
+    const trimPieces = (at, boxes, out, shapeOf) => {
         const byMaterial = new Map();
         for (const entry of boxes) {
             let list = byMaterial.get(entry.material);
             if (!list) byMaterial.set(entry.material, list = []);
-            list.push(entry.tint ? { box: entry.box, tint: entry.tint } : { box: entry.box });
+            const item = {};
+            if (entry.box) item.box = entry.box;
+            if (entry.ring2d) item.ring2d = entry.ring2d;
+            if (entry.poly2d) item.poly2d = entry.poly2d;
+            if (entry.curvedGlass) item.curvedGlass = entry.curvedGlass;
+            if (entry.tint) item.tint = entry.tint;
+            list.push(item);
         }
-        for (const [material, list] of byMaterial) out.push({ id: 0, kind: "trim", x: at.x, y: at.y, z: at.z, rot: at.rot, material, boxes: list });
+        for (const [material, list] of byMaterial) {
+            const p = { id: 0, kind: "trim", x: at.x, y: at.y, z: at.z, rot: at.rot, material, boxes: list };
+            if (shapeOf) p.shapeOf = shapeOf;
+            out.push(p);
+        }
     };
 
     /**
-     * Every door's and framed window's trim on a map, as pieces of kind
+     * Every door's, framed window's, and glazed viewport's trim on a map, as pieces of kind
      * "trim" (laid with the walls, never stood on). Cached against the
      * sidecar's own piece list.
      */
@@ -377,9 +427,10 @@
         for (const piece of list) {
             if (piece.kind !== "window" || !piece.frame || seen.has(piece)) continue;
             const { u } = R.doorAxes(piece.rot);
-            // One window: the same turn and the same frame throughout (a window edited on its own frames alone).
+            // One window: the same turn, height and the same frame throughout (a window edited on its own frames alone).
             const look = JSON.stringify(piece.frame);
-            const same = p => p && p.frame && p.rot === piece.rot && JSON.stringify(p.frame) === look;
+            const ph = R.pieceHeight ? R.pieceHeight("window", piece) : 5;
+            const same = p => p && p.frame && p.rot === piece.rot && (R.pieceHeight ? R.pieceHeight("window", p) : 5) === ph && JSON.stringify(p.frame) === look;
             let start = piece;
             for (let prev = at.get("window:" + (start.x - u[0]) + "," + (start.y - u[1]) + "," + start.z); same(prev) && !seen.has(prev); prev = at.get("window:" + (start.x - u[0]) + "," + (start.y - u[1]) + "," + start.z)) start = prev;
             let n = 0;
@@ -387,7 +438,26 @@
                 seen.add(next);
                 n++;
             }
-            trimPieces(start, R.windowTrimBoxes(start.frame, n, start.material, start.id), out);
+            const span = R.windowSpan ? R.windowSpan(start) : null;
+            trimPieces(start, R.windowTrimBoxes(start.frame, n, start.material, start.id, span), out);
+        }
+        // Freeform `viewport` shapes wear matching translucent glass panes automatically (unless glass: false or material is already Glass).
+        for (const piece of list) {
+            if (piece.kind !== "viewport" || piece.glass === false) continue;
+            if (R.materialLook && R.materialLook(piece.material).glass) continue;
+            const params = R.shapeParams ? R.shapeParams(piece) : { style: "beveled", sweep: 60, thick: 0.12 };
+            const gTint = typeof piece.glass === "string" ? RGB(piece.glass) : null;
+            if (params.style === "curved") {
+                const wallT = Math.max(0.02, Math.min(0.45, params.thick));
+                const railH = Math.max(0.04, Math.min(0.22, wallT * 0.7));
+                const rMid = 0.5 * (1 - wallT * 0.5);
+                trimPieces(piece, [{ material: "Glass", curvedGlass: [0.5, 0.5, rMid, railH * 0.85, 1 - railH * 0.85, 32, params.sweep], tint: gTint }], out, piece);
+            } else if (R.windowProfile && R.shapeSize) {
+                const [w, h] = R.shapeSize(piece);
+                const inset = Math.min(Math.min(w, h) * 0.42, Math.min(w, h) * Math.max(0.03, Math.min(0.45, params.thick)));
+                const gPts = R.windowProfile(params.style, w, h, Math.max(0, inset - 0.01)).map(([u, y]) => [u / w, y / h]);
+                trimPieces(piece, [{ material: "Glass", poly2d: [gPts, 0.49, 0.51], tint: gTint }], out, piece);
+            }
         }
         memo.set(raw, out);
         return out;
@@ -478,6 +548,25 @@
                 add([a, 0.08, half, b, H - 0.05, half + 0.04]);
             }
             add([length - 0.3, 0.95, -half - 0.05, length - 0.18, 1.05, half + 0.05], IRON_TINT);
+        } else if (style === "sliding") {
+            // Heavy armored sci-fi sliding bulkhead leaf: recessed steel core, outer armor frame,
+            // mid-height horizontal blast rib, dark steel interlock bumper & glowing status strip.
+            const sh = 0.085;
+            add([0, 0.02, -0.045, length, H, 0.045]);
+            // Perimeter armor border rails (bottom kickplate, top header, outer stile, meeting stile)
+            add([0, 0.02, -sh, length, 0.34, sh], [0.62, 0.68, 0.76]);
+            add([0, H - 0.30, -sh, length, H, sh], [0.62, 0.68, 0.76]);
+            add([0, 0.34, -sh, 0.16, H - 0.30, sh], [0.66, 0.72, 0.80]);
+            add([length - 0.16, 0.34, -sh, length, H - 0.30, sh], IRON_TINT);
+            // Mid-height heavy horizontal blast cross-beam
+            add([0.12, H * 0.44, -sh - 0.015, length - 0.10, H * 0.54, sh + 0.015], [0.56, 0.62, 0.70]);
+            // Recessed upper & lower armor sub-plates with vertical stiffener rib
+            if (length > 0.7) {
+                const mx = length * 0.5;
+                add([mx - 0.07, 0.34, -0.065, mx + 0.07, H - 0.30, 0.065], [0.72, 0.78, 0.86]);
+            }
+            // Bright cyan electronic lock indicator bar near meeting edge on both faces
+            add([length - 0.13, H * 0.36, -sh - 0.018, length - 0.05, H * 0.62, sh + 0.018], [0.30, 0.88, 1.0]);
         } else if (style === "panelled" || style === "double") {
             const k = 0.18;
             add([0, 0, -0.03, length, H, 0.03]);
@@ -499,8 +588,8 @@
             add([length - 0.34, 1.55, half, length - 0.22, 1.82, half + 0.07], IRON_TINT);
             add([length - 0.34, 1.62, -half - 0.06, length - 0.24, 1.74, -half], IRON_TINT);
         }
-        // The meeting strip of a pair, on the front face, over the joint.
-        if (meeting && style !== "gate") add([length - 0.04, 0.02, half - 0.005, length + 0.06, rise ? H : H - 0.02, half + 0.03]);
+        // The meeting strip of a pair, on the front face, over the joint (seals the hairline seam light-tight).
+        if (meeting && style !== "gate") add([length - 0.04, 0.02, half - 0.005, length + 0.06, rise ? H : H - 0.02, half + 0.03], style === "sliding" ? IRON_TINT : undefined);
         // Mirrored for a leaf hung on the far side: x runs back from its hinge.
         if (!mirror) return out;
         return out.map(entry => { const [x0, y0, z0, x1, y1, z1] = entry.box; return Object.assign({}, entry, { box: [-x1, y0, z0, -x0, y1, z1] }); });
@@ -509,7 +598,7 @@
 
     /** A door's leaves: each one's hinge in the door's frame, its length, and which side it hangs from. */
     R.doorLeaves = function(piece) {
-        const W = piece.width || 1, two = piece.style === "double" || W >= 3;
+        const W = piece.width || 1, two = piece.style === "double" || (piece.style === "sliding" && W >= 2) || W >= 3;
         // Two leaves meet a hair apart, the first carrying a strip over the joint, so nothing shows through when shut.
         if (two) return [{ hinge: 0.02, length: W / 2 - 0.022, offset: 0.02, mirror: false, meeting: true }, { hinge: W - 0.02, length: W / 2 - 0.022, offset: 0.02, mirror: true }];
         const right = piece.hinge === "right";
@@ -564,6 +653,19 @@
      * Batch shut door leaves (`angle === 0`) per material into one merged mesh in `_doorGroup`, keeping
      * individual closed leaves inside a hidden group and popping a door out only while it is swinging/open.
      */
+    const touchDoorBundle = (mapScene) => {
+        if (!mapScene) return;
+        for (let p = mapScene._doorGroup; p; p = p.parent) {
+            p.__rrBundleDirty = true;
+            if (p.isBundleGroup) p.version = ((p.version | 0) + 1) | 0;
+        }
+        if (mapScene._piecesGroup) {
+            mapScene._piecesGroup.__rrBundleDirty = true;
+            if (mapScene._piecesGroup.isBundleGroup) mapScene._piecesGroup.version = ((mapScene._piecesGroup.version | 0) + 1) | 0;
+        }
+        if (mapScene._scene) mapScene._scene.__rrBundleDirty = true;
+    };
+
     R.DoorBatch = {
         enabled: true,
         rebuild(mapScene) {
@@ -661,6 +763,7 @@
                 batches.push(batchMesh);
             }
             mapScene._doorBatchMeshes = batches;
+            touchDoorBundle(mapScene);
         }
     };
 
@@ -765,6 +868,23 @@
      * near side turns its free end toward `dir` one way about its hinge; one hung from the far side the other.
      */
     const swingTo = (door, t, dir) => {
+        if (door.piece && door.piece.style === "sliding") {
+            const slideT = t * t * (3 - 2 * t);
+            if (Math.abs(slideT - door.angle) < 1e-4) return;
+            const wasShut = Math.abs(door.angle) < 1e-4;
+            const nowShut = Math.abs(slideT) < 1e-4;
+            door.angle = slideT;
+            for (const leaf of door.leaves) {
+                const travel = leaf.length * 0.92 * slideT;
+                leaf.mesh.position.set(leaf.hinge[0] - leaf.along[0] * travel, door.base, leaf.hinge[1] - leaf.along[1] * travel);
+                leaf.mesh.rotation.y = leaf.yaw;
+                leaf.mesh.updateMatrix();
+                leaf.mesh.updateWorldMatrix(true, false);
+            }
+            if (wasShut !== nowShut && door._scene) R.DoorBatch.rebuild(door._scene);
+            else touchDoorBundle(door._scene);
+            return;
+        }
         const angle = angleAt(t) * Math.PI / 180 * (dir || -1);
         if (Math.abs(angle - door.angle) < 1e-4) return;
         const wasShut = Math.abs(door.angle) < 1e-4;
@@ -773,8 +893,10 @@
         for (const leaf of door.leaves) {
             leaf.mesh.rotation.y = leaf.yaw + (leaf.mirror ? angle : -angle);
             leaf.mesh.updateMatrix();
+            leaf.mesh.updateWorldMatrix(true, false);
         }
         if (wasShut !== nowShut && door._scene) R.DoorBatch.rebuild(door._scene);
+        else touchDoorBundle(door._scene);
     };
 
     /** How wide a character stands for a swinging leaf to miss (tiles). */
@@ -787,6 +909,7 @@
      * are left out, and an open door stays open while anyone is there.
      */
     R.doorClearAngle = function(door, dir, characters) {
+        if (door && door.piece && door.piece.style === "sliding") return R.DOOR_OPEN_ANGLE;
         const { v: V } = R.doorAxes(door.piece.rot);
         let limit = R.DOOR_OPEN_ANGLE;
         for (const c of characters || []) {
@@ -844,7 +967,14 @@
      * Asked for every door and character each frame: the answer is one shared record, read
      * before the next call, and nothing is made on the way.
      */
-    const reach = { off: 0, away: 0 };
+    /** Hysteresis hold distance (tiles) while an automatic door is already open, so standing/turning near it never twitches. */
+    R.DOOR_HOLD_AWAY = 2.8;
+    R.DOOR_HOLD_OFF = 1.35;
+    /** Maximum distance (tiles) over which a split party (leader + trailing followers on opposite sides) keeps an open door held. */
+    R.DOOR_PARTY_HOLD = 10.0;
+    /** Calm dwell frames after everyone leaves the hold zone before an automatic door closes. */
+    R.DOOR_AUTO_CLOSE_FRAMES = 45;
+    const reach = { off: 0, away: 0, signed: 0 };
     const reachOf = (door, character) => {
         const piece = door.piece, r = ((piece.rot | 0) % 4 + 4) % 4, U = ACROSS[r], V = FRONT[r];
         // The middle of the doorway's near edge: doorPoint(piece, 0, 0.5).
@@ -854,6 +984,7 @@
         const W = piece.width || 1;
         reach.off = along < 0 ? -along : along > W ? along - W : 0;
         reach.away = Math.abs(away);
+        reach.signed = away;
         return reach;
     };
 
@@ -1156,8 +1287,8 @@
             // them and stays open while anyone is in the doorway. Someone merely standing beside it does not hold it.
             // A walker is noticed early enough that the leaf is clear of their way before they reach it:
             // the swing's frames at their own pace, plus a margin.
-            let near = null, inside = false;
-            const checkR = Math.max(noticeFrom, 2.2) + (piece.width || 1) * 0.5 + 1, checkRSq = checkR * checkR;
+            let near = null, inside = false, holdOpen = false;
+            const checkR = Math.max(noticeFrom, state.open ? R.DOOR_HOLD_AWAY + 0.6 : 2.2) + (piece.width || 1) * 0.5 + 1, checkRSq = checkR * checkR;
             const dx0 = door.x, dz0 = door.z;
             for (let ci = 0, cl = walkers.length; ci < cl; ci++) {
                 const c = walkers[ci];
@@ -1166,7 +1297,12 @@
                 if (cdx * cdx + cdz * cdz > checkRSq) continue;
                 if (!atDoorLevel(door, c)) continue;
                 const r = reachOf(door, c), off = r.off, away = r.away;
-                if (off < 0.45 && away < 0.75) { inside = true; if (!near) near = c; continue; }
+                if (off < 0.45 && away < 0.75) { inside = true; holdOpen = true; if (!near) near = c; continue; }
+                // Hysteresis: once an automatic door is open, anyone standing near it in sight holds it open
+                // regardless of facing direction or movement so turning/idling near the doorway never twitches.
+                if (state.open && off < R.DOOR_HOLD_OFF && away < R.DOOR_HOLD_AWAY && doorInSight(door, c)) {
+                    holdOpen = true;
+                }
                 if (near) continue;
                 // Nobody this far off is noticed at any pace a character walks or rides at.
                 if (!(off < 0.9)) continue;
@@ -1175,10 +1311,33 @@
                 if (!(away < 1.2 + pace * R.DOOR_SWING_FRAMES * 1.3)) continue;
                 if (((moving && facesDoor(door, c)) || (c === player && away < 2.1 && facesDoor(door, c))) && doorInSight(door, c)) near = c;
             }
+            // Party straddle hold: if the leader and any visible follower are on opposite sides of an open
+            // automatic door (e.g. a large party filing into a room), hold it open until the last follower crosses!
+            if (state.open && !holdOpen && player && typeof player.followers === "function") {
+                const fl = player.followers();
+                const visible = fl && typeof fl.visibleFollowers === "function"
+                    ? fl.visibleFollowers()
+                    : (fl && Array.isArray(fl._data) ? fl._data.filter(f => f && (!f.isVisible || f.isVisible())) : null);
+                if (visible && visible.length && atDoorLevel(door, player)) {
+                    const pr = reachOf(door, player);
+                    if (pr.away < R.DOOR_PARTY_HOLD && pr.off < 5.0 && Math.abs(pr.signed) > 0.15) {
+                        const pSide = pr.signed > 0 ? 1 : -1;
+                        for (let fi = 0; fi < visible.length; fi++) {
+                            const f = visible[fi];
+                            if (!f || !atDoorLevel(door, f)) continue;
+                            const fr = reachOf(door, f);
+                            if (fr.away < R.DOOR_PARTY_HOLD && fr.off < 5.0 && (fr.away < R.DOOR_HOLD_AWAY || fr.signed * pSide <= 0)) {
+                                holdOpen = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
             if (piece.opens === "auto" || (piece.opens === "locked" && !R.doorLocked(piece, state))) {
                 if (near && !state.open && state.t === 0 && !R.doorLocked(piece, state)) state.dir = R.doorOpenSide(door, near, characters);
                 if (near && !R.doorLocked(piece, state)) setOpen(door, state, true, near);
-                else if (state.open && !inside && !near) { if (++state.idle > 24) setOpen(door, state, false); }
+                else if (state.open && !inside && !near && !holdOpen) { if (++state.idle > R.DOOR_AUTO_CLOSE_FRAMES) setOpen(door, state, false); }
                 else state.idle = 0;
             } else if (piece.opens === "action" && state.open) {
                 // An action door left open shuts itself once nobody is near, after a while.

@@ -60,7 +60,7 @@ class TilesetPaletteViewer {
         // language changes: it sat in English under a Russian editor until
         // the next tileset or map switch happened to rewrite it.
         if (typeof window !== 'undefined') {
-            window.addEventListener('rr-language-changed', () => { this.renderSelectionInfo(); this.labelTurnButtons(); });
+            window.addEventListener('rr-language-changed', () => { this.renderSelectionInfo(); this.labelTurnButtons(); this.labelSnapControls(); });
         }
     }
 
@@ -74,9 +74,17 @@ class TilesetPaletteViewer {
         if (!info) return;
         const tt = text => (typeof window !== 'undefined' && window.I18n) ? window.I18n.tText(text) : text;
         const chosen = this._selection;
+        info.classList?.toggle('has-selection', !!chosen);
         info.innerHTML = chosen
             ? `<div>${tt('Selected: {width}x{height} tiles ({count} tiles) on layer {layer}').replace(/\{(\w+)\}/g, (token, key) => Object.hasOwn(chosen, key) ? String(chosen[key]) : token)}</div>`
             : `<div>${tt('No tiles selected')}</div>`;
+        const badge = document.getElementById('rr-palette-layer-badge');
+        if (badge) {
+            const activeLayer = chosen?.layer || this.currentLayer || 'A';
+            badge.textContent = activeLayer;
+            badge.dataset.layer = activeLayer;
+        }
+        this.mapEditor?.syncSnapUI?.();
     }
 
     /**
@@ -85,10 +93,11 @@ class TilesetPaletteViewer {
      */
     static get TURNS() {
         const turn = '<path d="M12.6 5.4A5.4 5.4 0 1 0 13.4 9.4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><path d="M13.6 1.9v4.4H9.2z" fill="currentColor"/>';
-        const flip = '<path d="M8 1.5v13" stroke="currentColor" stroke-width="1.2" stroke-dasharray="2 1.6"/><path d="M6.2 4v8L1.2 12z" fill="currentColor"/><path d="M9.8 4v8l5 0z" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/>';
+        const flipH = '<path d="M8 1.6v2.3M8 6.85v2.3M8 12.1v2.3" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" opacity="0.75"/><path d="M1.8 3.2L6.3 8l-4.5 4.8z" fill="currentColor" stroke="currentColor" stroke-width="0.9" stroke-linejoin="round"/><path d="M14.2 3.2L9.7 8l4.5 4.8z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>';
+        const flipV = '<path d="M1.6 8h2.3M6.85 8h2.3M12.1 8h2.3" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" opacity="0.75"/><path d="M3.2 1.8L8 6.3l4.8-4.5z" fill="currentColor" stroke="currentColor" stroke-width="0.9" stroke-linejoin="round"/><path d="M3.2 14.2L8 9.7l4.8 4.5z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>';
         return [
-            { op: 'flipH', label: 'Flip Horizontally', art: flip },
-            { op: 'flipV', label: 'Flip Vertically', art: `<g transform="rotate(90 8 8)">${flip}</g>` },
+            { op: 'flipH', label: 'Flip Horizontally', art: flipH },
+            { op: 'flipV', label: 'Flip Vertically', art: flipV },
             { op: 'rotateCCW', label: 'Rotate Counterclockwise', art: `<g transform="matrix(-1 0 0 1 16 0)">${turn}</g>` },
             { op: 'rotateCW', label: 'Rotate Clockwise', art: turn }
         ];
@@ -96,7 +105,7 @@ class TilesetPaletteViewer {
 
     static turnButtonsHtml() {
         return TilesetPaletteViewer.TURNS.map(({ op, art }) =>
-            `<button type="button" class="rr-brush-turn" data-turn="${op}"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" focusable="false">${art}</svg></button>`).join('');
+            `<button type="button" class="rr-brush-turn" data-turn="${op}"><svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true" focusable="false">${art}</svg></button>`).join('');
     }
 
     /** Their tooltips, in the editor's language, each ending with its key. */
@@ -112,9 +121,24 @@ class TilesetPaletteViewer {
         }
     }
 
+    /** Refresh localized text and tooltips on the palette snap controls. */
+    labelSnapControls() {
+        if (typeof document === 'undefined') return;
+        const t = (key, fallback) => (typeof window !== 'undefined' && window.I18n) ? window.I18n.t(key) : fallback;
+        const group = document.querySelector('#rr-palette-snap-row .rr-palette-snap-group');
+        if (group) group.setAttribute('aria-label', t('toolbar.title.snapMode', 'Tile Placement Snap'));
+        const keys = { grid: ['toolbar.snap.grid', 'Grid'], half: ['toolbar.snap.half', '1/2'], quarter: ['toolbar.snap.quarter', '1/4'], pixel: ['toolbar.snap.pixel', '1 Pixel'] };
+        document.querySelectorAll('.rr-palette-snap-btn').forEach(btn => {
+            const pair = keys[btn.dataset.snap];
+            if (pair) btn.textContent = t(pair[0], pair[1]);
+        });
+        this.mapEditor?.syncSnapUI?.();
+    }
+
     // Set reference to MapEditor
     setMapEditor(mapEditor) {
         this.mapEditor = mapEditor;
+        this.mapEditor?.syncSnapUI?.();
     }
 
     // Enable or disable palette interaction
@@ -186,12 +210,30 @@ class TilesetPaletteViewer {
                 <div id="terrain-ui-container" style="flex: 1; display: none; min-height: 0;"></div>
                 <div id="pieces-ui-container" style="flex: 1; display: none; min-height: 0;"></div>
 
-                <!-- Selection Info -->
+                <!-- Selection Info & Unified Brush Controls -->
                 <div id="selection-info" style="padding: 8px; background-color: var(--color-bg-list-item); border-top: 1px solid var(--color-border); font-size: 10px; color: var(--color-text-muted); flex-shrink: 0;">
                     <div class="rr-selection-row">
                         <div id="selection-info-text"><div>${tt('No tiles selected')}</div></div>
-                        <div class="rr-brush-turns">${TilesetPaletteViewer.turnButtonsHtml()}</div>
                     </div>
+                    <div id="rr-palette-controls-bar" class="rr-palette-controls-bar">
+                        <span id="rr-palette-layer-badge" class="rr-palette-layer-badge" data-layer="A">A</span>
+                        <div class="rr-brush-turns">${TilesetPaletteViewer.turnButtonsHtml()}</div>
+                        <div id="rr-palette-snap-row" class="rr-palette-snap-wrap" data-snap-applicable="true" data-snap-mode="grid">
+                            <div class="rr-palette-snap-group" role="radiogroup" aria-label="Tile Placement Snap" data-i18n-aria="toolbar.title.snapMode">
+                                <button type="button" class="rr-palette-snap-btn is-active" data-snap="grid" role="radio" aria-checked="true" data-i18n="toolbar.snap.grid">Grid</button>
+                                <button type="button" class="rr-palette-snap-btn" data-snap="half" role="radio" aria-checked="false" data-i18n="toolbar.snap.half">1/2</button>
+                                <button type="button" class="rr-palette-snap-btn" data-snap="quarter" role="radio" aria-checked="false" data-i18n="toolbar.snap.quarter">1/4</button>
+                                <button type="button" class="rr-palette-snap-btn" data-snap="pixel" role="radio" aria-checked="false" data-i18n="toolbar.snap.pixel">1 Pixel</button>
+                            </div>
+                            <select id="map-snap-mode" hidden aria-hidden="true" tabindex="-1">
+                                <option value="grid">Grid</option>
+                                <option value="half">1/2</option>
+                                <option value="quarter">1/4</option>
+                                <option value="pixel">1 Pixel</option>
+                            </select>
+                        </div>
+                    </div>
+                    <div id="rr-palette-snap-hint" class="rr-palette-snap-hint" style="display: none;"></div>
                 </div>
             </div>
         `;
@@ -378,9 +420,28 @@ class TilesetPaletteViewer {
         });
         this.labelTurnButtons();
 
+        const applySnapChoice = (mode) => {
+            window.reactor?.uiManager?.callbacks?.disableEventModeIfActive?.();
+            const mapEditor = this.mapEditor || window.reactor?.uiManager?.callbacks?.getMapEditor?.();
+            if (mapEditor?.setSnapMode) mapEditor.setSnapMode(mode);
+        };
+        document.querySelectorAll('.rr-palette-snap-btn').forEach(button => {
+            button.addEventListener('click', () => {
+                if (button.disabled) return;
+                applySnapChoice(button.dataset.snap);
+            });
+        });
+        const snapProxy = document.getElementById('map-snap-mode');
+        if (snapProxy) {
+            snapProxy.addEventListener('change', () => applySnapChoice(snapProxy.value));
+        }
+        this.labelSnapControls();
+
         // Canvas mouse events for tile selection
         const canvas = document.getElementById('tileset-preview-canvas');
         if (canvas) {
+            // A graphics driver reset empties a 2D canvas as well; nothing else drew the sheet again.
+            canvas.addEventListener('contextrestored', () => this.renderCurrentLayer());
             let isSelecting = false;
             let selectionStart = null;
 
@@ -502,7 +563,6 @@ class TilesetPaletteViewer {
         if (layerName !== this.currentLayer) {
             this.selectedTiles = [];
             this._selection = null;
-            this.renderSelectionInfo();
             // Drop any hover preview built from the old selection; without a
             // selection nothing rebuilds it until the pointer moves again.
             this.mapEditor?.hideTilePreview?.();
@@ -510,6 +570,7 @@ class TilesetPaletteViewer {
 
         if (this.mapEditor?.shadowPenMode) this.mapEditor.setShadowPenMode(false);
         this.currentLayer = layerName;
+        this.renderSelectionInfo();
         // M, T and P are tools, not paint layers: a return to painting goes
         // back to the last tile layer, and each claims the map for its own
         // tool. The pieces tab is P, never B: B is the tileset's own sheet,

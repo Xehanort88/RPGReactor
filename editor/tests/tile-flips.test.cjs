@@ -62,12 +62,12 @@ test('passage follows the picture', () => {
     }
 });
 
-test('only ordinary tiles turn', () => {
+test('all visible tiles (ordinary tiles and autotiles) can turn; empty cells do not', () => {
     assert.equal(TT.canTransform(0), false);
     assert.equal(TT.canTransform(9), true, 'B');
     assert.equal(TT.canTransform(1536), true, 'A5');
-    assert.equal(TT.canTransform(2048), false, 'an autotile keeps joining');
-    assert.equal(TT.canTransform(5000), false);
+    assert.equal(TT.canTransform(2048), true, 'A1 autotile');
+    assert.equal(TT.canTransform(5000), true, 'A3/A4 wall autotile');
 });
 
 test('a block turns as one picture', () => {
@@ -91,7 +91,7 @@ test('a block turns as one picture', () => {
     assert.equal(turned.tilesetId, 7);
     assert.deepEqual(turned.data.slice(0, 6), [0, 5, 0, 0, 9, 0], 'tiles moved');
     assert.equal(turned.data[6 + 1], 2048, 'the autotile moved');
-    assert.deepEqual(turned.flips, { '1,0,0': TT.rotateCW(0), '0,2,0': TT.rotateCW(1) }, 'each ordinary tile turned with the block, the autotile did not');
+    assert.deepEqual(turned.flips, { '1,0,0': TT.rotateCW(0), '1,0,1': TT.rotateCW(0), '0,2,0': TT.rotateCW(1) }, 'every tile in the block (including autotiles) turned with the block');
     assert.equal(turned.data[4 * 6 + 1], 2, 'the shadow quarter is now the top-right');
     assert.equal(turned.data[5 * 6 + 1 + 2 * 2], 42, 'the region moved');
     let home = stamp;
@@ -118,7 +118,7 @@ test('the table: read, write, resize, prune', () => {
     data[0] = 9;                    // (0,0) layer 0: ordinary
     data[9 + 4] = 2048;             // (1,1) layer 1: autotile
     const pruned = TT.prune({ '0,0,0': 1, '1,1,1': 2, '2,2,0': 4, '7,7,0': 1 }, data, 3, 3);
-    assert.deepEqual(pruned, { '0,0,0': 1 }, 'entries under an autotile, an empty cell or outside the map are not written');
+    assert.deepEqual(pruned, { '0,0,0': 1, '1,1,1': 2 }, 'entries under empty cells or outside the map are dropped; ordinary and autotile entries are kept');
 });
 
 // ---------------------------------------------------------------------------------------------- runtime
@@ -234,7 +234,7 @@ test('in the game a turned tile blocks the sides its picture shows blocked', () 
     assert.deepEqual(blocked(), [2], 'an entry for another layer of the cell is not this tile\'s');
     state.cell = [1536, 0, 0, 2048];
     context.$dataMap = { rrTileFlips: { '3,4,3': TT.flipH(0) } };
-    assert.deepEqual(blocked(), [2], 'an autotile never turns');
+    assert.deepEqual(blocked(), [4], 'a turned autotile also mirrors its directional passage');
     state.cell = [1536, 0, 0, 0]; state.eventTiles = [9];
     assert.deepEqual(blocked(), [2], 'a tile event\'s tile is not the map\'s');
 });
@@ -520,4 +520,116 @@ test('saving writes only the entries that still mean something; resizing moves t
     assert.match(controller, /RRTileTransforms\.resize\(sourceMap\.rrTileFlips, newWidth, newHeight, offsetX, offsetY\)/);
     const html = fs.readFileSync(path.join(editorRoot, 'index.html'), 'utf8');
     assert.ok(html.indexOf('src/utils/TileTransforms.js') > 0 && html.indexOf('src/utils/TileTransforms.js') < html.indexOf('src/TilemapManager.js'));
+});
+
+test('autotile rotation/flip: runtime _addAutotile remaps quadrants and preserves turned shapes on mapStamp paste', () => {
+    const display = read('runtime/reactor_core_display.js');
+    const Tilemap = function() {};
+    Tilemap.FLOOR_AUTOTILE_TABLE = [[[2, 4], [1, 4], [2, 3], [1, 3]]];
+    Tilemap.WALL_AUTOTILE_TABLE = [[[2, 2], [1, 2], [2, 1], [1, 1]]];
+    Tilemap.WATERFALL_AUTOTILE_TABLE = [[[2, 0], [1, 0], [2, 1], [1, 1]]];
+    Tilemap.getAutotileKind = id => Math.floor((id - 2048) / 48);
+    Tilemap.getAutotileShape = id => (id - 2048) % 48;
+    Tilemap.isTileA1 = id => id >= 2048 && id < 2816;
+    Tilemap.isTileA2 = id => id >= 2816 && id < 4352;
+    Tilemap.isTileA3 = id => id >= 4352 && id < 5888;
+    Tilemap.isTileA4 = id => id >= 5888 && id < 8192;
+    vm.runInNewContext(runtimeFunction(display, 'Tilemap.prototype._addAutotile'), { Tilemap });
+
+    const rects = [];
+    const layer = { addRect: (...args) => rects.push(args) };
+    const tm = new Tilemap();
+    Object.assign(tm, { tileWidth: 48, tileHeight: 48, animationFrame: 0, _isTableTile: () => false });
+    tm._rrSpotFlip = TT.rotateCW(0); // 90 deg CW (bits = 5)
+    tm._addAutotile(layer, 4352, 0, 0);
+    assert.equal(rects.length, 4);
+    // Quadrant 0 (0,0) -> (24,0), Quadrant 1 (24,0) -> (24,24), Quadrant 2 (0,24) -> (0,0), Quadrant 3 (24,24) -> (0,24)
+    assert.deepEqual(rects.map(r => [r[3], r[4], r[7]]), [[24, 0, 5], [24, 24, 5], [0, 0, 5], [0, 24, 5]]);
+
+    // MapEditor: pasting a rotated 2x1 autotile wall mapStamp clusters both rotated wall cells cleanly
+    const map = makeMap(5, 5);
+    const { editor } = makeEditor(map);
+    const wBase = 4352;
+    // Two connected horizontal walls (left cap 11 = open R, right cap 14 = open L) rotated 90 deg CW -> 1x2 vertical wall
+    const horizWall = { width: 2, height: 1, data: [wBase + 11, wBase + 14, ...new Array(10).fill(0)], flips: null };
+    const rotWall = TT.transformStamp(horizWall, 'rotateCW');
+    assert.equal(rotWall.width, 1);
+    assert.equal(rotWall.height, 2);
+    assert.deepEqual(rotWall.flips, { '0,0,0': TT.rotateCW(0), '0,1,0': TT.rotateCW(0) });
+    editor.mapStamp = rotWall;
+    editor.beginEditState();
+    editor.paintMapStamp(2, 1);
+    editor.commitEditState();
+    assert.equal(map.data[1 * 5 + 2], wBase + 11, 'top cell of rotated vertical wall keeps its rotated cap shape');
+    assert.equal(map.data[2 * 5 + 2], wBase + 14, 'bottom cell of rotated vertical wall keeps its rotated cap shape');
+    assert.equal(map.rrTileFlips['2,1,0'], TT.rotateCW(0));
+    assert.equal(map.rrTileFlips['2,2,0'], TT.rotateCW(0));
+
+    // MapEditor: brushTurnProblem allows single autotiles
+    editor.mapStamp = null;
+    editor.tilesetPaletteViewer.currentLayer = 'A';
+    editor.tilesetPaletteViewer.selectedTiles = [{ x: 0, y: 0, layer: 'A3', tileId: wBase + 12 }];
+    assert.equal(editor.brushTurnProblem(), null);
+    assert.equal(editor.transformBrush('rotateCW'), true);
+
+    // Fresh palette autotile (A2 mountain) rotated 90 deg CW clusters just like normal orientation, rotated!
+    const mMap = makeMap(6, 6);
+    for (let i = 0; i < 36; i++) mMap.data[i] = 2816; // grass on layer 0
+    const mEd = new MapEditor({
+        TILE_SIZE: 48, TILE_WIDTH: 48, TILE_HEIGHT: 48, TILE_ID_A5: 1536, TILE_ID_A1: 2048,
+        currentMap: mMap, currentTileset: { flags: [] },
+        isA2DecorationKind: () => true, updateTiles() {}, requestRender() {}, isHigherTile: () => false
+    }, { currentLayer: 'A', selectedTiles: [{ x: 4, y: 2, layer: 'A2' }] });
+    mEd.updateTilePreview = () => {};
+    mEd.transformBrush('rotateCW'); // flip = 5 (90 deg CW)
+    // Paint a 2x2 rotated mountain cluster at (2,2)..(3,3) one click at a time:
+    for (const [x, y] of [[2, 2], [3, 2], [2, 3], [3, 3]]) {
+        mEd.lastPaintedTile = { x: -1, y: -1, quadrant: -1 };
+        mEd.beginEditState(); mEd.paintTile(x, y); mEd.commitEditState();
+    }
+    const shapeAt = (x, y) => (mMap.data[36 + y * 6 + x] - 2048) % 48;
+    // Under 90 deg CW: screen TL=(2,2) gets source BL corner (40), TR=(3,2) gets source TL (34),
+    // screen BL=(2,3) gets source BR corner (38), BR=(3,3) gets source TR (36)!
+    assert.equal(shapeAt(2, 2), 40, 'rotated 2x2 cluster screen top-left uses source BL outer corner');
+    assert.equal(shapeAt(3, 2), 34, 'rotated 2x2 cluster screen top-right uses source TL outer corner');
+    assert.equal(shapeAt(2, 3), 38, 'rotated 2x2 cluster screen bottom-left uses source BR outer corner');
+    assert.equal(shapeAt(3, 3), 36, 'rotated 2x2 cluster screen bottom-right uses source TR outer corner');
+    for (const [x, y] of [[2, 2], [3, 2], [2, 3], [3, 3]]) {
+        assert.equal(mMap.rrTileFlips[`${x},${y},1`], TT.rotateCW(0));
+    }
+    // Painting an unrotated mountain next to the rotated cluster at (4,2) stays isolated (46) rather than opening a broken seam
+    mEd.brushFlip = 0;
+    mEd.lastPaintedTile = { x: -1, y: -1, quadrant: -1 };
+    mEd.beginEditState(); mEd.paintTile(4, 2); mEd.commitEditState();
+    assert.equal(shapeAt(4, 2), 46, 'unrotated neighbor stays isolated from rotated cluster');
+    assert.equal(shapeAt(3, 2), 34, 'rotated cluster keeps its corner intact');
+});
+
+test('rectangle/circle drawPreviewTile applies active brush rotation/flip to preview sprites', () => {
+    const map = makeMap(6, 6);
+    const { editor } = makeEditor(map, [9]);
+    const added = [];
+    class FakeSprite {
+        constructor(tex) { this.texture = tex; this.x = 0; this.y = 0; this.scale = { x: 1, y: 1 }; this.rotation = 0; this.alpha = 1; this.anchor = { x: 0, y: 0, set(ax, ay) { this.x = ax; this.y = ay; } }; }
+    }
+    const prevPixi = global.PIXI;
+    try {
+        global.PIXI = { Sprite: FakeSprite };
+        editor.tilemapManager.TILE_WIDTH = 48;
+        editor.tilemapManager.TILE_HEIGHT = 48;
+        editor.previewGraphics = { rect() {}, fill() {} };
+        editor.previewLayer = { addChild: child => added.push(child) };
+        editor.tilesetPaletteViewer.tilesetTextures = { B: {} };
+        editor.getTileTextureFromPalette = () => ({ id: 'tex9' });
+        editor.transformBrush('rotateCW');
+        editor.drawPreviewTile(2, 3, { x: 0, y: 0, layer: 'B' }, 'B', null);
+        assert.equal(added.length, 1);
+        assert.equal(added[0].x, 2 * 48 + 24);
+        assert.equal(added[0].y, 3 * 48 + 24);
+        assert.equal(added[0].anchor.x, 0.5);
+        assert.equal(added[0].rotation, Math.PI / 2);
+    } finally {
+        if (prevPixi === undefined) delete global.PIXI;
+        else global.PIXI = prevPixi;
+    }
 });

@@ -26,7 +26,7 @@
             z-index: 10000;
             flex-direction: column;
         ">
-            <img id="splash-image" data-splash-images="splash/splash-screen-01.png,splash/splash-screen-02.png,splash/splash-screen-03.png" alt="RPG Reactor" width="1920" height="1200" style="width: 100%; height: auto; margin-bottom: 24px;">
+            <img id="splash-image" data-splash-images="splash/splash-screen-01.webp,splash/splash-screen-02.webp,splash/splash-screen-03.webp,splash/splash-screen-04.webp,splash/splash-screen-05.webp,splash/splash-screen-06.webp" alt="RPG Reactor" width="1920" height="1200" style="width: 100%; height: auto; margin-bottom: 24px;">
             <script>
                 (() => {
                     // Every picture in images/splash/ (any name; PNG, JPG or WebP), however many there are. Each launch
@@ -148,7 +148,8 @@
                     <div class="html-menu-option" data-action="models-tool" data-i18n="build.group.models" style="padding: 8px 16px 8px 28px; cursor: pointer;">Objects</div>
                     <div class="html-menu-option" data-action="media-surfaces" data-i18n="menu.mediaSurfaces" style="padding: 8px 16px 8px 28px; cursor: pointer;">Media Surfaces</div>
                     <div class="html-menu-option" data-action="lighting-tool" data-i18n="toolbar.title.lighting" style="padding: 8px 16px 8px 28px; cursor: pointer;">Lighting Tool</div>
-                    <div class="html-menu-option" data-action="image-layers" data-i18n="menu.imageLayers" style="padding: 8px 16px; cursor: pointer;">Image Layers</div>
+                    <div class="html-menu-option" data-action="particles-tool" data-i18n="part.title" style="padding: 8px 16px 8px 28px; cursor: pointer;">Particles</div>
+                    <div class="html-menu-option" data-action="image-layers" data-i18n="menu.imageLayers" style="padding: 8px 16px; cursor: pointer;">Screen Layers</div>
                     <div class="html-menu-option" data-action="resource-manager" data-i18n="menu.resourceManager" style="padding: 8px 16px; cursor: pointer;">Resource Manager</div>
                     <div class="html-menu-option" data-action="audio-player" data-i18n="menu.audioPlayer" style="padding: 8px 16px; cursor: pointer;">♪ Audio Player</div>
                     <div class="html-menu-option" data-action="import-report" data-i18n="menu.importReport" style="padding: 8px 16px; cursor: pointer;">Import Report…</div>
@@ -237,7 +238,7 @@
             </button>
             <button class="tool-button" data-action="audio-player" title="Audio Player" data-i18n-title="toolbar.title.audioPlayer"><img src="images/icon-speaker.svg" alt="" onerror="this.style.display='none'; this.parentElement.innerHTML='♪';"></button>
             <button class="tool-button" data-action="build-tool" title="Build in the world: pieces, shapes, screens and lights" data-i18n-title="toolbar.title.build"><img src="images/icon-build.svg" alt="" onerror="this.style.display='none'; this.parentElement.innerHTML='BD';"></button>
-            <button class="tool-button" data-action="image-layers" title="Image Layers" aria-label="Image Layers" data-i18n-title="menu.imageLayers" data-i18n-aria="menu.imageLayers"><img src="images/icon-image-layers.svg" alt=""></button>
+            <button class="tool-button" data-action="image-layers" title="Screen Layers" aria-label="Screen Layers" data-i18n-title="menu.imageLayers" data-i18n-aria="menu.imageLayers"><img src="images/icon-image-layers.svg" alt=""></button>
 
             <!-- Forge Section -->
             <div class="toolbar-separator"></div>
@@ -385,10 +386,18 @@
                                     <input id="map-surround-view" type="checkbox" checked aria-label="Show what lies past the map's border" data-i18n-aria="toolbar.title.surroundings">
                                     <span data-i18n="workspace.surroundings">Surroundings</span>
                                 </label>
-                                <label class="map-info-item map-storey-cut" title="Show the 3D view up to this floor, as the game cuts away a roof over the player">
+                                <span class="map-info-item map-storey-cut" title="Show the 3D view up to this floor, or Open Roof to slice cave and building ceilings following sloped ground">
                                     <span data-i18n-text-source="Floors">Floors</span>
                                     <select id="map-storey-cut" aria-label="Floors"><option value="0">All</option></select>
-                                </label>
+                                </span>
+                                <span class="map-info-item map-view-mode" title="Choose the 3D camera view: Overview, Inside, or Walk (first-person on the ground)">
+                                    <span data-i18n-text-source="View">View</span>
+                                    <select id="map-view-mode" aria-label="View">
+                                        <option value="overview">Overview</option>
+                                        <option value="inside">Inside</option>
+                                        <option value="walk">Walk</option>
+                                    </select>
+                                </span>
                                 <span class="map-info-item"><span data-i18n="workspace.zoom">Zoom:</span> <span class="map-info-value" id="map-zoom">100%</span></span>
                                 <button type="button" id="map-goto" class="map-info-item map-goto" title="Go to Tile (Ctrl+G)" aria-label="Go to Tile (Ctrl+G)">(<span class="map-info-value" id="map-coordinates">--,--</span>)</button>
                             </div>
@@ -667,13 +676,22 @@
                                 <span data-i18n="mapProps.map3D">3D Map</span>
                             </label>
                             <div id="map-3d-options" style="display: none; margin-top: 6px; padding: 6px; background-color: var(--color-bg-panel); border: 1px solid var(--color-border); border-radius: 3px;">
-                                <div style="display: grid; grid-template-columns: 1fr 2fr; gap: 8px; align-items: end; margin-bottom: 6px;">
+                                <div style="display: grid; grid-template-columns: 1fr 1.2fr; gap: 8px; align-items: end; margin-bottom: 4px;">
                                     <div>
                                         <label class="map-props-label" style="display: block; margin-bottom: 3px;"><span data-i18n="mapProps.roomHeight">Height:</span> (Z)</label>
-                                        <div class="rr-number-stepper"><input class="rr-number-stepper-input" style="flex: 1; min-width: 0; width: 100%; box-sizing: border-box; padding: 5px 6px; border: 0; background: transparent; color: var(--color-text); font-size: 12px;" type="number" id="map-3d-room-height" step="1" min="1" max="512" value="4"><div class="rr-number-stepper-buttons"><button type="button" tabindex="-1" data-map-props-step="1" data-target="map-3d-room-height" aria-label="+">&#9650;</button><button type="button" tabindex="-1" data-map-props-step="-1" data-target="map-3d-room-height" aria-label="-">&#9660;</button></div></div>
+                                        <div class="rr-number-stepper" style="height: 28px; box-sizing: border-box;"><input class="rr-number-stepper-input" style="flex: 1; min-width: 0; width: 100%; height: 100%; box-sizing: border-box; padding: 4px 6px; border: 0; background: transparent; color: var(--color-text); font-size: 12px;" type="number" id="map-3d-room-height" step="1" min="1" max="512" value="4"><div class="rr-number-stepper-buttons"><button type="button" tabindex="-1" data-map-props-step="1" data-target="map-3d-room-height" aria-label="+">&#9650;</button><button type="button" tabindex="-1" data-map-props-step="-1" data-target="map-3d-room-height" aria-label="-">&#9660;</button></div></div>
                                     </div>
-                                    <div class="map-props-hint" data-i18n-text-source="The room and the sky are set on the map: Build, Terrain, Room and Sky.">The room and the sky are set on the map: Build, Terrain, Room and Sky.</div>
+                                    <div>
+                                        <label class="map-props-label" for="map-3d-room-shape" style="display: block; margin-bottom: 3px;" data-i18n-text-source="Room Shape">Room Shape</label>
+                                        <select id="map-3d-room-shape" style="width: 100%; height: 28px; box-sizing: border-box; padding: 4px 6px; background-color: var(--color-bg-input); border: 1px solid var(--color-border-input); color: var(--color-text); border-radius: 3px; font-size: 12px;">
+                                            <option value="box" data-i18n-text-source="Rectangular">Rectangular</option>
+                                            <option value="dome" data-i18n-text-source="Round (Dome)">Round (Dome)</option>
+                                            <option value="cylinder" data-i18n-text-source="Round (Cylinder)">Round (Cylinder)</option>
+                                            <option value="pyramid" data-i18n-text-source="Pyramid">Pyramid</option>
+                                        </select>
+                                    </div>
                                 </div>
+                                <div class="map-props-hint" style="margin-bottom: 6px;" data-i18n-text-source="The room and the sky are set on the map: Build, Terrain, Room and Sky.">The room and the sky are set on the map: Build, Terrain, Room and Sky.</div>
                                 <div class="map-props-subhead is-first" data-i18n="mapProps.groupCamera">Camera</div>
                                 <div style="margin-bottom: 6px;">
                                     <label class="map-props-label" style="display: block; margin-bottom: 3px;" data-i18n="mapProps.defaultCamera">Default Camera:</label>
@@ -822,7 +840,7 @@
                 <div class="rr-about-overview">
                     <img class="rr-about-logo" src="images/logo.png" alt="RPG Reactor" width="112" height="112" onerror="this.style.display='none'">
                     <div class="rr-about-summary">
-                        <h3 data-i18n="about.version">RPG Reactor v0.99.8.7</h3>
+                        <h3 data-i18n="about.version">RPG Reactor v0.99.9</h3>
                         <p data-i18n="about.description">An open-source, cross-platform RPG game engine built with NW.js, PixiJS v8, and Three.js</p>
                         <p class="rr-about-compatibility" data-i18n="about.compatibility">
                             Create amazing RPG games with a professional editor that runs on Windows, Mac, and Linux.
@@ -987,6 +1005,7 @@
     <script src="src/utils/NumberSteppers.js"></script>
     <script src="src/utils/MapShortcuts.js"></script>
     <script src="src/utils/TileTransforms.js"></script>
+    <script src="src/utils/SubgridTiles.js"></script>
     <script src="src/utils/TiledMap.js"></script>
     <script src="src/utils/TiledAtlas.js"></script>
     <script src="src/utils/SliderNumbers.js"></script>
@@ -1048,11 +1067,13 @@
     <script src="src/utils/MapElevation.js"></script>
     <script src="src/utils/MapFoliage.js"></script>
     <script src="src/utils/MapGround.js"></script>
+    <script src="src/utils/MapTunnels.js"></script>
     <script src="src/utils/ModelRelease.js"></script>
     <script src="src/utils/EventPreviewModels.js"></script>
     <script src="src/utils/MapObjects3D.js"></script>
     <script src="src/utils/Tileset3DClass.js"></script>
     <script src="src/utils/EditorNames.js"></script>
+    <script src="src/utils/TouchUIManager.js"></script>
     <script src="src/utils/EditorFolders.js"></script>
     <script src="src/utils/FsAtomic.js"></script>
     <script src="src/utils/DatabaseSections.js"></script>
@@ -1207,6 +1228,7 @@
     <script src="src/forge/Character3D/CharacterBodyArt.js"></script>
     <script src="src/forge/Character3D/CharacterSkin.js"></script>
     <script src="src/forge/Character3D/CharacterBodyMods.js"></script>
+    <script src="src/forge/Character3D/CharacterGrowths.js"></script>
     <script src="src/forge/Character3D/CharacterSpecies.js"></script>
     <script src="src/forge/Character3D/CharacterHair.js"></script>
     <script src="src/forge/Character3D/CreatureGear.js"></script>
@@ -1260,6 +1282,8 @@
     <script src="src/forge/Props/ShieldProp.js"></script>
     <script src="src/forge/Props/InstrumentProp.js"></script>
     <script src="src/forge/Props/CableProp.js"></script>
+    <script src="src/forge/Props/WallProp.js"></script>
+    <script src="src/forge/Props/LampProp.js"></script>
     <script src="src/forge/Props/SpeakerProp.js"></script>
     <script src="src/forge/Props/ContainerPaint.js"></script>
     <script src="src/forge/Props/ContainerProp.js"></script>
@@ -1299,6 +1323,16 @@
     <script src="src/forge/Props/StructureProp.js"></script>
     <script src="src/forge/Props/PropBuilder.js"></script>
     <script src="src/forge/Props/PropSpriteSheet.js"></script>
+    <script src="src/forge/Assembly3D/AssemblyVehicleParts.js"></script>
+    <script src="src/forge/Assembly3D/AssemblyCityParts.js"></script>
+    <script src="src/forge/Assembly3D/AssemblyCarParts.js"></script>
+    <script src="src/forge/Assembly3D/AssemblyPartKit.js"></script>
+    <script src="src/forge/Assembly3D/AssemblyFinerHulls.js"></script>
+    <script src="src/forge/Assembly3D/AssemblyFinerTech.js"></script>
+    <script src="src/forge/Assembly3D/AssemblyFinerHomes.js"></script>
+    <script src="src/forge/Assembly3D/AssemblyFinerMechs.js"></script>
+    <script src="src/forge/Assembly3D/AssemblyFinerProps.js"></script>
+    <script src="src/forge/Assembly3D/AssemblyFinerParts.js"></script>
     <script src="src/forge/Assembly3D/AssemblyBlocks.js"></script>
     <script src="src/forge/Assembly3D/AssemblyModel.js"></script>
     <script src="src/forge/Assembly3D/ImageTo3D.js"></script>
@@ -1345,6 +1379,8 @@
     <script src="src/steam/WorkshopPlugins.js"></script>
     <script src="src/forge/Workshop/WorkshopTool.js"></script>
     <script src="src/forge/ProjectTools/ProjectTools.js"></script>
+    <script src="src/forge/MvMzGenerator/MvMzGeneratorCatalog.js"></script>
+    <script src="src/forge/MvMzGenerator/MvMzGeneratorTool.js"></script>
     <script src="src/forge/ForgeManager.js"></script>
     <script src="src/utils/SelectThemingShim.js"></script>
     <script src="src/utils/HoverHelp.js"></script>
@@ -1400,6 +1436,8 @@
     <script src="src/utils/MapLights.js"></script>
     <script src="src/utils/FlatShadowLight2D.js"></script>
     <script src="src/LightingManager.js"></script>
+    <script src="src/utils/MapParticles.js"></script>
+    <script src="src/ParticlesManager.js"></script>
     <script src="src/MapEditor.js"></script>
     <script src="src/MapEditor3D.js"></script>
     <script src="src/utils/ModelPreview3D.js"></script>
@@ -1535,6 +1573,7 @@
     <script src="src/database/AnimationFitField.js"></script>
     <script src="src/database/TacticsSection.js"></script>
     <script src="src/database/GrappleSection.js"></script>
+    <script src="src/database/ParachuteSection.js"></script>
     <script src="src/database/OpeningGunSection.js"></script>
     <script src="src/database/HitAnimationsSection.js"></script>
     <script src="src/database/HitFramesField.js"></script>

@@ -422,8 +422,10 @@
     Spriteset_Map.prototype._rrPlaceLayeredPictures = function() {
         if (!this._pictureContainer || !this._tilemap) return;
         const container = this._pictureContainer, tilemap = this._tilemap;
+        if (container.__rrUpdatesChildren === false && !this._rrHasLayeredPics) return;
         const all = (this._rrPictureSprites || (this._rrPictureSprites = container.children.filter(c => c instanceof Sprite_Picture || c instanceof Sprite_PictureSlot)));
         let moved = null;
+        let anyLayered = false;
         // Indexed: runs every frame, and allocates nothing while no picture moves.
         for (let i = 0; i < all.length; i++) {
             const sprite = all[i];
@@ -431,6 +433,7 @@
             if (!p || !p.name()) continue;
             const layer = mapLayerOf(p);
             if (layer === null || layer === 0) continue;
+            anyLayered = true;
             const slot = layerZ(layer);
             const want = slot === "panorama" ? this._rrUnderParallaxLayer() : slot === "top" ? this._rrTopLayer() : typeof slot === "number" ? tilemap : container;
             // a picture is ordered by id x 10, a sprite by its own z (a lower z in front), both within their layer
@@ -439,6 +442,7 @@
             if (sprite.parent !== want) { if (sprite.parent) sprite.parent.removeChild(sprite); want.addChild(sprite); (moved || (moved = new Set())).add(want); }
             if (sprite.z !== wantZ) { sprite.z = wantZ; (moved || (moved = new Set())).add(want); }
         }
+        this._rrHasLayeredPics = anyLayered;
         if (!moved) return;
         for (const holder of moved) {
             if (holder === tilemap) { if (typeof tilemap._sortChildren === "function") tilemap._sortChildren(); }
@@ -1166,5 +1170,473 @@ void main() {
             $gameScreen.rrEraseOnMapChange();
         }
         _Game_Player_performTransfer.call(this);
+    };
+})();
+
+//-----------------------------------------------------------------------------
+// Map screen filters (Screen Layers > Screen Filter)
+//
+// MapNNN.json > screenFilter: { type, strength, camera }. `type` is a key of
+// ReactorScreenFilter.TYPES, `strength` 0 to 100 (100 when left out), and
+// `camera: true` writes REC, the camera's number and the clock on the picture.
+//
+// One WebGL filter on the map's spriteset. A 3D map's picture is drawn into
+// that spriteset as sprites, so 2D and 3D maps take the same path. Windows are
+// outside the spriteset and stay clear. It runs before the spriteset's own
+// colour filter, so a fade to black covers the noise too. A map without the
+// setting gets no filter and costs nothing.
+(function() {
+    "use strict";
+
+    // What each look is made of at full strength; anything left out is none.
+    // Sizes in pixels are for a screen 624 high and grow with it.
+    // curve: bulge of the glass; fringe: colour split in pixels; wobble: line
+    // jitter in pixels; glitch: torn blocks; scan: scanline darkness; grain:
+    // noise; vignette: dark corners; band: a bar rolling down the picture;
+    // mono: share of colour taken away; contrast, gain: 1 is unchanged; dust:
+    // film scratches and specks; pixel: block size in pixels; tint: r, g, b.
+    const TYPES = {
+        crt: { curve: 0.12, fringe: 1.2, scan: 0.38, grain: 0.04, vignette: 0.45, band: 0.04, contrast: 1.08, gain: 1.15 },
+        cctv: { curve: 0.06, scan: 0.28, grain: 0.16, vignette: 0.5, band: 0.07, mono: 0.9, contrast: 1.05, gain: 1.35, tint: [0.88, 1, 0.92] },
+        vhs: { fringe: 3, wobble: 2.2, scan: 0.14, grain: 0.12, vignette: 0.25, band: 0.05, mono: 0.2, contrast: 0.94, gain: 1.05, tint: [1.04, 0.98, 1.02] },
+        film: { grain: 0.18, vignette: 0.6, mono: 1, contrast: 1.12, dust: 1, tint: [1.08, 0.98, 0.8] },
+        nightVision: { scan: 0.18, grain: 0.2, vignette: 0.75, mono: 1, contrast: 1.1, gain: 1.5, tint: [0.25, 1, 0.35] },
+        mono: { mono: 1, contrast: 1.08 },
+        sepia: { mono: 1, vignette: 0.2, tint: [1.12, 0.94, 0.7] },
+        glitch: { fringe: 2, glitch: 1, scan: 0.12, grain: 0.06 },
+        pixel: { pixel: 6 },
+        gameboy: { gameboy: 1, pixel: 3, contrast: 1.08 },
+        ps1: { dither: 1, pixel: 3, contrast: 1.06, vignette: 0.15 },
+        thermal: { thermal: 1, scan: 0.14, grain: 0.06, vignette: 0.45 },
+        hologram: { fringe: 2.2, scan: 0.34, band: 0.08, wobble: 0.6, grain: 0.05, mono: 0.65, contrast: 1.12, gain: 1.18, tint: [0.38, 0.96, 1.28], vignette: 0.3 },
+        underwater: { wave: 1, bloom: 0.22, vignette: 0.35, contrast: 0.96, tint: [0.72, 0.96, 1.18] },
+        heatHaze: { heat: 1, bloom: 0.25, contrast: 1.08, gain: 1.06, tint: [1.14, 0.98, 0.82], vignette: 0.18 },
+        dream: { bloom: 1, vignette: 0.42, mono: 0.15, contrast: 0.92, gain: 1.08, tint: [1.1, 1.02, 0.92] },
+        horror: { pulse: 1, vignette: 0.55, grain: 0.14, mono: 0.55, contrast: 1.18, gain: 0.92, tint: [0.96, 0.88, 0.9] },
+        astral: { invert: 1, fringe: 1.4, vignette: 0.45, contrast: 1.08, tint: [0.85, 0.95, 1.15] }
+    };
+
+    const FRAGMENT = `
+precision highp float;
+in vec2 vTextureCoord;
+out vec4 finalColor;
+uniform sampler2D uTexture;
+uniform vec4 uInputSize;
+uniform vec4 uOutputFrame;
+uniform vec4 uInputClamp;
+uniform vec4 uShape;   // curve, fringe, wobble, glitch
+uniform vec4 uLook;    // scan, grain, vignette, band
+uniform vec4 uColour;  // mono, contrast, gain, dust
+uniform vec4 uTint;    // r, g, b, pixel
+uniform vec4 uFx;      // gameboy, thermal, invert, dither
+uniform vec4 uFx2;     // wave, heat, bloom, pulse
+uniform float uTime;
+
+float hash(vec2 p) {
+    vec3 q = fract(vec3(p.xyx) * 0.1031);
+    q += dot(q, q.yzx + 33.33);
+    return fract((q.x + q.y) * q.z);
+}
+float bayer4(vec2 p) {
+    vec2 c = mod(floor(p), 4.0);
+    int idx = int(c.y) * 4 + int(c.x);
+    float m = 0.0;
+    if (idx == 0) m = 0.0; else if (idx == 1) m = 8.0; else if (idx == 2) m = 2.0; else if (idx == 3) m = 10.0;
+    else if (idx == 4) m = 12.0; else if (idx == 5) m = 4.0; else if (idx == 6) m = 14.0; else if (idx == 7) m = 6.0;
+    else if (idx == 8) m = 3.0; else if (idx == 9) m = 11.0; else if (idx == 10) m = 1.0; else if (idx == 11) m = 9.0;
+    else if (idx == 12) m = 15.0; else if (idx == 13) m = 7.0; else if (idx == 14) m = 13.0; else m = 5.0;
+    return (m + 0.5) / 16.0 - 0.5;
+}
+vec3 gameboyRamp(float l) {
+    float q = floor(clamp(l, 0.0, 0.999) * 4.0);
+    if (q < 0.5) return vec3(0.059, 0.220, 0.059);
+    if (q < 1.5) return vec3(0.188, 0.384, 0.188);
+    if (q < 2.5) return vec3(0.545, 0.675, 0.059);
+    return vec3(0.608, 0.737, 0.059);
+}
+vec3 thermalRamp(float l) {
+    vec3 c0 = vec3(0.03, 0.02, 0.22);
+    vec3 c1 = vec3(0.36, 0.05, 0.51);
+    vec3 c2 = vec3(0.84, 0.13, 0.16);
+    vec3 c3 = vec3(1.00, 0.61, 0.08);
+    vec3 c4 = vec3(1.00, 0.99, 0.91);
+    float t = clamp(l, 0.0, 1.0) * 4.0;
+    if (t < 1.0) return mix(c0, c1, t);
+    if (t < 2.0) return mix(c1, c2, t - 1.0);
+    if (t < 3.0) return mix(c2, c3, t - 2.0);
+    return mix(c3, c4, t - 3.0);
+}
+vec3 at(vec2 px) {
+    return texture(uTexture, clamp(px * uInputSize.zw, uInputClamp.xy, uInputClamp.zw)).rgb;
+}
+void main() {
+    vec2 size = uOutputFrame.zw;
+    vec2 uv = vTextureCoord * uInputSize.xy / size;
+    vec2 mid = uv * 2.0 - 1.0;
+    // The glass: the middle stays, the corners fall outside the picture.
+    mid *= 1.0 + uShape.x * mid.yx * mid.yx;
+    uv = mid * 0.5 + 0.5;
+    if (uv.x < 0.0 || uv.y < 0.0 || uv.x > 1.0 || uv.y > 1.0) { finalColor = vec4(0.0, 0.0, 0.0, 1.0); return; }
+
+    vec2 px = uv * size;
+    float tick = floor(uTime * 24.0);
+    float unit = size.y / 624.0;
+    if (uFx2.x > 0.0) {
+        px.x += sin(uv.y * 18.0 + uTime * 2.2) * 4.5 * unit * uFx2.x;
+        px.y += cos(uv.x * 14.0 + uTime * 1.7) * 3.0 * unit * uFx2.x;
+    }
+    if (uFx2.y > 0.0) {
+        float rise = smoothstep(0.05, 0.85, uv.y);
+        px.x += (sin(uv.y * 42.0 - uTime * 7.5) * 0.65 + sin(uv.y * 23.0 + uv.x * 11.0 - uTime * 5.0) * 0.35) * 4.0 * unit * uFx2.y * (0.35 + 0.65 * rise);
+    }
+    float block = floor(uTint.w * unit + 0.5);
+    if (block > 1.0) px = (floor(px / block) + 0.5) * block;
+    float wobble = uShape.z * unit;
+    if (wobble > 0.0) {
+        float line = floor(px.y / 2.0);
+        px.x += (hash(vec2(line, tick)) - 0.5) * wobble + sin(uv.y * 9.0 + uTime * 1.7) * wobble * 0.5;
+        // The torn edge at the foot of a worn tape.
+        px.x += smoothstep(0.95, 1.0, uv.y) * (hash(vec2(line, tick + 7.0)) - 0.2) * wobble * 12.0;
+    }
+    float fringe = uShape.y * unit;
+    if (uShape.w > 0.0) {
+        // A few blocks slip sideways in short bursts, about one second in three.
+        float beat = floor(uTime * 8.0);
+        float burst = step(0.66, hash(vec2(floor(uTime * 1.3), 3.0)));
+        float strip = floor(uv.y * 18.0);
+        float torn = burst * step(0.72, hash(vec2(strip, beat)));
+        px.x += torn * (hash(vec2(strip, beat + 11.0)) - 0.5) * size.x * 0.12 * uShape.w;
+        fringe += torn * 6.0 * uShape.w * unit;
+    }
+
+    vec3 colour = at(px);
+    if (fringe > 0.0) {
+        colour.r = at(px + vec2(fringe, 0.0)).r;
+        colour.b = at(px - vec2(fringe, 0.0)).b;
+    }
+    if (uFx2.z > 0.0) {
+        float rad = 3.5 * unit;
+        vec3 blur = (at(px + vec2(rad, 0.0)) + at(px - vec2(rad, 0.0)) + at(px + vec2(0.0, rad)) + at(px - vec2(0.0, rad))
+            + at(px + vec2(rad, rad)) + at(px - vec2(rad, rad)) + at(px + vec2(rad, -rad)) + at(px - vec2(rad, -rad))) * 0.125;
+        colour += max(blur - vec3(0.32), vec3(0.0)) * 1.15 * uFx2.z;
+    }
+
+    if (uFx.z > 0.0) {
+        colour = mix(colour, vec3(1.0) - colour, uFx.z);
+    }
+    float grey = dot(colour, vec3(0.299, 0.587, 0.114));
+    colour = mix(colour, vec3(grey), uColour.x);
+    colour = ((colour - 0.5) * uColour.y + 0.5) * uColour.z * uTint.rgb;
+    if (uFx.x > 0.0) {
+        float luma = dot(clamp(colour, 0.0, 1.0), vec3(0.299, 0.587, 0.114));
+        vec3 gb = gameboyRamp(luma);
+        if (block >= 2.0) {
+            vec2 gcell = mod(uv * size, block);
+            float grid = step(1.0, gcell.x) * step(1.0, gcell.y);
+            gb *= 1.0 - (1.0 - grid) * 0.12 * uFx.x;
+        }
+        colour = mix(colour, gb, uFx.x);
+    }
+    if (uFx.y > 0.0) {
+        float luma = dot(clamp(colour, 0.0, 1.0), vec3(0.299, 0.587, 0.114));
+        colour = mix(colour, thermalRamp(luma), uFx.y);
+    }
+    if (uFx.w > 0.0) {
+        vec2 dpos = block > 1.0 ? floor(uv * size / block) : floor(uv * size);
+        float d = bayer4(dpos) * (1.0 / 6.0);
+        vec3 quant = floor(clamp(colour + vec3(d), 0.0, 1.0) * 6.0 + 0.5) / 6.0;
+        colour = mix(colour, quant, uFx.w);
+    }
+
+    if (uLook.x > 0.0) {
+        float pitch = max(2.0, floor(size.y / 240.0 + 0.5));
+        colour *= 1.0 - uLook.x * step(pitch * 0.5, mod(uv.y * size.y, pitch));
+    }
+    colour += (hash(floor(uv * size) + vec2(tick * 17.0, tick * 5.0)) - 0.5) * uLook.y * uTint.rgb;
+    if (uLook.w > 0.0) {
+        float down = fract(uv.y - uTime * 0.12);
+        colour += uLook.w * smoothstep(0.82, 0.97, down) * (1.0 - smoothstep(0.97, 1.0, down));
+    }
+    if (uColour.w > 0.0) {
+        float slow = floor(uTime * 6.0);
+        float scratch = step(0.7, hash(vec2(slow, 1.0))) * step(abs(uv.x - hash(vec2(slow, 2.0))) * size.x, 0.8);
+        vec2 cell = floor(uv * size / (4.0 * unit));
+        float speck = step(0.9996, hash(cell + slow * 13.0));
+        colour += (scratch * 0.25 - speck * 0.5) * uColour.w;
+        colour *= 1.0 - 0.05 * uColour.w * hash(vec2(slow, 5.0));
+    }
+    if (uFx2.w > 0.0) {
+        float beat = 0.5 + 0.5 * sin(uTime * 2.8);
+        float edge = smoothstep(0.32, 1.55, dot(mid, mid));
+        colour = mix(colour, vec3(0.42, 0.02, 0.04), edge * uFx2.w * (0.35 + 0.35 * beat));
+    }
+    colour *= 1.0 - uLook.z * smoothstep(0.35, 1.7, dot(mid, mid));
+    finalColor = vec4(clamp(colour, 0.0, 1.0), 1.0);
+}`;
+
+    const OPS = ["=", ">=", "<="];
+
+    function normalizeWhen(when) {
+        if (!when || typeof when !== "object") return null;
+        const variable = Math.floor(Number(when.variable) || 0);
+        if (variable < 1) return null;
+        const op = OPS.includes(when.op) ? when.op : "=";
+        const raw = Number(when.value);
+        return { variable, op, value: Number.isFinite(raw) ? raw : 0 };
+    }
+
+    /** A map's setting (legacy screenFilter or rrImageLayers filter entry) made safe to use; null where there is nothing to draw. */
+    function normalize(setting) {
+        if (!setting || typeof setting !== "object") return null;
+        const type = setting.kind === "filter" ? setting.filter : setting.type;
+        if (!Object.prototype.hasOwnProperty.call(TYPES, type)) return null;
+        const given = setting.strength === undefined || setting.strength === null || setting.strength === "" ? 100 : Number(setting.strength);
+        const strength = Number.isFinite(given) ? Math.max(0, Math.min(100, given)) : 100;
+        const camera = setting.camera === true;
+        if (!(strength > 0 || camera)) return null;
+        const out = { type, strength, camera };
+        const sw = Math.floor(Number(setting.switch) || 0);
+        if (sw > 0) out.switch = sw;
+        const when = normalizeWhen(setting.when);
+        if (when) out.when = when;
+        return out;
+    }
+
+    /** Every valid screen filter on a map, bottom-to-top: rrImageLayers filter layers in stored order, plus legacy map.screenFilter if present. */
+    function list(mapData) {
+        if (!mapData || typeof mapData !== "object") return [];
+        const out = [];
+        const layers = Array.isArray(mapData.rrImageLayers) ? mapData.rrImageLayers : null;
+        if (layers) {
+            for (let i = 0; i < layers.length; i++) {
+                const entry = layers[i];
+                if (!entry || entry.kind !== "filter") continue;
+                const rec = normalize(entry);
+                if (rec) {
+                    rec.index = i;
+                    out.push(rec);
+                }
+            }
+        }
+        if (mapData.screenFilter) {
+            const legacy = normalize(mapData.screenFilter);
+            if (legacy) {
+                legacy.index = Infinity;
+                out.push(legacy);
+            }
+        }
+        return out;
+    }
+
+    /** Whether any screen filter on the map is currently active (strength > 0 and conditions pass). */
+    function hasActive(mapData) {
+        const items = list(mapData);
+        for (let i = 0; i < items.length; i++) {
+            if (items[i].strength > 0 && isShown(items[i])) return true;
+        }
+        return false;
+    }
+
+    /** Stored rrImageLayers index of the topmost active filter (strength > 0), Infinity for legacy map.screenFilter, or -1 if none. */
+    function activeTopIndex(mapData) {
+        const items = list(mapData);
+        let top = -1;
+        for (let i = 0; i < items.length; i++) {
+            if (items[i].strength > 0 && isShown(items[i]) && items[i].index > top) top = items[i].index;
+        }
+        return top;
+    }
+
+    /** Whether any above-characters screen layer (image, video, or UI) sits above the topmost active filter. */
+    function hasPostFilterImageLayer(mapData, topIndex) {
+        if (!(topIndex >= 0) || !Number.isFinite(topIndex) || !mapData || !Array.isArray(mapData.rrImageLayers)) return false;
+        for (let i = topIndex + 1; i < mapData.rrImageLayers.length; i++) {
+            const entry = mapData.rrImageLayers[i];
+            if (!entry || entry.kind === "filter") continue;
+            if (entry.kind === "video" && entry.movie) return true;
+            if (entry.kind === "ui" && Number(entry.interfaceId) > 0) return true;
+            if (entry.name && entry.layer === "over") return true;
+        }
+        return false;
+    }
+
+    /** Whether a normalized screen filter's switch/variable conditions currently pass. */
+    function isShown(record) {
+        if (!record) return false;
+        if (record.switch > 0) {
+            if (typeof $gameSwitches === "undefined" || !$gameSwitches || !$gameSwitches.value(record.switch)) return false;
+        }
+        if (record.when) {
+            if (typeof $gameVariables === "undefined" || !$gameVariables) return false;
+            const actual = Number($gameVariables.value(record.when.variable));
+            const target = record.when.value;
+            if (record.when.op === ">=") { if (!(actual >= target)) return false; }
+            else if (record.when.op === "<=") { if (!(actual <= target)) return false; }
+            else if (actual !== target) return false;
+        }
+        return true;
+    }
+
+    /** The shader's values for a look at a strength: each part runs from nothing to its full amount. */
+    function uniforms(type, strength) {
+        const t = TYPES[type], s = strength / 100;
+        const part = name => (t[name] || 0) * s;
+        const around = value => 1 + ((value === undefined ? 1 : value) - 1) * s;
+        const tint = t.tint || [1, 1, 1];
+        return {
+            uShape: [part("curve"), part("fringe"), part("wobble"), part("glitch")],
+            uLook: [part("scan"), part("grain"), part("vignette"), part("band")],
+            uColour: [part("mono"), around(t.contrast), around(t.gain), part("dust")],
+            uTint: [around(tint[0]), around(tint[1]), around(tint[2]), t.pixel ? Math.max(1, Math.round(around(t.pixel))) : 0],
+            uFx: [part("gameboy"), part("thermal"), part("invert"), part("dither")],
+            uFx2: [part("wave"), part("heat"), part("bloom"), part("pulse")]
+        };
+    }
+
+    function create(type, strength) {
+        if (!PIXI.GlProgram || !PIXI.Filter || !PIXI.defaultFilterVert) return null;
+        try {
+            const values = { uTime: { value: 0, type: "f32" } };
+            for (const [name, value] of Object.entries(uniforms(type, strength))) values[name] = { value: new Float32Array(value), type: "vec4<f32>" };
+            const glProgram = PIXI.GlProgram.from({ vertex: PIXI.defaultFilterVert, fragment: FRAGMENT, name: "rr-screen-filter" });
+            const filter = new PIXI.Filter({ glProgram, resources: { rrScreen: values } });
+            // The scene's neutral colour passes may still be skipped around it (ColorFilter._scenePassCanSkip).
+            filter._rrOpaquePass = true;
+            filter.resolution = "inherit";
+            return filter;
+        } catch (e) { console.error("Screen filter unavailable", e); return null; }
+    }
+
+    globalThis.ReactorScreenFilter = { TYPES, OPS, normalize, list, hasActive, activeTopIndex, isShown, uniforms, create };
+
+    const two = n => String(n).padStart(2, "0");
+
+    /** REC, the camera (the map's number) and the clock, along the top (a message window covers the foot) and under the filter. */
+    function drawCamera(bitmap, now) {
+        const w = bitmap.width, line = bitmap.fontSize + 8;
+        const x = Math.round(w * 0.05), y = Math.round(bitmap.height * 0.05);
+        bitmap.clear();
+        if (now.getSeconds() % 2 === 0) bitmap.drawCircle(x + 7, y + line / 2, 7, "#ff3030");
+        bitmap.drawText("REC", x + 22, y, w / 3, line, "left");
+        bitmap.drawText("CAM " + two($gameMap.mapId()), w - x - w / 3, y, w / 3, line, "right");
+        bitmap.drawText(now.getFullYear() + "-" + two(now.getMonth() + 1) + "-" + two(now.getDate()) + "  "
+            + two(now.getHours()) + ":" + two(now.getMinutes()) + ":" + two(now.getSeconds()), x, y + line, w / 2, line, "left");
+    }
+
+    Spriteset_Map.prototype._rrClearScreenFilter = function() {
+        const filters = this._rrScreenFilters || (this._rrScreenFilter ? [this._rrScreenFilter] : []);
+        const host = this._rrScreenFilterHost || this;
+        const camera = this._rrCameraSprite;
+        const cameraHost = this._rrCameraHost || this;
+        this._rrScreenFilters = null;
+        this._rrScreenFilter = null;
+        this._rrScreenFilterHost = null;
+        this._rrCameraSprite = null;
+        this._rrCameraHost = null;
+        if (filters.length) {
+            if (host && Array.isArray(host.filters)) {
+                const kept = host.filters.filter(f => !filters.includes(f));
+                host.filters = kept.length ? kept : null;
+            }
+            for (let i = 0; i < filters.length; i++) filters[i].destroy();
+        }
+        if (camera) {
+            if (cameraHost && typeof cameraHost.removeChild === "function") cameraHost.removeChild(camera);
+            const bitmap = camera.bitmap;
+            camera.destroy();
+            bitmap.destroy();
+        }
+    };
+
+    // Looked at each update, not once at the start: play can cross into
+    // another map without a new spriteset, and switch/variable conditions can flip mid-map.
+    Spriteset_Map.prototype._rrUpdateScreenFilter = function() {
+        const map = typeof $dataMap !== "undefined" ? $dataMap : null;
+        const setting = map ? map.screenFilter : null;
+        const layers = map ? map.rrImageLayers : null;
+        if (map !== this._rrScreenFilterMap || setting !== this._rrScreenFilterSetting || layers !== this._rrScreenFilterLayers) {
+            this._rrScreenFilterMap = map;
+            this._rrScreenFilterSetting = setting;
+            this._rrScreenFilterLayers = layers;
+            this._rrScreenFilterRecords = list(map);
+            this._rrScreenFilterSig = undefined;
+        }
+        const records = this._rrScreenFilterRecords || [];
+        const active = [];
+        let wantCamera = false, topIndex = -1;
+        for (let i = 0; i < records.length; i++) {
+            const rec = records[i];
+            if (!isShown(rec)) continue;
+            if (rec.camera) wantCamera = true;
+            if (rec.strength > 0) {
+                active.push(rec);
+                if (rec.index > topIndex) topIndex = rec.index;
+            }
+        }
+        const postImage = hasPostFilterImageLayer(map, topIndex) && !!this._baseSprite;
+        const sig = (postImage ? "B|" : "S|") + (wantCamera ? "C|" : "") + active.map(r => r.type + ":" + r.strength).join(",");
+        if (sig !== this._rrScreenFilterSig) {
+            this._rrScreenFilterSig = sig;
+            this._rrClearScreenFilter();
+            const host = postImage ? this._baseSprite : this;
+            const created = [];
+            for (let i = 0; i < active.length; i++) {
+                const f = create(active[i].type, active[i].strength);
+                if (f) created.push(f);
+            }
+            if (created.length) {
+                this._rrScreenFilters = created;
+                this._rrScreenFilter = created[0];
+                this._rrScreenFilterHost = host;
+                host.filters = created.concat(host.filters || []);
+            }
+            // Seamless neighbor crossing or condition flip on a WebGPU 3D map switches between
+            // Direct WebGPU (#reactor3dCanvas behind #gameCanvas) and PIXI-composited 3D sprites.
+            if (this._reactor3d && this._reactor3dBelow && typeof this.createReactor3DSprite === "function") {
+                const wantsFilter = created.length > 0;
+                if (wantsFilter && this._reactor3dBelow.directWebGPU) {
+                    this.createReactor3DSprite(this._reactor3d.viewport, this._reactor3d.scene);
+                } else if (!wantsFilter && !this._reactor3dBelow.directWebGPU
+                    && this._reactor3d.viewport && this._reactor3d.viewport.isWebGPU && this._reactor3d.viewport.isWebGPU()) {
+                    this.createReactor3DSprite(this._reactor3d.viewport, this._reactor3d.scene);
+                }
+            }
+            if (wantCamera) {
+                const bitmap = new Bitmap(Graphics.width, Graphics.height);
+                bitmap.fontFace = "monospace";
+                bitmap.fontSize = Math.max(14, Math.round(Graphics.height / 30));
+                this._rrCameraSprite = new Sprite(bitmap);
+                this._rrCameraSecond = -1;
+                this._rrCameraHost = host;
+                host.addChild(this._rrCameraSprite);
+            }
+        }
+        const live = this._rrScreenFilters;
+        if (live && live.length) {
+            // Kept small so the noise stays fine-grained however long the map is open.
+            this._rrScreenFilterTime = ((this._rrScreenFilterTime || 0) + 1 / 60) % 600;
+            for (let i = 0; i < live.length; i++) {
+                live[i].resources.rrScreen.uniforms.uTime = this._rrScreenFilterTime;
+            }
+        }
+        if (this._rrCameraSprite) {
+            const now = new Date();
+            if (now.getSeconds() !== this._rrCameraSecond) {
+                this._rrCameraSecond = now.getSeconds();
+                drawCamera(this._rrCameraSprite.bitmap, now);
+            }
+        }
+    };
+
+    const _Spriteset_Map_update = Spriteset_Map.prototype.update;
+    Spriteset_Map.prototype.update = function() {
+        _Spriteset_Map_update.call(this);
+        this._rrUpdateScreenFilter();
+    };
+
+    const _Spriteset_Map_destroy = Spriteset_Map.prototype.destroy;
+    Spriteset_Map.prototype.destroy = function() {
+        this._rrClearScreenFilter();
+        _Spriteset_Map_destroy.apply(this, arguments);
     };
 })();

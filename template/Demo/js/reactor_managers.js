@@ -827,6 +827,8 @@ ConfigManager.touchUI = true;
 ConfigManager.graphicsQuality = "auto";
 // Frames held to the refresh of the monitor the window is on (Graphics.FrameLimit); false draws every frame the machine can.
 ConfigManager.frameLimit = true;
+// How near the player likes the third person view, times the project's own distance (the mouse wheel changes it).
+ConfigManager.viewZoom = 1;
 ConfigManager.graphicsAuto = null;
 ConfigManager.reactor3dSeen = false;
 ConfigManager._isLoaded = false;
@@ -905,6 +907,8 @@ ConfigManager.makeData = function() {
     config.reactor3dSeen = this.reactor3dSeen;
     // Whether frames are held to the monitor's refresh (Graphics.FrameLimit).
     config.frameLimit = this.frameLimit;
+    // How near the player likes the third person view (Reactor3D.Camera zoomView).
+    config.viewZoom = this.viewZoom;
     return config;
 };
 
@@ -918,6 +922,7 @@ ConfigManager.applyData = function(config) {
     this.seVolume = this.readVolume(config, "seVolume");
     this.graphicsQuality = ["auto", "high", "medium", "low"].includes(config.graphicsQuality) ? config.graphicsQuality : "auto";
     this.frameLimit = this.readFlag(config, "frameLimit", true);
+    this.viewZoom = Number(config.viewZoom) > 0 ? Number(config.viewZoom) : 1;
     this.graphicsAuto = config.graphicsAuto && typeof config.graphicsAuto === "object" ? config.graphicsAuto : null;
     this.reactor3dSeen = config.reactor3dSeen === true;
 };
@@ -1998,8 +2003,22 @@ EffectManager.preloadMap = function(mapData) {
         this._sceneEffectsStale = false;
         (typeof Sprite_Animation !== "undefined" ? Sprite_Animation.SceneLayer : null)?.clear?.(names);
     }
+    // Time-slice large map effect preloads in the live browser (>4 effects) so Scene_Map.onMapLoaded
+    // never stalls the main thread synchronously when starting a New Game or transferring!
+    const list = Array.from(names);
     let started = 0;
-    for (const name of names) if (this.preload(name)) started++;
+    if (typeof window !== "undefined" && list.length > 4) {
+        const tok = (this._preloadMapToken = (this._preloadMapToken || 0) + 1);
+        const batch = (from) => {
+            if (this._preloadMapToken !== tok) return;
+            const end = Math.min(list.length, from + 2);
+            for (let i = from; i < end; i++) if (this.preload(list[i])) started++;
+            if (end < list.length) setTimeout(() => batch(end), 0);
+        };
+        batch(0);
+    } else {
+        for (const name of list) if (this.preload(name)) started++;
+    }
     return started;
 };
 
@@ -2063,8 +2082,21 @@ EffectManager.preloadBattle = function() {
         const animation = typeof $dataAnimations !== "undefined" && $dataAnimations ? $dataAnimations[id] : null;
         if (animation && animation.effectName) names.add(animation.effectName);
     }
+    // Time-slice large battle effect preloads in the live browser (>4 effects) so battle start never stalls synchronously!
+    const list = Array.from(names);
     let started = 0;
-    for (const name of names) if (this.preload(name)) started++;
+    if (typeof window !== "undefined" && list.length > 4) {
+        const tok = (this._preloadBattleToken = (this._preloadBattleToken || 0) + 1);
+        const batch = (from) => {
+            if (this._preloadBattleToken !== tok) return;
+            const end = Math.min(list.length, from + 2);
+            for (let i = from; i < end; i++) if (this.preload(list[i])) started++;
+            if (end < list.length) setTimeout(() => batch(end), 0);
+        };
+        batch(0);
+    } else {
+        for (const name of list) if (this.preload(name)) started++;
+    }
     return started;
 };
 
@@ -5012,6 +5044,16 @@ SceneManager.onReject = function(event) {
         event.preventDefault?.();
         return;
     }
+    // Three.js WebGPUBackend can leave device.popErrorScope() and
+    // module.getCompilationInfo() promises unchained when Dawn drops the GPU
+    // process (OOM, driver reset, sleep). Let WebGPU's device-loss recovery
+    // handle it instead of halting the game on an error screen.
+    if (event.reason?.name === "OperationError" &&
+        /Instance dropped|valid external Instance reference no longer exists/i.test(String(event.reason.message || ""))) {
+        event.preventDefault?.();
+        console.warn("RPG Reactor WebGPU: ignored dropped-device promise rejection (" + String(event.reason.message || "") + ").");
+        return;
+    }
     // Catch uncaught exception in Promise
     event.message = event.reason;
     this.onError(event);
@@ -5101,6 +5143,7 @@ SceneManager.updateFrameCount = function() {
 };
 
 SceneManager.updateInputData = function() {
+    if (typeof ReactorTouchControls !== "undefined") ReactorTouchControls.refresh();
     Input.update();
     TouchInput.update();
 };
@@ -5278,12 +5321,20 @@ function BattleManager() {
 }
 
 BattleManager.setup = function(troopId, canEscape, canLose) {
+    this.dropWaitingNumbers();
     this.initMembers();
     this._canEscape = canEscape;
     this._canLose = canLose;
     $gameTroop.setup(troopId);
     $gameScreen.onBattleStart();
     this.makeEscapeRatio();
+};
+
+// A damage number asked for on the map (by a note's code, or in an older save) waits on the actor. The battle screen
+// shows waiting numbers while it is still being made; with VisuStella's Battle Core that failed and left it black.
+BattleManager.dropWaitingNumbers = function() {
+    if (typeof Scene_Battle !== "undefined" && SceneManager._scene instanceof Scene_Battle) return;
+    for (const actor of $gameParty.allMembers()) actor.clearDamagePopup();
 };
 
 BattleManager.initMembers = function() {
@@ -6159,6 +6210,7 @@ PluginManager._parameters = {};
 PluginManager._commands = {};
 
 PluginManager.setup = function(plugins) {
+    if (typeof Game_Map !== "undefined" && Game_Map.keepStockEventUpdates) Game_Map.keepStockEventUpdates();
     for (const plugin of plugins) {
         const pluginName = Utils.extractFileName(plugin.name);
         // The built-in implementation replaces the former opt-in plugin. Keep

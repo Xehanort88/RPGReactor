@@ -6,6 +6,7 @@ const { runtimeSource } = require('./helpers/runtime-source.cjs');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const { missingKey } = require('./helpers/i18n-tables.cjs');
 const test = require('node:test');
 const vm = require('node:vm');
 const read = p => fs.readFileSync(path.resolve(__dirname, '..', '..', p), 'utf8');
@@ -291,7 +292,7 @@ test('building happens in the world: the hammer in the toolbar opens a bar over 
     // Rock is laid from the Terrain group (ground-types.test.cjs).
     assert.match(barSource, /static EXTRA = \['shape', 'hammer', 'blueprint'\]/);
     // Lighting and Media Surfaces (the Light and Screen slots) are in the Objects group, with the other things set into the world whole (owner, 2026-11-21, 2026-11-22).
-    assert.match(barSource, /static MODELS = \['library', 'light', 'screen', 'mselect', 'mremove'\]/);
+    assert.match(barSource, /static MODELS = \['library', 'light', 'particles', 'screen', 'mselect', 'mremove'\]/);
     assert.match(barSource, /if \(\/\^\[0-9\]\$\/\.test\(event\.key\)\)/, 'number keys pick slots');
     const managerSrc = read('editor/src/PieceBuilderManager.js');
     assert.doesNotMatch(managerSrc, /placeEffectAt/, 'the builder places no screens or lights of its own');
@@ -386,13 +387,13 @@ test('building happens in the world: the hammer in the toolbar opens a bar over 
     assert.ok(viewSource.includes("manager.moveSelectionBy(dx, dy, false)"), "dragging a selected piece moves the whole box");
     const barSrc2 = read('editor/src/BuildHotbar.js');
     assert.match(barSrc2, /build.selectedMany/);
-    for (const key of ['build.selectedMany', 'build.manyHint', 'build.boxHint']) assert.equal((read('editor/src/I18nManager.js').match(new RegExp('"' + key.replace(/\./g, '\\.') + '":', 'g')) || []).length, 18, key + ' in 18 locales');
+    for (const key of ['build.selectedMany', 'build.manyHint', 'build.boxHint']) assert.deepEqual(missingKey(key), [], key + ' in every language');
     assert.match(viewSource, /if \(event\?\.detail\?\.pieces && this\.updatePiecesInPlace\(event\.detail\.region \|\| null\)\) return;/, 'a piece edit never rebuilds the scene');
     assert.match(viewSource, /loadMaterial: name => materials\[name\] \|\| null/);
-    assert.match(viewSource, /const target = \{ x, y, z: Math\.min\(max, z\), side: sideName, faceCell, height: Math\.max\(0, rel\), top, point: \{ x: point\.x, z: point\.z \} \};/, 'a target knows the face it points at');
+    assert.match(viewSource, /const target = \{ x, y, z: Math\.min\(max, z\), side: sideName, faceCell, height: Math\.max\(0, rel\), top, pointY: point\.y, point: \{ x: point\.x, z: point\.z \} \};/, 'a target knows the face it points at, and how high');
     const i18n = read('editor/src/I18nManager.js');
     for (const key of ['pieces.hint', 'pieces.piece', 'pieces.kind.wall', 'pieces.kind.block', 'pieces.kind.fence', 'pieces.material', 'pieces.plain', 'pieces.materialsHint', 'pieces.turn', 'pieces.level', 'pieces.place', 'pieces.erase', 'pieces.undo', 'pieces.redo', 'pieces.clear', 'pieces.keys', 'pieces.needs3D', 'pieces.count']) {
-        assert.equal((i18n.match(new RegExp('"' + key.replace(/\./g, '\\.') + '": "', 'g')) || []).length, 18, key + ' in 18 locales');
+        assert.deepEqual(missingKey(key), [], key + ' in every language');
     }
     // The manager's stroke: one piece per new cell or level, undo per stroke, a right-click outside a stroke.
     const context = { console, window: {}, document: { addEventListener() {}, removeEventListener() {}, dispatchEvent() {} }, CustomEvent: class { constructor(t, i) { this.type = t; this.detail = i && i.detail; } } };
@@ -617,7 +618,7 @@ test('a structure plan builds rooms, walls, doors on shared walls, a stairwell a
     assert.ok(demo.size[0] >= 40 && demo.size[1] >= 40, 'the Manor plan is building-sized: ' + demo.size);
     const i18n = read('editor/src/I18nManager.js');
     for (const key of ['pieces.structure', 'pieces.stamp', 'pieces.stampHint', 'pieces.structureNone', 'pieces.noStructures', 'pieces.move', 'pieces.moveHint', 'pieces.removeStructure', 'pieces.notStructure', 'pieces.structureSelected', 'pieces.rotate', 'pieces.scale', 'pieces.detached', 'pieces.grouped']) {
-        assert.equal((i18n.match(new RegExp('"' + key.replace(/\./g, '\\.') + '": "', 'g')) || []).length, 18, key + ' in 18 locales');
+        assert.deepEqual(missingKey(key), [], key + ' in every language');
     }
 });
 
@@ -626,7 +627,9 @@ test('inside a building the roof and the wall in the camera\'s way are cut aroun
     const R = require(path.resolve(__dirname, '..', '..', 'runtime/reactor_3d.js'));
     const runtime = source3D();
     assert.match(runtime, /Reactor3D\.injectCutaway\(this, shader\);/, 'every lit material asks; only piece materials answer');
-    assert.match(runtime, /if \(vRRWorldPos\.y > rrCutTop && vRRWorldPos\.x >= rrCutBox\.x/);
+    assert.match(runtime, /"if \(vRRWorldPos\.x >= rrCutBox\.x && vRRWorldPos\.z >= rrCutBox\.y && vRRWorldPos\.x <= rrCutBox\.z && vRRWorldPos\.z <= rrCutBox\.w\) \{ float rrCutLim = rrCutTop;[^\n]*if \(vRRWorldPos\.y > rrCutLim\) discard; \}"/, 'pieces over the cut are left out, inside its box only');
+    assert.match(runtime, /if \(rrCutGround\.w > 0\.0\) \{[^\n]*rrCutLim \+= rrCutGround\.z/, 'the editor\'s Open Roof cut follows the ground');
+    assert.deepEqual([...R.cutawayUniforms().rrCutGround.value], [0, 0, 0, 0], 'and is off unless asked for');
     // Faces between touching walls are not emitted: a row of three walls has no inner faces.
     const row = mapWith([1, 2, 3].map(i => ({ id: i, kind: 'wall', x: i, y: 1, z: 0, rot: 0, material: '' })));
     const rowTris = R.pieceGeometry(R.piecesOf(row), row).attributes.position.count / 3;
@@ -658,7 +661,7 @@ test('inside a building the roof and the wall in the camera\'s way are cut aroun
     assert.match(runtime, /if \(!this\._cutLook\) this\.setCutLook\(true\);/, 'the see-through pass stays live, so nothing a corridor takes is ever simply missing');
     assert.match(runtime, /if \(rrGhost > 0\.5\) \{ if \(!rrInWay\) discard; \} else if \(rrInWay\) discard;/, 'the solid pass leaves it out and the ghost pass draws only it');
     assert.match(source3D(), /transparent: true, opacity: Reactor3D\.GHOST_OPACITY, depthWrite: false/, 'the ghost pass is translucent');
-    assert.match(runtime, /material\.__reactorPieces \? "\\t\\tif \(false\) \{"/, 'pieces never dither');
+    assert.match(runtime, /material\.__reactorPieces \? "\\tif \(false\) \{"/, 'pieces never dither');
     { const run = R.pieceShapes('stair', { kind: 'stair', z: 3 }); assert.equal(run.length, 5); assert.deepEqual(run[4].box, [0, -3, 0, 1, 0, 1], 'a stair above the ground stands on a solid down to it'); assert.equal(R.pieceShapes('stair', { kind: 'stair', z: 0 }).length, 4); }
     { const map = mapWith([{ id: 1, kind: 'wall', x: 4, y: 4, z: 0, rot: 0, material: '', group: 3 }, { id: 2, kind: 'floor', x: 4, y: 4, z: 5, rot: 0, material: '', group: 3 }]); const cover = R.pieceCoverAt(map, 4.5, 4.5, 0); assert.ok(cover.x0 === 4 - R.CUTAWAY_MARGIN && cover.x1 === 5 + R.CUTAWAY_MARGIN, 'the cut box reaches a hair past this building, without opening neighboring houses'); }
     assert.match(runtime, /this\.updateCutCaps\(mapData, shared\.rrCutTop\.value, cutState === "none" \? null : shared\.rrCutBox\.value\);/, 'the cut lays caps over the walls it passes through');
@@ -688,9 +691,9 @@ test('inside a building the roof and the wall in the camera\'s way are cut aroun
     const overWall = mapWith([{ id: 1, kind: 'wall', x: 1, y: 1, z: 0, rot: 0, material: '' }, { id: 2, kind: 'floor', x: 1, y: 1, z: 5, rot: 0, material: '' }]);
     assert.equal(tris(R.piecesOf(overWall).filter(q => q.kind === 'floor'), overWall), 10, 'a slab resting on a wall has no underside to show');
     assert.match(runtime, /!\(material\.__reactorPieces \|\| material\.__reactorModel\)/, 'placed models thin in the sight line too');
-    assert.match(runtime, /material\.__reactorPieces \? "if \(vRRWorldPos\.y > rrCutTop/, 'but only pieces lose their storey');
-    assert.match(runtime, /rrAlong < rrSightLength - 3\.5\) \{"/, 'a model stops thinning well before the party, so the party never dissolves');
-    assert.match(runtime, /vRRWorldPos\.y > rrCutFocus\.y - 1\.2/, 'floors under the player are never thinned');
+    assert.match(runtime, /material\.__reactorPieces \? "if \(vRRWorldPos\.x >= rrCutBox\.x[^\n]*float rrCutLim = rrCutTop;/, 'but only pieces lose their storey');
+    assert.match(runtime, /rrAlong < rrSightLength - rrStop && vRRWorldPos\.y >= rrLineY - 0\.6\) \{"/, 'a model stops thinning well before the party, so the party never dissolves');
+    assert.match(runtime, /vRRWorldPos\.y > rrCutFocus\.y - 0\.85/, 'floors under the player are never thinned');
     assert.match(read('runtime/reactor_sprites.js'), /state\.scene\.updateCutaway\(state\.viewport\.camera \? state\.viewport\.camera\(\) : null, \$dataMap, \$gamePlayer, this\.reactor3DCompany\(\)\);/);
     const house = mapWith([
         { id: 1, kind: 'floor', x: 2, y: 2, z: 0, rot: 0, material: 'Wood' },
@@ -908,8 +911,13 @@ test('the round pieces: a shape has a size and a turn, blocks its round footprin
     const arch = 1 - (0.7 * 0.5 + Math.PI * 0.35 * 0.35 / 2);
     // An octagon fitted to the cell has apothem one half; a hexagon fitted to it is three quarters of the cell.
     const octagon = 8 * 0.25 * Math.tan(Math.PI / 8);
+    // Default beveled viewport: unit cube minus chamfered octagon hole (m=0.12, c0=0.24-0.12*(sqrt(2)-1)).
+    const vpC0 = 0.24 - 0.12 * (Math.SQRT2 - 1);
+    const viewport = 1 - (0.76 * 0.76 - 2 * vpC0 * vpC0);
+    // Default spiral staircase: 12 steps sweeping 270 deg (rIn=0.14) plus central pole.
+    const spiral = 0.5 * (1.5 * Math.PI / 12) * (0.25 - 0.14 * 0.14) + Math.PI * 0.14 * 0.14;
     const volumes = { box: 1, wedge: 0.5, pyramid: 1 / 3, prism: 0.5, cylinder: Math.PI / 4, tube: Math.PI / 4 * (1 - 0.49), cone: Math.PI / 12, dome: Math.PI / 6, sphere: Math.PI / 6, arch, tunnel: arch, ring: 2 * Math.PI * Math.PI * 0.4 * 0.1 * 0.5,
-        hull: (octagon + octagon * 0.64 + octagon * 0.8) / 3, spike: 0.75 / 3, capsule: Math.PI / 8 + 2 * (2 / 3 * Math.PI * 0.25 * 0.25), dish: 0.0886, fin: 0.7, rock: 1 };
+        hull: (octagon + octagon * 0.64 + octagon * 0.8) / 3, spike: 0.75 / 3, capsule: Math.PI / 8 + 2 * (2 / 3 * Math.PI * 0.25 * 0.25), dish: 0.0886, fin: 0.7, viewport, spiral, rock: 1 };
     assert.deepEqual(Object.keys(volumes).sort(), [...R.SHAPE_KINDS].sort(), 'every shape kind has a known volume');
     for (const kind of R.SHAPE_KINDS) {
         const out = { positions: [], uvs: [], colors: [] };

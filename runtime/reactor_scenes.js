@@ -53,6 +53,10 @@ Scene_Base.prototype.update = function() {
     AudioManager.checkErrors();
     AudioManager.updateBgmSequence();
     AudioManager.updateBgmPlan();
+    if (typeof Reactor3D !== "undefined" && Reactor3D.ShaderPrewarm && Reactor3D.ShaderPrewarm._active
+        && !(this instanceof Scene_Map) && !(this instanceof Scene_Battle)) {
+        Reactor3D.ShaderPrewarm.tick();
+    }
 };
 
 Scene_Base.prototype.stop = function() {
@@ -353,6 +357,10 @@ Scene_Boot.prototype.start = function() {
     } else if (DataManager.isEventTest()) {
         DataManager.setupEventTest();
         SceneManager.goto(Scene_Map);
+    } else if (typeof Reactor3D !== "undefined" && Reactor3D.WebGPU
+        && typeof Reactor3D.WebGPU.tryResumeFromOomFallback === "function"
+        && Reactor3D.WebGPU.tryResumeFromOomFallback()) {
+        // Resumed directly onto the active map in WebGL2 after a mid-game WebGPU OOM switch.
     } else if (DataManager.isTitleSkip()) {
         this.checkPlayerLocation();
         DataManager.setupNewGame();
@@ -367,6 +375,7 @@ Scene_Boot.prototype.start = function() {
 Scene_Boot.prototype.startNormalGame = function() {
     this.checkPlayerLocation();
     DataManager.setupNewGame();
+    if (typeof Reactor3D !== "undefined" && Reactor3D.ShaderPrewarm) Reactor3D.ShaderPrewarm.begin();
     // Database › System 1 › Show Splash Screen: `img/system/Splash.png` before the title, as RPG Maker MZ shows it.
     SceneManager.goto($dataSystem.optSplashScreen ? Scene_Splash : Scene_Title);
     Window_TitleCommand.initCommandPosition();
@@ -578,12 +587,14 @@ Scene_Title.prototype.start = function() {
     this.adjustBackground();
     this.playTitleMusic();
     this.startFadeIn(this.fadeSpeed(), false);
+    if (typeof Reactor3D !== "undefined" && Reactor3D.ShaderPrewarm) Reactor3D.ShaderPrewarm.begin();
 };
 
 Scene_Title.prototype.update = function() {
     if (!this.isBusy()) {
         this._commandWindow.open();
     }
+    if (typeof Reactor3D !== "undefined" && Reactor3D.ShaderPrewarm) Reactor3D.ShaderPrewarm.tick();
     Scene_Base.prototype.update.call(this);
 };
 
@@ -595,6 +606,7 @@ Scene_Title.prototype.isBusy = function() {
 };
 
 Scene_Title.prototype.terminate = function() {
+    if (typeof Reactor3D !== "undefined" && Reactor3D.ShaderPrewarm) Reactor3D.ShaderPrewarm.cancel();
     Scene_Base.prototype.terminate.call(this);
     SceneManager.snapForBackground();
     if (this._gameTitleSprite) {
@@ -866,12 +878,24 @@ Scene_Map.prototype.isReady = function() {
 };
 
 Scene_Map.prototype.onMapLoaded = function() {
+    if (typeof Reactor3D !== "undefined" && Reactor3D.ShaderPrewarm) Reactor3D.ShaderPrewarm.cancel();
     if (this._transfer) {
         $gamePlayer.performTransfer();
     }
     this.createDisplayObjects();
     // The effects this map can play load behind the fade (the scene waits for them): EffectManager.preloadMap.
-    try { EffectManager.preloadMap($dataMap); } catch (error) { console.warn("EffectManager: the map's effects could not be loaded ahead.", error); }
+    // On 3D WebGPU maps with Arrival enabled, yield 1 macrotask so clicking New Game never blocks 500+ ms
+    // synchronously inside onMapLoaded before the fade/loading loop starts.
+    if (typeof Reactor3D !== "undefined" && Reactor3D.isWebGPU && Reactor3D.isWebGPU()
+        && Reactor3D.Arrival && Reactor3D.Arrival.enabled && Reactor3D.isMap3D && Reactor3D.isMap3D($dataMap)) {
+        const mdEfx = $dataMap;
+        setTimeout(() => {
+            try { if (typeof $dataMap !== "undefined" && $dataMap === mdEfx) EffectManager.preloadMap(mdEfx); }
+            catch (error) { console.warn("EffectManager: the map's effects could not be loaded ahead.", error); }
+        }, 0);
+    } else {
+        try { EffectManager.preloadMap($dataMap); } catch (error) { console.warn("EffectManager: the map's effects could not be loaded ahead.", error); }
+    }
 };
 
 Scene_Map.prototype.onTransfer = function() {
@@ -1245,6 +1269,11 @@ Scene_Map.prototype.launchBattle = function() {
     BattleManager.saveBgmAndBgs();
     this.stopAudioOnBattleStart();
     SoundManager.playBattleStart();
+    // Kick off priority battle model loading (troop enemies, party battlers, carried weapons) right as the
+    // 1-second encounter transition begins so GLB fetches and worker parses overlap with the shatter animation!
+    if (typeof ReactorBattlePresentation !== "undefined" && typeof ReactorBattlePresentation.preloadBattleModels === "function") {
+        try { ReactorBattlePresentation.preloadBattleModels(true); } catch (_) {}
+    }
     this.startEncounterEffect();
     this._mapNameWindow.hide();
 };
@@ -1279,8 +1308,7 @@ Scene_Map.prototype.startShatterEffect = function() {
     const width = Graphics.width, height = Graphics.height;
     const cx = Math.max(0, Math.min(width, $gamePlayer.screenX())), cy = Math.max(0, Math.min(height, $gamePlayer.screenY() - 24));
     const layer = new Sprite();
-    const black = new Sprite(new Bitmap(width, height));
-    black.bitmap.fillAll("#000000");
+    const black = new PIXI.Graphics().rect(0, 0, width, height).fill(0x000000);
     layer.addChild(black);
     // Rings round the impact crossed by rays, every vertex nudged, each cell split along one of its diagonals into
     // two triangles (owner, 2026-12-13: more triangles): small splinters at the impact, larger plates further out.
@@ -1337,8 +1365,9 @@ Scene_Map.prototype.startShatterEffect = function() {
                 spin: (random() - 0.5) * (0.25 + 0.35 * near), tumble: 0.06 + random() * 0.22, phase: random() * Math.PI * 2,
                 gravity: 0.35 + random() * 0.5, shrink: 0.004 + random() * 0.012, delay: 6 + Math.floor(ring * 2 + random() * 9)
             });
-            cracks.poly(corners.flatMap(p => p)).stroke({ width: 1.2, color: 0xffffff, alpha: 0.8 });
+            cracks.poly(corners.flatMap(p => p));
         }
+        cracks.stroke({ width: 1.2, color: 0xffffff, alpha: 0.8 });
         const geometry = new PIXI.MeshGeometry({ positions, uvs, indices });
         const tex = new PIXI.Texture({ source: bitmap.baseTexture });
         const mesh = new PIXI.Mesh({ geometry, texture: tex });
@@ -1366,8 +1395,9 @@ Scene_Map.prototype.startShatterEffect = function() {
                 spin: (random() - 0.5) * (0.25 + 0.35 * near), tumble: 0.06 + random() * 0.22, phase: random() * Math.PI * 2,
                 gravity: 0.35 + random() * 0.5, shrink: 0.004 + random() * 0.012, delay: 6 + Math.floor(ring * 2 + random() * 9)
             });
-            cracks.poly(corners.flatMap(p => p)).stroke({ width: 1.2, color: 0xffffff, alpha: 0.8 });
+            cracks.poly(corners.flatMap(p => p));
         }
+        cracks.stroke({ width: 1.2, color: 0xffffff, alpha: 0.8 });
         // Small pieces drawn above large ones, so the splinters fly over the plates.
         for (const shard of this._shards.slice().reverse()) layer.addChild(shard.sprite);
     }
@@ -4101,12 +4131,29 @@ Scene_Map.prototype.onMapLoaded = function() {
     if (typeof Reactor3D !== "undefined" && Reactor3D.preloadMapModels
         && typeof $dataMap !== "undefined" && $dataMap) {
         const specs = Reactor3D.collectMapModelSpecs($dataMap);
-        // Over a border the models stood in view already; any that did not arrive as they load.
+        // On 3D maps with staged Arrival enabled, Arrival already waits for every active/visible model
+        // on the map (plus party models) and warms the first draws before fading in. Do not additionally
+        // block the black loading screen on inactive-page event models (e.g. off-page enemies/ships) —
+        // let them warm quietly in the background after the map opens!
+        const arrivalHandlesActive = !!(Reactor3D.Arrival && Reactor3D.Arrival.enabled
+            && typeof Reactor3D.isMap3D === "function" && Reactor3D.isMap3D($dataMap));
         if (specs.length && !this.isBorderCrossing()) {
-            this._reactorPreloadDone = false;
-            const done = () => { this._reactorPreloadDone = true; };
-            Reactor3D.preloadMapModels($dataMap).then(done, done);
-            setTimeout(done, 8000);
+            if (arrivalHandlesActive) {
+                const md = $dataMap;
+                setTimeout(() => {
+                    try {
+                        if (typeof $dataMap !== "undefined" && $dataMap === md) {
+                            if (typeof Reactor3D.trickleMapModels === "function") Reactor3D.trickleMapModels(md);
+                            else Reactor3D.preloadMapModels(md).catch(() => null);
+                        }
+                    } catch (_) {}
+                }, 2500);
+            } else {
+                this._reactorPreloadDone = false;
+                const done = () => { this._reactorPreloadDone = true; };
+                Reactor3D.preloadMapModels($dataMap).then(done, done);
+                setTimeout(done, 8000);
+            }
         }
     }
 };

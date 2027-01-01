@@ -396,7 +396,7 @@
             && Object.keys(sidecar3d.eventPreviews).length);
         const roomed = !!(sidecar3d && sidecar3d.room);
         const propped = !!(sidecar3d && Array.isArray(sidecar3d.props) && sidecar3d.props.length);
-        const built = !!(sidecar3d && ((Array.isArray(sidecar3d.pieces) && sidecar3d.pieces.length) || (Array.isArray(sidecar3d.structures) && sidecar3d.structures.length) || (Array.isArray(sidecar3d.water) && sidecar3d.water.length)));
+        const built = !!(sidecar3d && ((Array.isArray(sidecar3d.pieces) && sidecar3d.pieces.length) || (Array.isArray(sidecar3d.structures) && sidecar3d.structures.length) || sidecar3d.solidRock || (Array.isArray(sidecar3d.water) && sidecar3d.water.length)));
         const lit = !!(sidecar3d && ((Array.isArray(sidecar3d.lights) && sidecar3d.lights.length)
             || sidecar3d.lighting));
         const media = Array.isArray(sidecar3d?.mediaSurfaces) && sidecar3d.mediaSurfaces.length > 0;
@@ -495,6 +495,13 @@
     const ROOM_DEFAULT_HEIGHT = 4;
     const ROOM_MIN_HEIGHT = 1;
     const ROOM_MAX_HEIGHT = 512;
+    const ROOM_SHAPES = ['box', 'dome', 'cylinder', 'pyramid'];
+    const ROOM_DEFAULT_SHAPE = 'box';
+
+    const normalizeRoomShape = value => {
+        const key = typeof value === 'string' ? value.trim().toLowerCase() : '';
+        return ROOM_SHAPES.includes(key) ? key : ROOM_DEFAULT_SHAPE;
+    };
 
     const clampRoomHeight = value => {
         const height = Math.round(Number(value));
@@ -523,6 +530,7 @@
         // already a brisk sky, and a slow one is a fraction of that.
         const floorTint = typeof source.floorTint === 'string' && /^#[0-9a-f]{6}$/i.test(source.floorTint) && source.floorTint.toLowerCase() !== '#ffffff' ? source.floorTint.toLowerCase() : '';
         const floorScale = Number.isFinite(Number(source.floorScale)) && Number(source.floorScale) > 0 ? Math.max(0.25, Math.min(8, Math.round(Number(source.floorScale) * 100) / 100)) : 1;
+        const shape = normalizeRoomShape(source.shape);
         const scroll = value => {
             const number = Number(value);
             return Number.isFinite(number) ? Math.max(-32, Math.min(32, Math.round(number * 1000) / 1000)) : 0;
@@ -537,6 +545,14 @@
             sky: name(source.sky),
             skyScrollX: scroll(source.skyScrollX),
             skyScrollY: scroll(source.skyScrollY),
+            // A sky that keeps its full brightness in a dark room, and one that streams past toward a heading.
+            ...(source.skyUnlit === true ? { skyUnlit: true } : {}),
+            ...(source.skyMotion === 'stream' ? {
+                skyMotion: 'stream',
+                skyHeading: Number.isFinite(Number(source.skyHeading)) ? ((Math.round(Number(source.skyHeading)) % 360) + 360) % 360 : 0,
+                skySpeed: source.skySpeed !== undefined && Number.isFinite(Number(source.skySpeed)) ? Math.max(0, Math.min(180, Math.round(Number(source.skySpeed) * 10) / 10)) : 8
+            } : {}),
+            ...(shape !== ROOM_DEFAULT_SHAPE ? { shape } : {}),
             ...(cliff !== ROOM_CLIFF ? { cliff } : {}),
             ...(cliffSlope !== ROOM_CLIFF_SLOPE ? { cliffSlope } : {}),
             ...(cliffTint ? { cliffTint } : {}),
@@ -554,8 +570,8 @@
     });
 
     const isDefaultRoom = room =>
-        !room.floor && !room.walls && !room.ceiling && !room.sky && !room.skyScrollX && !room.skyScrollY
-        && room.height === ROOM_DEFAULT_HEIGHT && room.cliff === undefined && room.cliffSlope === undefined && room.cliffTint === undefined
+        !room.floor && !room.walls && !room.ceiling && !room.sky && !room.skyScrollX && !room.skyScrollY && !room.skyUnlit && !room.skyMotion
+        && room.height === ROOM_DEFAULT_HEIGHT && room.shape === undefined && room.cliff === undefined && room.cliffSlope === undefined && room.cliffTint === undefined
         && room.floorTint === undefined && room.floorScale === undefined;
 
     /** The map's room, defaults filled in. */
@@ -669,7 +685,8 @@
     /** The lowest a prop sits: the ground, or as far below as above on a map with none (space, an open sky). */
     const propLeast = mapData => {
         const sidecar = mapData && mapData.reactor3d;
-        return sidecar && (sidecar.space === true || sidecar.noGround === true) ? -PROP_MAX_LIFT : 0;
+        // (A built map too: beside a thick wall the height underfoot is the wall's top, and what hangs on the wall is below it.)
+        return sidecar && (sidecar.space === true || sidecar.noGround === true || (Array.isArray(sidecar.pieces) && sidecar.pieces.length > 0)) ? -PROP_MAX_LIFT : 0;
     };
 
     const normalizeProp = (raw, mapData) => {
@@ -785,8 +802,11 @@
      * and stands characters on their tops. One piece per cell and level: a
      * new one there replaces the old.
      */
-    const SHAPE_KINDS = ['box', 'wedge', 'pyramid', 'prism', 'hull', 'spike', 'cylinder', 'capsule', 'tube', 'cone', 'dome', 'sphere', 'dish', 'fin', 'arch', 'tunnel', 'ring', 'rock'];
-    const SHAPE_PARAMS = { hull: { sides: 8, taper: 0.8 }, spike: { sides: 6, taper: 0 }, capsule: { sides: 24 }, dish: { sides: 32 }, fin: { taper: 0.4 }, cylinder: { sweep: 360 }, tube: { sweep: 360, thick: 0.3 }, ring: { sweep: 360, thick: 0.2 }, rock: { rough: 0.5 } };
+    const SHAPE_KINDS = ['box', 'wedge', 'pyramid', 'prism', 'hull', 'spike', 'cylinder', 'capsule', 'tube', 'cone', 'dome', 'sphere', 'dish', 'fin', 'arch', 'tunnel', 'ring', 'viewport', 'spiral', 'rock'];
+    const ARCH_STYLES = ['round', 'angular', 'pointed', 'flat'];
+    const VIEWPORT_STYLES = ['beveled', 'curved', 'round', 'oval', 'triangle', 'arched', 'pointed', 'rect'];
+    const SPIRAL_STYLES = ['pole', 'solid', 'open'];
+    const SHAPE_PARAMS = { hull: { sides: 8, taper: 0.8 }, spike: { sides: 6, taper: 0 }, capsule: { sides: 24 }, dish: { sides: 32 }, fin: { taper: 0.4 }, cylinder: { sweep: 360 }, tube: { sweep: 360, thick: 0.3 }, ring: { sweep: 360, thick: 0.2 }, rock: { rough: 0.5 }, arch: { style: 'round' }, tunnel: { style: 'round' }, viewport: { style: 'beveled', sweep: 60, thick: 0.12, mullions: 0 }, spiral: { style: 'pole', sweep: 270, thick: 0.72, steps: 12, turn: 'ccw' } };
     /**
      * Sized events. `reactor3d.eventSize[id] = [w, h]` is a footprint set by hand, in tiles;
      * `reactor3d.eventSizeAnchor: "center"` says the footprints are centred on their events (tiles
@@ -922,10 +942,10 @@
      * A door's own fields and a window's frame, as the runtime reads them (reactor_3d_doors.js,
      * `normalizeDoor` / `normalizeWindowFrame`; a test holds the two to the same output).
      */
-    const DOOR_STYLES = ['plank', 'panelled', 'arched', 'double', 'gate'];
+    const DOOR_STYLES = ['plank', 'panelled', 'arched', 'double', 'gate', 'sliding'];
     const DOOR_OPENS = ['auto', 'action', 'locked'];
     const DOOR_SOUND_KEYS = ['open', 'close', 'locked'];
-    const WINDOW_STYLES = ['cottage', 'two', 'arched', 'plain'];
+    const WINDOW_STYLES = ['cottage', 'two', 'arched', 'plain', 'beveled', 'round', 'oval', 'triangle', 'pointed'];
     const SHUTTER_COLOUR = '#3f5f3a';
     const clampTo = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
     const trimmed = (v, max) => (typeof v === 'string' ? v.trim().slice(0, max) : '');
@@ -976,6 +996,8 @@
         if (shutters) out.shutters = shutters;
         if (shutters && raw.closed === true) out.closed = true;
         if (raw.flowerBox === true) out.flowerBox = true;
+        if (raw.glass === true) out.glass = true;
+        else { const g = colour(raw.glass); if (g) out.glass = g; }
         return out;
     };
     const normalizePiece = (raw, mapData) => {
@@ -1034,9 +1056,26 @@
             const own = SHAPE_PARAMS[raw.kind] || {};
             if ('sides' in own && Number.isFinite(Number(raw.sides))) piece.sides = Math.max(3, Math.min(32, Math.round(Number(raw.sides))));
             if ('taper' in own && Number.isFinite(Number(raw.taper))) piece.taper = Math.max(0, Math.min(1, Math.round(Number(raw.taper) * 100) / 100));
-            if ('sweep' in own && Number.isFinite(Number(raw.sweep))) piece.sweep = Math.max(1, Math.min(360, Math.round(Number(raw.sweep))));
+            if ('sweep' in own && Number.isFinite(Number(raw.sweep))) piece.sweep = Math.max(raw.kind === 'spiral' ? 15 : 1, Math.min(raw.kind === 'spiral' ? 720 : 360, Math.round(Number(raw.sweep))));
             if ('thick' in own && Number.isFinite(Number(raw.thick))) piece.thick = Math.max(0.02, Math.min(1, Math.round(Number(raw.thick) * 100) / 100));
             if ('rough' in own && Number.isFinite(Number(raw.rough))) piece.rough = Math.max(0, Math.min(1, Math.round(Number(raw.rough) * 100) / 100));
+            if ('style' in own) {
+                const valid = raw.kind === 'viewport' ? VIEWPORT_STYLES : raw.kind === 'spiral' ? SPIRAL_STYLES : ARCH_STYLES;
+                if (typeof raw.style === 'string' && valid.includes(raw.style) && raw.style !== own.style) piece.style = raw.style;
+            }
+            if ('mullions' in own && Number.isFinite(Number(raw.mullions))) {
+                const m = Math.max(0, Math.min(12, Math.round(Number(raw.mullions))));
+                if (m !== own.mullions) piece.mullions = m;
+            }
+            if ('steps' in own && Number.isFinite(Number(raw.steps))) {
+                const s = Math.max(3, Math.min(48, Math.round(Number(raw.steps))));
+                if (s !== own.steps) piece.steps = s;
+            }
+            if ('turn' in own && raw.turn === 'cw') piece.turn = 'cw';
+            if (raw.kind === 'viewport') {
+                if (raw.glass === false) piece.glass = false;
+                else if (typeof raw.glass === 'string' && /^#[0-9a-f]{6}$/i.test(raw.glass)) piece.glass = raw.glass.toLowerCase();
+            }
         }
         // A door's leaf, how it opens and sounds; a window's frame.
         if (raw.kind === 'door') Object.assign(piece, normalizeDoor(raw));
@@ -1096,12 +1135,20 @@
         // A floor slab is the ground under whatever stands on its cell: it keeps its slot beside a wall
         // or a block at the same level, and only another slab replaces it.
         // A door hangs in a doorway: it keeps a slot of its own beside it, as a slab does.
-        const slot = kind => (kind === 'floor' ? 'floor' : kind === 'door' ? 'door' : 'piece');
-        const at = list.findIndex(piece => piece.x === next.x && piece.y === next.y && piece.z === next.z && slot(piece.kind) === slot(next.kind));
-        // The same piece again: everything it is drawn by, whatever building it belongs to.
+        // Shapes (including Round Floors stored as 'cylinder') overlap freely and never evict walls,
+        // pillars, or other shapes — only deduplicating an identical shape on the same cell+level.
+        const isShape = kind => SHAPE_KINDS.includes(kind);
+        const slot = kind => (kind === 'floor' ? 'floor' : kind === 'door' ? 'door' : isShape(kind) ? 'shape' : 'piece');
         const drawn = ({ id, group, ...rest }) => JSON.stringify(rest);
-        const same = at >= 0 && next.kind !== 'door' && drawn(list[at]) === drawn(next);
-        if (same) return list[at].id;
+        const nextDrawn = drawn(next);
+        let at = -1;
+        if (isShape(next.kind)) {
+            at = list.findIndex(piece => piece.x === next.x && piece.y === next.y && piece.z === next.z && isShape(piece.kind) && drawn(piece) === nextDrawn);
+            if (at >= 0) return list[at].id;
+        } else {
+            at = list.findIndex(piece => piece.x === next.x && piece.y === next.y && piece.z === next.z && slot(piece.kind) === slot(next.kind));
+            if (at >= 0 && next.kind !== 'door' && drawn(list[at]) === nextDrawn) return list[at].id;
+        }
         next.id = at >= 0 ? list[at].id : list.reduce((max, piece) => Math.max(max, piece.id), 0) + 1;
         if (at >= 0) list[at] = next; else list.push(next);
         if (!writePieces(mapData, list)) return 0;
@@ -1835,6 +1882,8 @@
     const pieceMaterials = mapData => Array.from(new Set(pieces(mapData).map(piece => piece.material)
         // A rock's top is a material too, but for "ground", the map's own floor.
         .concat(pieces(mapData).map(piece => piece.cap && piece.cap !== 'ground' ? piece.cap : ''))
+        // Solid rock (MapTunnels.js) is drawn in a material as the pieces are.
+        .concat(mapData && mapData.reactor3d && mapData.reactor3d.solidRock ? mapData.reactor3d.solidRock.material || 'Rock' : '')
         .concat(water(mapData).map(region => region.material)).filter(Boolean))).sort();
 
     /**
@@ -1880,6 +1929,9 @@
         // The ground types' paint moves with the cells too (MapGround.resize).
         const groundTypes = root.RRMapGround || (typeof require === 'function' && typeof module !== 'undefined' ? (() => { try { return require('./MapGround.js'); } catch (_) { return null; } })() : null);
         if (sidecar.ground && groundTypes) groundTypes.resize(mapData, oldWidth, oldHeight, dx, dy);
+        // The tunnels through solid rock move with the cells (MapTunnels.resize).
+        const tunnels = root.RRMapTunnels || (typeof require === 'function' && typeof module !== 'undefined' ? (() => { try { return require('./MapTunnels.js'); } catch (_) { return null; } })() : null);
+        if (sidecar.solidRock && tunnels) tunnels.resize(mapData, dx, dy);
         for (const field of ['objects', 'objectGround']) {
             const store = sidecar[field];
             if (!store || typeof store !== 'object') continue;
@@ -1916,6 +1968,9 @@
             }).filter(light => (light.attach && (light.attach.player || Number(light.attach.event) > 0)) || light.type === 'sun' || inside(Math.floor(light.x), Math.floor(light.y)));
             if (!sidecar.lights.length) delete sidecar.lights;
         }
+        // Fireflies and smoke move with the cells (MapParticles.resize).
+        const particles = root.RRMapParticles || (typeof require === 'function' && typeof module !== 'undefined' ? (() => { try { return require('./MapParticles.js'); } catch (_) { return null; } })() : null);
+        if (sidecar.particles && particles) particles.resize(mapData, dx, dy);
         if (Array.isArray(sidecar.mediaSurfaces)) {
             sidecar.mediaSurfaces = sidecar.mediaSurfaces.filter(row => row && typeof row === 'object')
                 .map(row => row.target && row.target !== 'map' ? row : Object.assign({}, row, { x: Number(row.x) + dx, y: Number(row.y) + dy }))
@@ -1970,7 +2025,7 @@
         resizeSidecar,
         WATER_MAX_LEVEL, normalizeWater, water, hasWater, addWater, waterCovers, waterAt, removeWaterAt, removeWaterRegion, styleWaterRegion, waterWalls, waterBasin, fillWaterAt, setWaterLevel, waterRange, refitWater, waterSnapshot, restoreWater,
         normalizeRiverPath, riverLevelAt, sheetLevelAt, carveRiver,
-        EVENT_SIZE_MAX, eventSize, eventSizeEntry, eventSizeAuto, eventSizeCentered, eventFootprintOrigin, eventMarkerOffset, markEventSizes, convertEventSizes, setEventSize, setEventSizeAuto, footprintOfTiles, PIECE_KINDS, PIECE_FINISHES, SHAPE_KINDS, SHAPE_PARAMS, PIECE_MAX_LEVEL, normalizePiece, normalizeDoor, normalizeWindowFrame, DOOR_STYLES, DOOR_OPENS, WINDOW_STYLES, pieces, hasPieces, pieceAt, setPiece, removePiece,
+        EVENT_SIZE_MAX, eventSize, eventSizeEntry, eventSizeAuto, eventSizeCentered, eventFootprintOrigin, eventMarkerOffset, markEventSizes, convertEventSizes, setEventSize, setEventSizeAuto, footprintOfTiles, PIECE_KINDS, PIECE_FINISHES, SHAPE_KINDS, SHAPE_PARAMS, ARCH_STYLES, VIEWPORT_STYLES, SPIRAL_STYLES, PIECE_MAX_LEVEL, normalizePiece, normalizeDoor, normalizeWindowFrame, DOOR_STYLES, DOOR_OPENS, WINDOW_STYLES, pieces, hasPieces, pieceAt, setPiece, removePiece,
         piecesSnapshot, restorePieces, clearPieces, pieceMaterials,
         nextPieceGroup, pieceGroup, pieceGroupBounds, pieceGroupAt, groupConnectedPieces, movePieceGroup, removePieceGroup, rotatePieceGroup,
         structures, structureOf, setStructure, restoreStructures, removeStructure, relocatePropsOff,
@@ -1979,6 +2034,7 @@
         PROP_MAX_LIFT, PROP_DIRECTIONS, propLeast, normalizeProp, props, propById, addProp, updateProp, removeProp,
         NOTE_TAG, hasNote, addNote, removeNote, setMode3D,
         ROOM_DEFAULT_HEIGHT, ROOM_MIN_HEIGHT, ROOM_MAX_HEIGHT,
+        ROOM_SHAPES, ROOM_DEFAULT_SHAPE, normalizeRoomShape,
         clampRoomHeight, room, setRoom, roomCliff, clampCliffSlope, ROOM_CLIFF, ROOM_CLIFF_SLOPE,
         clamp, fileNameFor, ensure, at, setAt, raiseAt,
         snapshot, restore, isFlat, save,

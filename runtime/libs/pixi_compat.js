@@ -1520,7 +1520,11 @@
                 const group = entry && entry.context;
                 if (!entry || entry.fn !== _bindGroupChange || !group || !group.resources) continue;
                 for (const key in group.resources) {
-                    if (group.resources[key] === resource) group.resources[key] = stand || null;
+                    if (group.resources[key] !== resource) continue;
+                    // Since 8.23 a group keeps its key as resources are set, so the swap goes through its own setter
+                    // (unwatched: the empty texture outlives the group). Before, a dirty flag rebuilt the key.
+                    if (stand && typeof group.setResourceUnwatched === "function") group.setResourceUnwatched(stand, Number(key));
+                    else group.resources[key] = stand || null;
                 }
                 group._dirty = true;
                 resource.off("change", _bindGroupChange, group);
@@ -2062,7 +2066,7 @@
             set wrapMode(value) {
                 this._wrapMode = rrWrapMode(value);
                 const src = this._textureSource;
-                if (src && !src.destroyed) { try { src.addressMode = this._wrapMode; } catch (e) {} }
+                if (src && !src.destroyed) { try { src.addressMode = this._wrapMode; src.style && src.style.update && src.style.update(); } catch (e) {} }
             }
             setStyle(scaleMode, mipmap) {
                 if (scaleMode !== undefined && scaleMode !== null) this.scaleMode = scaleMode;
@@ -2318,7 +2322,7 @@
                             return src.addressMode;
                         },
                         set wrapMode(v) {
-                            try { src.addressMode = rrWrapMode(v); } catch (e) {}
+                            try { src.addressMode = rrWrapMode(v); src.style && src.style.update && src.style.update(); } catch (e) {}
                         },
                         setStyle(scaleMode, mipmap) {
                             rrSetSourceStyle(src, scaleMode, mipmap);

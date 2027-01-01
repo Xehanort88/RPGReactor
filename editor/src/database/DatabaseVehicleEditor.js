@@ -94,12 +94,23 @@ class DatabaseVehicleEditor {
         const t = key => rrEscapeHtml(this.t(key)), tt = text => rrEscapeHtml(this.tt(text));
         const section = (key, title, body) => `<div class="database-section"><div class="database-section-header" data-section-key="${key}">${title}</div><div class="database-section-content vehicle-form">${body}</div></div>`;
         const field = (label, body) => `<label class="vehicle-field"><span>${label}</span>${body}</label>`;
-        const kinds = {motorcycle:this.t('vehicle.motorcycle'),car:this.t('vehicle.car'),tank:this.t('vehicle.tank'),boat:this.tt('Boat'),airship:this.tt('Airship'),shuttle:this.t('vehicle.shuttle'),hover:this.t('vehicle.hover')};
+        const kinds = {motorcycle:this.t('vehicle.motorcycle'),car:this.t('vehicle.car'),tank:this.t('vehicle.tank'),boat:this.tt('Boat'),airship:this.tt('Airship'),shuttle:this.t('vehicle.shuttle'),plane:this.t('vehicle.plane'),hover:this.t('vehicle.hover')};
         const classOptions = this.databaseManager.getClasses().map(entry => `<option value="${entry.id}" ${entry.id === live.classId ? 'selected' : ''}>${rrEscapeHtml(entry.name)}</option>`).join('');
+        const curInterfaceId = Number.isInteger(live.interfaceId) ? live.interfaceId : 0;
+        const uiRecords = (this.databaseManager.getUserInterfaces?.() || []).filter(entry => entry && (entry.mode === 'flight' || entry.mode === 'overlay' || entry.id === curInterfaceId));
+        const interfaceOptions = [
+            `<option value="0" ${curInterfaceId === 0 ? 'selected' : ''}>${options.stockKey ? tt('Default (None)') : tt('Default (System Flight HUD)')}</option>`,
+            options.stockKey ? '' : `<option value="-1" ${curInterfaceId === -1 ? 'selected' : ''}>${tt('(None)')}</option>`,
+            ...uiRecords.map(entry => {
+                const tag = String(entry.id).padStart(4, '0');
+                const label = `${tag}: ${entry.name || tt('Untitled')}`;
+                return `<option value="${entry.id}" ${curInterfaceId === entry.id ? 'selected' : ''}>${rrEscapeHtml(label)}</option>`;
+            })
+        ].join('');
         container.innerHTML = `<div class="database-detail-wrapper db-page vehicle-detail">
           <div class="database-sections-grid database-item-columns vehicle-columns">
             <div class="database-item-column vehicle-main-column">
-              ${section('general',tt('General'), `<div class="vehicle-fields">${field(tt('Name'),`<input class="database-field-value vehicle-name" data-field="name" value="${rrEscapeHtml(live.name || '')}">`)}${field(t('vehicle.kind'),`<select class="vehicle-kind" ${options.stockKey ? 'disabled' : ''}>${Object.entries(kinds).map(([kind,label]) => `<option value="${kind}" ${kind === (live.kind || 'motorcycle') ? 'selected' : ''}>${rrEscapeHtml(label)}</option>`).join('')}</select>`)}${options.stockKey ? '' : field(tt('Rider'),`<select class="vehicle-rider">${[['', 'Automatic'], ['seat', 'On the seat'], ['inside', 'Inside the vehicle']].map(([value, label]) => `<option value="${value}" ${value === (live.rider === 'seat' || live.rider === 'inside' ? live.rider : '') ? 'selected' : ''}>${tt(label)}</option>`).join('')}</select>`)}${options.stockKey ? '' : field(tt('Seats'),`<input class="database-field-value vehicle-seats" type="number" min="1" max="16" step="1" placeholder="${rrEscapeHtml(tt('Automatic'))}" title="${rrEscapeHtml(tt('How many ride it, the driver too. Automatic: the driver and each passenger seat placed on its model (3D Models › Rig › Vehicle rider).'))}" value="${Number(live.seats) >= 1 ? Math.floor(Number(live.seats)) : ''}">`)}${options.stockKey ? '' : field(tt('Class'),`<select class="vehicle-class"><option value="0">${t('vehicle.noClass')}</option>${classOptions}</select>`)+field(tt('Level'),`<input class="database-field-value vehicle-level" type="number" min="1" max="999" value="${Number(live.initialLevel) || 1}">`)}</div><label class="vehicle-check"><input class="vehicle-ridable" type="checkbox" ${live.ridable !== false ? 'checked' : ''}> ${t('vehicle.ridable')}</label>`)}
+              ${section('general',tt('General'), `<div class="vehicle-fields">${field(tt('Name'),`<input class="database-field-value vehicle-name" data-field="name" value="${rrEscapeHtml(live.name || '')}">`)}${field(t('vehicle.kind'),`<select class="vehicle-kind" ${options.stockKey ? 'disabled' : ''}>${Object.entries(kinds).map(([kind,label]) => `<option value="${kind}" ${kind === (live.kind || 'motorcycle') ? 'selected' : ''}>${rrEscapeHtml(label)}</option>`).join('')}</select>`)}${field(tt('Interface'),`<select class="vehicle-interface" title="${rrEscapeHtml(tt('User Interface HUD shown while riding this vehicle (Database › User Interfaces, Flight HUD or Map overlay).'))}">${interfaceOptions}</select>`)}${options.stockKey ? '' : field(tt('Rider'),`<select class="vehicle-rider">${[['', 'Automatic'], ['seat', 'On the seat'], ['inside', 'Inside the vehicle']].map(([value, label]) => `<option value="${value}" ${value === (live.rider === 'seat' || live.rider === 'inside' ? live.rider : '') ? 'selected' : ''}>${tt(label)}</option>`).join('')}</select>`)}${options.stockKey ? '' : field(tt('Seats'),`<input class="database-field-value vehicle-seats" type="number" min="1" max="16" step="1" placeholder="${rrEscapeHtml(tt('Automatic'))}" title="${rrEscapeHtml(tt('How many ride it, the driver too. Automatic: the driver and each passenger seat placed on its model (3D Models › Rig › Vehicle rider).'))}" value="${Number(live.seats) >= 1 ? Math.floor(Number(live.seats)) : ''}">`)}${options.stockKey ? '' : field(tt('Class'),`<select class="vehicle-class"><option value="0">${t('vehicle.noClass')}</option>${classOptions}</select>`)+field(tt('Level'),`<input class="database-field-value vehicle-level" type="number" min="1" max="999" value="${Number(live.initialLevel) || 1}">`)}</div><label class="vehicle-check"><input class="vehicle-ridable" type="checkbox" ${live.ridable !== false ? 'checked' : ''}> ${t('vehicle.ridable')}</label>`)}
               ${section('appearance',tt('Image'), `<div class="graphic-preview-box vehicle-graphic-slot"><div class="graphic-preview-label">${t('vehicle.sprite')}</div><div class="graphic-canvas-container"><canvas class="vehicle-sprite-preview" width="64" height="64"></canvas></div><div class="graphic-preview-name" data-rr-i18n-skip>${rrEscapeHtml(live.sheet?.characterName || '')}</div><button class="graphic-selector-button vehicle-image-browse rr-btn-browse" type="button">${tt('Change Image')}</button></div><div class="vehicle-model-settings">${field(t('vehicle.size'),`<input class="database-field-value vehicle-size" type="number" min="0.1" max="100" step="0.1" value="${Number(live.model?.size) || engine.KINDS[live.kind || 'motorcycle']?.size || 3.5}">`)}</div>`)}
               ${!options.stockKey ? section('location',tt('Starting Position'), `<div class="vehicle-starts"></div><button type="button" class="rr-btn-secondary vehicle-start-add">+ ${tt('Add Another')}</button>`) : ''}
               ${options.stockKey ? '' : section('movement',tt('Movement'),`${field(t('vehicle.medium'),`<select class="vehicle-medium">${['ground','water','air'].map(medium => `<option value="${medium}" ${typed().medium === medium ? 'selected' : ''}>${t('vehicle.'+medium)}</option>`).join('')}</select>`)}<div class="vehicle-medium-settings"></div><details class="vehicle-handling-details"><summary>${t('vehicle.handling')}</summary><div class="vehicle-handling vehicle-fields"></div><div class="vehicle-hint vehicle-handling-note" hidden></div></details>`)}
@@ -118,7 +129,13 @@ class DatabaseVehicleEditor {
             live.name = event.target.value; save();
             if (!options.stockKey) this.parentEditor.refreshDatabaseListEntry?.(live,'vehicles');
         };
-        find('.vehicle-kind').onchange = event => { live.kind = event.target.value; save(); find('.vehicle-medium').value = typed().medium; fillMovement(); };
+        find('.vehicle-kind').onchange = event => { live.kind = event.target.value; save(); find('.vehicle-medium').value = typed().medium; fillMovement(); fillSounds(); };
+        if (find('.vehicle-interface')) find('.vehicle-interface').onchange = event => {
+            const id = Math.floor(Number(event.target.value));
+            if (id === -1 || id > 0) live.interfaceId = id;
+            else delete live.interfaceId;
+            save();
+        };
         find('.vehicle-ridable').onchange = event => { live.ridable = event.target.checked; save(); };
         // Automatic: on the seat where the model places one (3D Models › Rig › Vehicle rider), else as the type keeps its rider.
         if (find('.vehicle-rider')) find('.vehicle-rider').onchange = event => { if (event.target.value) live.rider = event.target.value; else delete live.rider; save(); };
@@ -235,9 +252,11 @@ class DatabaseVehicleEditor {
         const fillSounds = () => {
             const sounds=typed().sounds;
             for (const host of ['.vehicle-sound-rows','.vehicle-effect-rows']) find(host).replaceChildren();
-            const slots={idle:'vehicle.idle',accelerate:'vehicle.soundAcceleration',slowdown:'vehicle.slowdown',bgm:'BGM',start:'vehicle.soundStart',stop:'vehicle.soundStop',bump:'vehicle.soundBump',land:'vehicle.soundLand',scrape:'vehicle.soundScrape',skid:'vehicle.soundSkid'};
+            const slots={idle:'vehicle.idle',accelerate:'vehicle.soundAcceleration',slowdown:'vehicle.slowdown',bgm:'BGM',start:'vehicle.soundStart',stop:'vehicle.soundStop',bump:'vehicle.soundBump',land:'vehicle.soundLand',scrape:'vehicle.soundScrape',skid:'vehicle.soundSkid',stall:'vehicle.soundStall'};
             for (const [slot,key] of Object.entries(slots)) {
                 if (options.stockKey && ['bump','land','scrape','skid'].includes(slot)) continue;
+                // (Only what flies on its wings stalls.)
+                if (slot === 'stall' && !(typed().flight || {}).fixedWing) continue;
                 const music=slot==='bgm',loop=['idle','accelerate','slowdown'].includes(slot);
                 const sound=music ? options.stockKey?options.stock()?.bgm:live.bgm : slot==='idle' ? sounds.idle || sounds.engine : sounds[slot];
                 const folder=music?'bgm':loop?'bgs':'se';
@@ -265,9 +284,15 @@ class DatabaseVehicleEditor {
             const type = typed(), host = find('.vehicle-medium-settings');
             // A flying type: its height where the camera looks down on it; with the camera behind it, free flight's ceiling, rates and pitch keys.
             const fl = type.flight || {}, flyNumber = (key, label, min, max, step) => field(t(label),`<input class="database-field-value vehicle-flight-number" data-flight="${key}" type="number" min="${min}" max="${max}" step="${step}" value="${fl[key]}">`);
+            const flyChoice = (key, label, choices) => field(t(label),`<select class="database-field-value vehicle-flight-choice" data-flight="${key}">${choices.map(([value,name]) => `<option value="${value}" ${fl[key] === value ? 'selected' : ''}>${t(name)}</option>`).join('')}</select>`);
             host.innerHTML = type.medium === 'air' ? field(t('vehicle.flightHeight'),`<input class="database-field-value vehicle-flight-height" type="number" min="0" max="99" step="0.1" value="${fl.height}">`)
                 + flyNumber('ceiling','vehicle.ceiling',5,500,1) + flyNumber('climb','vehicle.climb',0.5,40,0.1) + flyNumber('pitchRate','vehicle.pitchRate',10,360,1) + flyNumber('rollRate','vehicle.rollRate',10,720,1)
-                // (The two boxes after the numbers, side by side: among them they broke the rows of numbers.)
+                // Wings that need speed: what it leaves the ground at, and under what it stalls.
+                + (fl.fixedWing ? flyNumber('takeoffSpeed','vehicle.takeoffSpeed',1,60,1) + flyNumber('stallSpeed','vehicle.stallSpeed',1,60,1) : '')
+                + flyChoice('steer','vehicle.steering',[['keys','vehicle.steerKeys'],['mouse','vehicle.steerMouse']]) + flyChoice('crash','vehicle.crashKills',[['pilot','vehicle.crashPilot'],['party','vehicle.crashParty']])
+                // (The boxes after the numbers, side by side: among them they broke the rows of numbers.)
+                + field(t('vehicle.fixedWing'),`<input class="vehicle-flight-wing" type="checkbox" ${fl.fixedWing ? 'checked' : ''}>`)
+                + field(t('vehicle.eject'),`<input class="vehicle-flight-eject" type="checkbox" ${fl.eject ? 'checked' : ''}>`)
                 + field(t('vehicle.freeFlight'),`<input class="vehicle-flight-free" type="checkbox" ${fl.free ? 'checked' : ''}>`)
                 + field(t('vehicle.invertPitch'),`<input class="vehicle-flight-invert" type="checkbox" ${fl.invertPitch ? 'checked' : ''}>`) : type.medium === 'water' ? field(tt('Type'),`<select class="vehicle-passability"><option value="boat" ${type.passability === 'boat' ? 'selected' : ''}>${tt('Boat')}</option><option value="ship" ${type.passability === 'ship' ? 'selected' : ''}>${tt('Ship')}</option></select>`) : '';
             const flight = host.querySelector('.vehicle-flight-height');
@@ -277,19 +302,24 @@ class DatabaseVehicleEditor {
                 if (!event.target.value.trim() || !Number.isFinite(value) || value<min || value>max) { event.target.value=type.flight[key]; return; }
                 live.flight={...live.flight,[key]:value}; save();
             });
+            host.querySelectorAll('.vehicle-flight-choice').forEach(input => input.onchange = event => { live.flight={...live.flight,[input.dataset.flight]:event.target.value}; save(); });
+            const eject = host.querySelector('.vehicle-flight-eject');
+            if (eject) eject.onchange = event => { live.flight={...live.flight,eject:event.target.checked}; save(); };
             const free = host.querySelector('.vehicle-flight-free');
             if (free) free.onchange = event => { live.flight={...live.flight,free:event.target.checked}; save(); fillMovement(); };
+            const wing = host.querySelector('.vehicle-flight-wing');
+            if (wing) wing.onchange = event => { live.flight={...live.flight,fixedWing:event.target.checked}; save(); fillMovement(); fillSounds(); };
             const invert = host.querySelector('.vehicle-flight-invert');
             if (invert) invert.onchange = event => { live.flight={...live.flight,invertPitch:event.target.checked}; save(); };
-            const passability = host.querySelector('select');
+            const passability = host.querySelector('.vehicle-passability');
             if (passability) passability.onchange = event => { live.passability=event.target.value; save(); };
             const handling = find('.vehicle-handling'); handling.innerHTML='';
             // Free flight (a flying type that allows it, the camera behind it) reads the top speed, the time to it, the
             // brake and the reverse only. The other four still steer it under a camera that looks down: greyed, not locked.
-            const flies = type.medium === 'air' && !!fl.free, unused = ['turnCircle','coast','lean','jump'];
+            const flies = type.medium === 'air' && !!fl.free, unused = fl.fixedWing ? ['turnCircle','lean','jump'] : ['turnCircle','coast','lean','jump'];
             const note = find('.vehicle-handling-note');
             if (note) { note.hidden = !flies; note.textContent = flies ? this.tt('Not used while flying freely.') : ''; }
-            for (const [key,label] of Object.entries({speed:'vehicle.speed',toTopSpeed:'vehicle.acceleration',turnCircle:'vehicle.turn',brake:'vehicle.brake',coast:'vehicle.coast',reverse:'vehicle.reverse',lean:'vehicle.lean',jump:'vehicle.jump'})) {
+            for (const [key,label] of Object.entries({speed:'vehicle.speed',toTopSpeed:'vehicle.acceleration',turnCircle:'vehicle.turn',brake:'vehicle.brake',coast:'vehicle.coast',reverse:'vehicle.reverse',lean:'vehicle.lean',jump:'vehicle.jump',crashSpeed:'vehicle.crashSpeed',crashDamage:'vehicle.crashDamage'})) {
                 const [min,max]=engine.RANGES.handling[key];
                 const row=document.createElement('div'); row.innerHTML=field(t(label),`<input class="database-field-value vehicle-handling-input" data-handling="${key}" type="number" min="${min}" max="${max}" step="0.01" value="${type.handling[key]}">`);
                 row.querySelector('input').onchange=event => { const value=Number(event.target.value); if (!event.target.value.trim() || !Number.isFinite(value) || value<min || value>max) { event.target.value=typed().handling[key]; return; } live.handling={...live.handling,[key]:value}; save(); };

@@ -64,6 +64,8 @@ class PieceBuilderManager {
         this.heights = {};
         // A floor laid this many tiles square at a click, and a floor line this wide.
         this.floorBrush = 1;
+        this.floorShape = PieceBuilderManager.stored('rr-build-floor-shape', ['square', 'round'], 'square');
+        this.floorDiameter = 6;
         this.drawShape = PieceBuilderManager.stored('rr-build-draw', ['brush', 'line', 'rect'], 'brush');
         // The Eraser's own: how a drag takes pieces away, and which pieces only ('' for any).
         this.eraseShape = PieceBuilderManager.stored('rr-build-erase-draw', ['brush', 'line', 'rect'], 'brush');
@@ -98,6 +100,7 @@ class PieceBuilderManager {
         const offset = [Math.round((mx - cx - 0.5) * 100) / 100, Math.round((my - cy - 0.5) * 100) / 100];
         if (offset[0] || offset[1]) piece.offset = offset;
         if (this.kind === 'glass') piece.material = this.material || 'Glass';
+        if (this.tints && this.tints[this.kind]) piece.tint = this.tints[this.kind];
         if (this.finish) piece.finish = this.finish;
         if (this.surface) piece.surface = Object.assign({}, this.surface);
         return piece;
@@ -128,17 +131,18 @@ class PieceBuilderManager {
         if (!target || this.mode !== 'place' || !(PieceBuilderManager.OPENINGS.includes(this.kind) || this.kind === 'wall')) return null;
         const map = this.currentMap(), E = this.elevation();
         if (!map || !E) return null;
-        const cell = target.faceCell || { x: target.x, y: target.y };
+        // Only carve into a wall when pointing at its SIDE face (never on its top, so clicking the top of a
+        // 1st-storey wall or window places a 2nd-storey piece cleanly on top instead of carving into the floor below!).
+        if (!target.faceCell) return null;
+        const cell = target.faceCell;
         const stack = E.pieces(map).filter(p => p.x === cell.x && p.y === cell.y && PieceBuilderManager.CARVABLE.includes(p.kind));
         if (!stack.length) return this.kind === 'wall' ? null : this.straightWallUnder(target);
         const R = typeof Reactor3D !== 'undefined' ? Reactor3D : null;
         const baseOf = (x, y) => (R && R.pieceBaseAt ? R.pieceBaseAt(map, x, y) : 0);
         const tall = piece => piece.height || 5;
-        // The pointer's height over the wall's cell: where a face was struck, else just under the top it rests on.
-        const rel = target.faceCell ? baseOf(target.x, target.y) + (Number(target.height) || 0) - baseOf(cell.x, cell.y)
-            : target.top ? target.z - 0.01 : null;
+        const rel = baseOf(target.x, target.y) + (Number(target.height) || 0) - baseOf(cell.x, cell.y);
         if (rel === null) return null;
-        const wall = stack.filter(p => rel >= p.z - 0.01 && rel <= p.z + tall(p) + 0.01).sort((a, b) => b.z - a.z)[0];
+        const wall = stack.filter(p => rel >= p.z - 0.01 && rel <= p.z + tall(p) + 0.01 && (this.level || 0) < p.z + tall(p) - 0.01).sort((a, b) => b.z - a.z)[0];
         if (!wall) return null;
         // A door goes into plain wall (a doorway already there takes it as before); a wall only into an opening.
         if ((this.kind === 'door' || this.kind === 'wall') && (wall.kind === 'wall') !== (this.kind === 'door')) return null;
@@ -203,6 +207,7 @@ class PieceBuilderManager {
             const piece = { kind: 'box', x, y, z: W.z + y0, rot: 0, angle: W.angle || 0, material: W.material, size: [Math.round((a1 - a0) * 100) / 100, Math.round((y1 - y0) * 100) / 100, D],
                 offset: [Math.round((wx - x - 0.5) * 100) / 100, Math.round((wz - y - 0.5) * 100) / 100] };
             if (W.group) piece.group = W.group;
+            if (W.tint) piece.tint = W.tint;
             if (W.finish) piece.finish = W.finish;
             if (W.surface) piece.surface = Object.assign({}, W.surface);
             return Object.assign(piece, extra);
@@ -349,6 +354,21 @@ class PieceBuilderManager {
         if (!['brush', 'line', 'rect'].includes(shape)) return;
         this.drawShape = shape;
         try { localStorage.setItem('rr-build-draw', shape); } catch (error) { /* a preference only */ }
+        this._syncPanel();
+    }
+
+    setFloorShape(shape) {
+        if (!['square', 'round'].includes(shape)) return;
+        this.floorShape = shape;
+        try { localStorage.setItem('rr-build-floor-shape', shape); } catch (error) { /* a preference only */ }
+        this._ghostChanged();
+        this._syncPanel();
+    }
+
+    setFloorDiameter(diameter) {
+        const d = Math.max(1, Math.min(60, Math.round((Number(diameter) || 6) * 4) / 4));
+        this.floorDiameter = d;
+        this._ghostChanged();
         this._syncPanel();
     }
 
@@ -904,20 +924,36 @@ class PieceBuilderManager {
             const door = this.pieceById(hung.id);
             if (door) return door;
         }
-        const exact = elevation.pieceAt(map, target.x, target.y, target.z);
-        if (exact) return exact;
         const R = typeof Reactor3D !== 'undefined' ? Reactor3D : null;
         const stack = R && R.piecesAt ? R.piecesAt(map, target.x, target.y) : null;
-        if (!stack || !stack.length) return null;
-        const wanted = Number.isFinite(target.height) ? target.height : target.z;
-        let best = null;
-        for (const entry of stack) {
-            const top = R.pieceTop(entry, 0.5, 0.5);
-            if (wanted < entry.z - 0.05 || wanted > top + 0.05) continue;
-            if (!best || entry.z >= best.z) best = entry;
+        // Prefer height-matched non-floor pieces over floor slabs sharing the same (x, y, z) so stairs,
+        // blocks, fences, ramps, and shapes standing on a floor are always click-selectable!
+        const sameCellLevel = elevation.pieces(map).filter(p => p.x === target.x && p.y === target.y && p.z === target.z);
+        if (sameCellLevel.length === 1) return sameCellLevel[0];
+        if (stack && stack.length) {
+            const wanted = Number.isFinite(target.height) ? target.height : target.z;
+            let best = null;
+            for (const entry of stack) {
+                const top = R.pieceTop(entry, 0.5, 0.5);
+                if (wanted < entry.z - 0.05 || wanted > top + 0.05) continue;
+                if (!best) { best = entry; continue; }
+                const entryNonFloor = entry.kind !== 'floor';
+                const bestNonFloor = best.kind !== 'floor';
+                if (entry.z > best.z + 0.01 || (Math.abs(entry.z - best.z) <= 0.01 && entryNonFloor && !bestNonFloor)
+                    || (Math.abs(entry.z - best.z) <= 0.01 && entryNonFloor === bestNonFloor && top >= R.pieceTop(best, 0.5, 0.5))) {
+                    best = entry;
+                }
+            }
+            if (best) return this.pieceById(best.id);
         }
-        if (!best) best = stack[stack.length - 1];
-        return this.pieceById(best.id);
+        if (sameCellLevel.length > 1) {
+            const nonFloor = sameCellLevel.find(p => p.kind !== 'floor');
+            return nonFloor || sameCellLevel[0];
+        }
+        const exact = elevation.pieceAt(map, target.x, target.y, target.z);
+        if (exact) return exact;
+        if (!stack || !stack.length) return null;
+        return this.pieceById(stack[stack.length - 1].id);
     }
 
     selectAt(target) {
@@ -1141,9 +1177,11 @@ class PieceBuilderManager {
         const list = elevation.pieces(map);
         const index = list.findIndex(entry => entry.id === piece.id);
         if (index < 0) return false;
-        if (record) { this.undoStack.push(this._snapshot(map)); if (this.undoStack.length > 50) this.undoStack.shift(); this.redoStack.length = 0; }
         const before = list[index];
         const next = Object.assign({}, before, patch);
+        // No-op guard: skip rebuilds and phantom undo entries when nothing actually changed.
+        if (JSON.stringify(before) === JSON.stringify(next)) return false;
+        if (record) { this.undoStack.push(this._snapshot(map)); if (this.undoStack.length > 50) this.undoStack.shift(); this.redoStack.length = 0; }
         list[index] = next;
         elevation.restorePieces(map, list);
         this._detach(map, this._changedPieces(map, [before], [next], new Set([before.id])));
@@ -1299,13 +1337,18 @@ class PieceBuilderManager {
             console.warn('The materials folder could not be read.', error);
             list = [];
         }
+        // Solid and never drawn in the game (Reactor3D.unseenPiece): in every project's list, with no image of its own needed.
+        if (projectPath && !list.some(entry => entry.name.toLowerCase() === 'invisible')) {
+            const tile = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" fill="#22303c"/><rect x="5" y="5" width="22" height="22" fill="none" stroke="#9fd4ff" stroke-width="2" stroke-dasharray="4 3"/><path d="M6 26 26 6" stroke="#9fd4ff" stroke-width="2"/></svg>';
+            list = list.concat({ name: 'Invisible', url: 'data:image/svg+xml,' + encodeURIComponent(tile) });
+        }
         this._materialsCache = list;
         this._materialsProject = projectPath;
         return list;
     }
 
     /** The colour a kind shows in the flat map's overlay. */
-    static OVERLAY_COLOURS = { wall: 0x9a9a9a, block: 0x8c8c8c, floor: 0xc99a5b, pillar: 0xdcdcdc, stair: 0xa87b4a, ramp: 0xb05a4a, roof: 0xc1443c, doorway: 0x3fa34d, door: 0x8a5a2b, window: 0x5b9fe8, fence: 0xb8864b, glass: 0x9fd8ff, dome: 0xb07a9a, cylinder: 0x8f8fa8, cone: 0xb8a04b, box: 0x8c8c8c, wedge: 0xb05a4a, pyramid: 0xb8a04b, prism: 0xc1443c, tube: 0x8f8fa8, sphere: 0xb07a9a, arch: 0x3fa34d, tunnel: 0x3fa34d, ring: 0xb07a9a, hull: 0x8f8fa8, spike: 0xb8a04b, capsule: 0x8f8fa8, dish: 0x8fa8a8, fin: 0xa88f8f };
+    static OVERLAY_COLOURS = { wall: 0x9a9a9a, block: 0x8c8c8c, floor: 0xc99a5b, pillar: 0xdcdcdc, stair: 0xa87b4a, ramp: 0xb05a4a, roof: 0xc1443c, doorway: 0x3fa34d, door: 0x8a5a2b, window: 0x5b9fe8, fence: 0xb8864b, glass: 0x9fd8ff, dome: 0xb07a9a, cylinder: 0x8f8fa8, cone: 0xb8a04b, box: 0x8c8c8c, wedge: 0xb05a4a, pyramid: 0xb8a04b, prism: 0xc1443c, tube: 0x8f8fa8, sphere: 0xb07a9a, arch: 0x3fa34d, tunnel: 0x3fa34d, ring: 0xb07a9a, hull: 0x8f8fa8, spike: 0xb8a04b, capsule: 0x8f8fa8, dish: 0x8fa8a8, fin: 0xa88f8f, viewport: 0x6ec3ff, spiral: 0xc49558 };
 
     /**
      * What each cell shows in the flat map: its topmost piece's kind and
@@ -1413,6 +1456,8 @@ class PieceBuilderManager {
         capsule: 'M8 8a4 4 0 0 1 8 0v8a4 4 0 0 1-8 0z M8 9h8 M8 15h8',
         dish: 'M3 8a9 9 0 0 0 18 0 M3 8h18 M12 14v6 M9 20h6',
         fin: 'M4 20h16v-9L13 3H4z M4 11h9',
+        viewport: 'M6 5h12l3 3v8l-3 3H6l-3-3V8z M7.5 8h9l1.5 1.5v5L16.5 16h-9L6 14.5v-5z M9 10l-1.5 1.5 M13 10l-3.5 3.5',
+        spiral: 'M12 3v18 M12 6h7a2 2 0 0 1-2 2h-5 M12 11h8a2 2 0 0 1-2 2h-6 M12 16H5a2 2 0 0 0 2 2h5 M12 20h7',
         rock: 'M3 19l2.5-6 4-4 3.5 2 3-4 5 6.5V19z M9.5 9l1 5 3-3 M16 7l.5 5'
     };
 
@@ -2180,6 +2225,20 @@ class PieceBuilderManager {
 
     pieceFor(target) {
         const piece = { kind: this.kind, x: target.x, y: target.y, z: target.z, rot: this.rot, material: this.material };
+        if (this.kind === 'floor' && this.floorShape === 'round') {
+            const R = typeof Reactor3D !== 'undefined' ? Reactor3D : null;
+            const thick = (R && Number.isFinite(R.PIECE_FLOOR_THICKNESS)) ? R.PIECE_FLOOR_THICKNESS : 0.1;
+            const dX = Math.max(1, Math.min(60, Math.round((Number(target.diameter ?? this.floorDiameter) || 6) * 4) / 4));
+            const dZ = Math.max(1, Math.min(60, Math.round((Number(target.diameterZ ?? dX) || dX) * 4) / 4));
+            piece.kind = 'cylinder';
+            piece.rot = 0;
+            piece.size = [dX, thick, dZ];
+            if (Array.isArray(target.offset) && (target.offset[0] || target.offset[1])) piece.offset = target.offset.slice(0, 2);
+            if (this.finish) piece.finish = this.finish;
+            if (this.surface) piece.surface = Object.assign({}, this.surface);
+            if (this.tints && this.tints.floor) piece.tint = this.tints.floor;
+            return piece;
+        }
         // A wall, a pane or a pillar as tall as the panel says (a storey when it says nothing else).
         const tall = this.heights[this.kind];
         if (PieceBuilderManager.HEIGHT_KINDS.includes(this.kind) && tall > 0 && tall !== PieceBuilderManager.defaultHeight(this.kind)) piece.height = tall;
@@ -2208,6 +2267,11 @@ class PieceBuilderManager {
         if (E && E.SHAPE_KINDS && E.SHAPE_KINDS.includes(this.kind)) {
             piece.size = this.sizeFor(this.kind);
             Object.assign(piece, (this.params && this.params[this.kind]) || {});
+            // Fold R-key quarter-turns into piece.angle (with rot: 0) so Select Rotate tab and gizmo stay 100% aligned!
+            if (piece.rot) {
+                piece.angle = (((piece.angle || 0) + piece.rot * 90) % 360 + 360) % 360;
+                piece.rot = 0;
+            }
             const off = this.shapeOffsetFor(target);
             if (off && (off[0] || off[1])) piece.offset = off;
         }
@@ -2220,7 +2284,8 @@ class PieceBuilderManager {
                 const v = PieceBuilderManager.rockVariation(Number.isFinite(target.seed) ? target.seed : this.rockSeed);
                 const quarter = n => Math.max(0.5, Math.round(n * 4) / 4);
                 piece.size = [quarter(piece.size[0] * v.w), quarter(piece.size[1] * v.h), quarter(piece.size[2] * v.d)];
-                piece.angle = ((v.angle % 360) + 360) % 360;
+                // Preserve player's R-key turn (piece.angle) while adding organic rock variation!
+                piece.angle = (((piece.angle || 0) + v.angle) % 360 + 360) % 360;
                 const rough = Number.isFinite(piece.rough) ? piece.rough : 0.5;
                 piece.rough = Math.max(0, Math.min(1, Math.round((rough + v.rough) * 100) / 100));
             }
@@ -2272,11 +2337,12 @@ class PieceBuilderManager {
         const carving = mode !== 'erase' && !!this.wallUnder(target);
         // The Eraser draws as its own panel says, whatever the slot before it was set to.
         const erasing = mode === 'erase';
+        const roundFloor = !erasing && !carving && this.kind === 'floor' && this.floorShape === 'round';
         const cellPiece = erasing || !this.isShape(this.kind) || this.kind === 'rock';
         const shape = erasing ? this.eraseShape : this.drawShape;
-        const rectangle = !carving && (!!options.rectangle || (cellPiece && shape === 'rect'));
+        const rectangle = !carving && (roundFloor || !!options.rectangle || (cellPiece && shape === 'rect'));
         const line = !carving && !rectangle && cellPiece && shape === 'line';
-        this._stroke = { mode, moved: false, last: null, anchor: { x: target.x, y: target.y, z: target.z }, snapshot: saved.pieces, entry: saved, rectangle, line, carving, seed: this.rockSeed };
+        this._stroke = { mode, moved: false, last: null, anchor: { x: target.x, y: target.y, z: target.z }, snapshot: saved.pieces, entry: saved, rectangle, line, roundFloor, carving, seed: this.rockSeed };
         return rectangle || line ? this.layRectangle(target) : this.dab(target);
     }
 
@@ -2335,6 +2401,32 @@ class PieceBuilderManager {
         this._stroke.last = { x: target.x, y: target.y, z: this._stroke.anchor.z };
         // From the stroke's start again, so a rectangle that shrinks leaves nothing behind.
         elevation.restorePieces(map, this._stroke.snapshot);
+        // Round floor: click lays a circle of `floorDiameter`, drag stretches a smooth circular/elliptical floor slab.
+        if (this._stroke.roundFloor) {
+            const a = this._stroke.anchor;
+            const dragged = a.x !== target.x || a.y !== target.y;
+            const mx = (a.x + target.x) / 2 + 0.5, my = (a.y + target.y) / 2 + 0.5;
+            const cx = Math.floor(mx), cy = Math.floor(my);
+            const offX = Math.round((mx - cx - 0.5) * 100) / 100, offY = Math.round((my - cy - 0.5) * 100) / 100;
+            const dX = dragged ? Math.max(1, Math.min(60, Math.abs(target.x - a.x) + 1)) : this.floorDiameter;
+            const dZ = dragged ? Math.max(1, Math.min(60, Math.abs(target.y - a.y) + 1)) : this.floorDiameter;
+            const group = elevation.pieceGroupAt(map, a.x, a.y);
+            const disc = this.pieceFor({ x: cx, y: cy, z: a.z, diameter: dX, diameterZ: dZ, offset: dragged ? [offX, offY] : null });
+            if (group) disc.group = group;
+            const changed = !!elevation.setPiece(map, disc);
+            if (changed && group && elevation.structureOf(map, group)) {
+                elevation.removeStructure(map, group);
+                this._flash('pieces.detached');
+                this._flashed = true;
+            }
+            this._lastList = map.reactor3d?.pieces;
+            this._stroke.moved = true;
+            const reach = Math.ceil(Math.max(dX, dZ) / 2) + 2;
+            const region = { x0: cx - reach, y0: cy - reach, x1: cx + reach, y1: cy + reach };
+            this.announce(false, PieceBuilderManager.unionRegion(region, this._stroke.drawn || region));
+            this._stroke.drawn = region;
+            return changed;
+        }
         const { cells, x0, y0, x1, y1 } = this.rectangleCells(target);
         const group = elevation.pieceGroupAt(map, this._stroke.anchor.x, this._stroke.anchor.y);
         let changed = false;
@@ -2758,7 +2850,17 @@ class PieceBuilderManager {
         else if (key === 'e') { event.preventDefault(); this.setLevel(this.level + this.levelStep(this.kind)); }
         else if (key === 'q') { event.preventDefault(); this.setLevel(this.level - this.levelStep(this.kind)); }
         else if (key === 'x') { event.preventDefault(); this.setMode(this.mode === 'erase' ? 'place' : 'erase'); }
-        else if ((key === ']' || key === '[') && !(this.mode === 'move' && this.selectedGroup)) { event.preventDefault(); this.shapeScale = Math.max(0.25, Math.min(8, Math.round((this.shapeScale * (key === ']' ? 1.25 : 0.8)) * 100) / 100)); this._syncPanel(); this._ghostChanged(); }
+        else if ((key === ']' || key === '[') && !(this.mode === 'move' && this.selectedGroup)) {
+            event.preventDefault();
+            const grow = key === ']' ? 1.25 : 0.8;
+            if (this.isShape(this.kind) && typeof this.setSize === 'function') {
+                const cur = this.sizeFor(this.kind);
+                this.setSize(this.kind, cur.map(v => Math.max(0.25, Math.min(60, Math.round(v * grow * 4) / 4))));
+            } else {
+                this.shapeScale = Math.max(0.25, Math.min(8, Math.round((this.shapeScale * grow) * 100) / 100));
+                this._syncPanel(); this._ghostChanged();
+            }
+        }
         else if (key === 'm') { event.preventDefault(); this.setMode(this.mode === 'move' ? 'place' : 'move'); }
         else if (this.mode === 'move' && this.selectedGroup && key === 'r') { event.preventDefault(); this.rotateSelected(); }
         else if (this.mode === 'move' && this.selectedGroup && (key === ']' || key === '[')) { event.preventDefault(); this.scaleSelected(key === ']' ? 1 : -1); }

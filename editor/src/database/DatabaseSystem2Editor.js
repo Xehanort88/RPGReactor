@@ -298,6 +298,14 @@ class DatabaseSystem2Editor {
         }
     }
 
+    /** Concise compatibility warning when a Windows ANGLE backend disables WebGPU. */
+    static graphicsCompatibilityWarning(renderer3d, graphicsBackend) {
+        if (renderer3d === 'webgl') return '';
+        if (graphicsBackend === 'vulkan') return 'Vulkan disables WebGPU on Windows (falls back to WebGL2). Use Auto or Direct3D 11 for WebGPU.';
+        if (graphicsBackend === 'gl') return 'OpenGL disables WebGPU on Windows (falls back to WebGL2). Use Auto or Direct3D 11 for WebGPU.';
+        return '';
+    }
+
     createAdvancedSettingsSection(system) {
         const tt = text => window.I18n ? window.I18n.tText(text) : text;
         const adv = system.advanced || {};
@@ -336,6 +344,11 @@ class DatabaseSystem2Editor {
                 value: ['d3d11', 'd3d11on12', 'gl', 'vulkan'].includes(adv.graphicsBackend) ? adv.graphicsBackend : 'auto',
                 title: 'Auto lets each machine find its fastest by playing: a strong graphics card stays on Direct3D 11, a weak one is tried on OpenGL. A named backend is used on every machine.',
                 options: [['auto', 'Auto (best for each machine)'], ['d3d11', 'Direct3D 11'], ['d3d11on12', 'Direct3D 11 on 12'], ['gl', 'OpenGL'], ['vulkan', 'Vulkan']] },
+            // 3D renderer API: WebGPU is on by default with automatic WebGL2 fallback on older hardware.
+            { label: '3D Renderer', field: 'renderer3d', type: 'select',
+                value: adv.renderer3d === 'webgl' ? 'webgl' : 'webgpu',
+                title: 'WebGPU renders 3D maps directly on modern graphics hardware with automatic WebGL2 fallback on older devices. Choose WebGL2 to use the classic renderer.',
+                options: [['webgpu', 'WebGPU (Default, WebGL2 fallback)'], ['webgl', 'WebGL2']] },
         ];
         let rows = '';
         for (const f of fields) {
@@ -359,11 +372,15 @@ class DatabaseSystem2Editor {
                 <td><input type="${f.type}" class="${inputClass} sys2-advanced-field" aria-label="${rrEscapeHtml(tt(f.label))}" data-advanced-field="${f.field}" value="${rrEscapeHtml(f.value)}" style="${inputStyle}"${step}${bounds}${ro}${f.type === 'checkbox' && f.value ? ' checked' : ''}></td>
             </tr>`;
         }
+        const graphicsBackend = ['d3d11', 'd3d11on12', 'gl', 'vulkan'].includes(adv.graphicsBackend) ? adv.graphicsBackend : 'auto';
+        const renderer3d = adv.renderer3d === 'webgl' ? 'webgl' : 'webgpu';
+        const graphicsWarn = DatabaseSystem2Editor.graphicsCompatibilityWarning(renderer3d, graphicsBackend);
         const advHTML = `
             <table class="traits-table" style="width: 100%;">
                 <thead><tr><th>${tt('Setting')}</th><th>${tt('Value')}</th></tr></thead>
                 <tbody>${rows}</tbody>
-            </table>`;
+            </table>
+            <div class="sys2-graphics-warning" role="status" style="display: ${graphicsWarn ? 'block' : 'none'}; margin-top: 8px; padding: 6px 8px; border: 1px solid var(--color-warning-border); border-radius: 4px; background: color-mix(in srgb, var(--color-warning) 14%, transparent); color: var(--color-warning-text); font-size: 11px; line-height: 1.4;">${rrEscapeHtml(graphicsWarn ? tt(graphicsWarn) : '')}</div>`;
         return this.keyedSection('advanced-settings', tt('Advanced Settings'), advHTML);
     }
 
@@ -610,6 +627,18 @@ class DatabaseSystem2Editor {
                 select.innerHTML = options.map(([v, label]) => `<option value="${rrEscapeHtml(v)}"${v === value ? ' selected' : ''}>${rrEscapeHtml(label)}</option>`).join('');
             });
         });
+        const syncGraphicsWarning = () => {
+            const warnEl = container.querySelector('.sys2-graphics-warning');
+            if (!warnEl) return;
+            const tt = text => window.I18n ? window.I18n.tText(text) : text;
+            const adv = system.advanced || {};
+            const msg = DatabaseSystem2Editor.graphicsCompatibilityWarning(
+                adv.renderer3d === 'webgl' ? 'webgl' : 'webgpu',
+                ['d3d11', 'd3d11on12', 'gl', 'vulkan'].includes(adv.graphicsBackend) ? adv.graphicsBackend : 'auto'
+            );
+            warnEl.textContent = msg ? tt(msg) : '';
+            warnEl.style.display = msg ? 'block' : 'none';
+        };
         container.querySelectorAll('.sys2-advanced-field').forEach(field => {
             field.addEventListener('change', (e) => {
                 const advField = e.target.dataset.advancedField;
@@ -627,6 +656,7 @@ class DatabaseSystem2Editor {
                         // A cleared screen size or font size would be saved as null, and the game could not start.
                         e.target.value = system.advanced[advField] ?? '';
                     } else system.advanced[advField] = val;
+                    if (advField === 'graphicsBackend' || advField === 'renderer3d') syncGraphicsWarning();
                 }
             });
         });

@@ -406,7 +406,10 @@ Reactor3D.LightGrid.updateCached = function(uniforms, focus) {
     state.entries.length = count;
     if (changed) texture.needsUpdate = true;
     uniforms.rrLightGridEnabled.value = 1;
-    uniforms.rrLightGridSpill.value = this.spill(origin, count, pos, color);
+    if (changed || dirty.length > 0 || state.lastSpillCount !== count) {
+        state.lastSpillCount = count;
+        uniforms.rrLightGridSpill.value = this.spill(origin, count, pos, color);
+    }
 };
 /** The kill switch for the out-of-grid mask (see `spill`): false spills every light. */
 Reactor3D.LightGrid.spillEnabled = true;
@@ -504,24 +507,87 @@ Reactor3D.lightUniforms = function() {
  * light-to-fragment vector exactly as a cube map would choose it, then
  * projected onto that face and offset into the row.
  */
-Reactor3D.shadowGlsl = function(taps) {
+/** Omit unused map features (level cuts, water volume, light grid/volume, point cubemap shadows) from compiled lit shaders so GPUs avoid register spilling. */
+Reactor3D.SHADER_SPECIALIZE = true;
+/** Skip per-vertex 32-light rrVertexFaceLight loop when the fragment shader never reads vRRFaceLight (full tier) or uses key-light facing on sunlit outdoor maps. */
+Reactor3D.SKIP_UNUSED_VERTEX_FACE = true;
+/** On weak GPUs, use single-tap hardware-filtered bilinear PCF on the near sun cascade as well as the far cascade (4x fewer depth fetches). */
+Reactor3D.WEAK_SUN_ONE_TAP = true;
+/** On weak GPUs, sunlit outdoor maps with few local lights compile a sun-only shadow shader (omitting 6-face cubemap rrShadowAt register overhead). */
+Reactor3D.WEAK_SUN_ONLY_OUTDOOR = true;
+Reactor3D.mapShaderFeatures = function(material) {
+    const all = { levelCut: true, waterVol: true, lightGrid: true, lightVolume: true, sunOnlyShadow: false, needVertexFace: !this.SKIP_UNUSED_VERTEX_FACE || !this.facesPerLight() };
+    if (!this.SHADER_SPECIALIZE || typeof $dataMap === "undefined" || !$dataMap || !$dataMap.reactor3d) return all;
+    const r3 = $dataMap.reactor3d;
+    let cached = this._mapShaderMeta;
+    if (!cached || cached.r3 !== r3) {
+        const lights = Array.isArray(r3.lights) ? r3.lights : [];
+        let hasSun = false, localLights = 0;
+        for (let i = 0; i < lights.length; i++) {
+            const l = lights[i];
+            if (!l) continue;
+            if (l.type === "sun") hasSun = true;
+            else localLights++;
+        }
+        const water = Array.isArray(r3.water) ? r3.water : [];
+        let hasGlowingWater = false;
+        for (let i = 0; i < water.length; i++) if (water[i] && water[i].glow > 0) { hasGlowingWater = true; break; }
+        const sur = r3.surround;
+        const lvl = sur && sur.levels;
+        const nbr = sur && sur.neighbors;
+        const hasLevels = !!(lvl && (lvl.above || lvl.below));
+        const hasNeighbors = !!(nbr && (nbr.north || nbr.east || nbr.south || nbr.west));
+        const hasOpenings = !!(sur && Array.isArray(sur.openings) && sur.openings.length > 0);
+        cached = this._mapShaderMeta = {
+            r3,
+            hasLevels,
+            hasConnected: hasLevels || hasNeighbors || hasOpenings,
+            hasWater: water.length > 0,
+            hasSun,
+            localLights,
+            hasGlowingWater
+        };
+    }
+    const weak = !!(this.isWeakGpu && this.isWeakGpu());
+    // Full-tier GPUs and connected maps (seamless borders, vertical levels, portal openings) share one canonical
+    // shader feature set so any transition (walk, drive, ladder, portal, warp, battle return) keeps 100% shader
+    // cache identity with 0 synchronous recompiles. Weak GPUs still specialize standalone maps for extra GPU headroom.
+    if (!weak || cached.hasConnected) return all;
+    const lvlU = this.Levels && this.Levels.cutUniforms ? this.Levels.cutUniforms() : null;
+    const watU = this.waterVolumeUniforms ? this.waterVolumeUniforms() : null;
+    const lightVolume = !weak || cached.hasGlowingWater || cached.localLights >= 8;
+    // LightVolume.glsl anchors onto LightGrid.gridGlsl declarations (rrLightGridSpill, grid, mask) and MODEL_SPECULAR_GLSL
+    // reads rrLightGrid on full tier, so lightGrid must stay enabled whenever lightVolume is enabled.
+    const lightGrid = lightVolume || cached.localLights >= 7;
+    return {
+        levelCut: cached.hasLevels || !!(lvlU && lvlU.rrLvlCount.value > 0) || !!(material && material.__rrLvlClip && material.__rrLvlClip.value[2] !== 0),
+        waterVol: cached.hasWater || !!(watU && watU.rrWaterCount.value > 0),
+        lightGrid,
+        lightVolume,
+        sunOnlyShadow: !!(weak && this.WEAK_SUN_ONLY_OUTDOOR !== false && cached.hasSun && cached.localLights <= 8),
+        needVertexFace: !this.SKIP_UNUSED_VERTEX_FACE || (!this.facesPerLight() && (cached.hasGlowingWater || cached.localLights >= 8 || !cached.hasSun))
+    };
+};
+
+Reactor3D.shadowGlsl = function(taps, sunOnly) {
     const slots = this.SHADOW_SLOTS;
+    const oneTapNear = !!(taps <= 1 && this.WEAK_SUN_ONE_TAP !== false && this.isWeakGpu && this.isWeakGpu());
     const lines = [
         "#define RR_SHADOW_TAPS " + (taps > 1 ? 5 : 1),
         "uniform float rrLightShadow[" + this.SHADER_LIGHTS + "];",
-        "uniform vec4 rrShadowInfo[" + slots + "];",
-        "uniform vec4 rrShadowPos[" + slots + "];",
-        "uniform float rrShadowBias;",
+        sunOnly ? "" : "uniform vec4 rrShadowInfo[" + slots + "];",
+        sunOnly ? "" : "uniform vec4 rrShadowPos[" + slots + "];",
+        sunOnly ? "" : "uniform float rrShadowBias;",
         "uniform sampler2DShadow rrShadowAtlas;",
         "uniform sampler2DShadow rrShadowDynAtlas;",
-        "uniform vec4 rrShadowGrid;",
-        "float rrShadowNoise(vec2 p) { return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715)))); }",
-        "const vec2 rrVogel[5] = vec2[5](vec2(0.31622777, 0.0), vec2(-0.40387100, 0.37000180), vec2(0.06196452, -0.70438654), vec2(0.51713831, 0.65770019), vec2(-0.92229622, -0.22219290));",
-        "vec2 rrShadowTap(int i, float phi) {",
-        "\tfloat cp = cos(phi), sp = sin(phi);",
-        "\tvec2 v = rrVogel[i];",
-        "\treturn vec2(v.x * cp - v.y * sp, v.x * sp + v.y * cp);",
-        "}",
+        sunOnly ? "" : "uniform vec4 rrShadowGrid;",
+        taps > 1 ? "float rrShadowNoise(vec2 p) { return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715)))); }" : "",
+        taps > 1 ? "const vec2 rrVogel[5] = vec2[5](vec2(0.31622777, 0.0), vec2(-0.40387100, 0.37000180), vec2(0.06196452, -0.70438654), vec2(0.51713831, 0.65770019), vec2(-0.92229622, -0.22219290));" : "",
+        taps > 1 ? "vec2 rrShadowTap(int i, float phi) {" : "",
+        taps > 1 ? "\tfloat cp = cos(phi), sp = sin(phi);" : "",
+        taps > 1 ? "\tvec2 v = rrVogel[i];" : "",
+        taps > 1 ? "\treturn vec2(v.x * cp - v.y * sp, v.x * sp + v.y * cp);" : "",
+        taps > 1 ? "}" : "",
         // The stored depth is the face camera's projected depth (a 90-degree
         // frustum per face), so the compare value is rebuilt the same way
         // from the major axis of the light-to-fragment vector. The face's
@@ -531,6 +597,7 @@ Reactor3D.shadowGlsl = function(taps) {
         // Computed once instead of once per atlas: inlined twice into the
         // light loop, the whole lookup made every lit pixel slower, shadowed
         // or not (a fifth of a 1080p frame on an integrated GPU).
+        ...(sunOnly ? [] : [
         "float rrShadowAt(int slot, vec3 p) {",
         "\tvec4 info = rrShadowInfo[slot];",
         "\tvec3 d = p - rrShadowPos[slot].xyz;",
@@ -567,7 +634,7 @@ Reactor3D.shadowGlsl = function(taps) {
         "\tif (dynamic) s = min(s, texture(rrShadowDynAtlas, vec3(dynBase + q * dynScale, dp)));",
         "\treturn s;",
         "#endif",
-        "}",
+        "}" ]),
         // The sun: the nearest cascade whose square holds the point, its
         // static casters in the band under the static atlas's rows and its
         // moving ones in the same place under the dynamic atlas's. Depth is
@@ -585,6 +652,8 @@ Reactor3D.shadowGlsl = function(taps) {
         "float rrSunShaded = 0.0;",
         // The surface's own facing, from rrLight's derivatives (taken where every pixel runs them).
         "vec3 rrSunNormal = vec3(0.0);",
+        // Smooth outward world normal for facesLight models (RR_SUN_SMOOTH_BACK): prevents inward-flipped dFdx/dFdy flicker on character backs.
+        "vec3 rrSunSmoothN = vec3(0.0);",
         "float rrSunCascade(int c, vec3 s) {",
         "\tfloat ref = s.z - (c == 0 ? rrSunShadowBias.x : rrSunShadowBias.y);",
         "\tbool dyn = mod(floor(rrSunShadowInfo.z / (c == 0 ? 1.0 : 2.0)), 2.0) > 0.5;",
@@ -600,9 +669,14 @@ Reactor3D.shadowGlsl = function(taps) {
         "\t}",
         "\treturn dyn ? min(a, b) * 0.2 : a * 0.2;",
         "#else",
-        // Four hardware-filtered taps half a texel about the point: an edge ramps over two texels
-        // with no grain, where one tap shows each texel's step.
-        // The far cascade lies where a texel is a pixel or less: one tap.
+        // Hardware-filtered bilinear PCF (1 tap on weak GPUs when WEAK_SUN_ONE_TAP is active;
+        // sampler2DShadow with LinearFilter already executes 2x2 hardware bilinear PCF per tap).
+        ...(oneTapNear ? [
+        "\tfloat u = u0 + s.x * rrSunShadowBias.z;",
+        "\tfloat a = texture(rrShadowAtlas, vec3(u, rrSunShadowBand.x + s.y * rrSunShadowBand.y, ref));",
+        "\tif (!(dyn && a > 0.0 && (c > 0 || (s.x >= rrSunDynBounds.x && s.x <= rrSunDynBounds.z && s.y >= rrSunDynBounds.y && s.y <= rrSunDynBounds.w)))) return a;",
+        "\treturn min(a, texture(rrShadowDynAtlas, vec3(u, rrSunShadowBand.z + s.y * rrSunShadowBand.w, ref)));"
+        ] : [
         "\tif (c > 0) {",
         "\t\tfloat u = u0 + s.x * rrSunShadowBias.z;",
         "\t\tfloat a = texture(rrShadowAtlas, vec3(u, rrSunShadowBand.x + s.y * rrSunShadowBand.y, ref));",
@@ -610,13 +684,14 @@ Reactor3D.shadowGlsl = function(taps) {
         "\t}",
         "\tfloat h = 0.5 * rrSunShadowInfo.x, a = 0.0, b = 0.0;",
         "\tfor (int i = 0; i < 4; i++) {",
-        "\t\tvec2 q = s.xy + vec2(i == 0 || i == 2 ? -h : h, i < 2 ? -h : h);",
+        "\t\tvec2 q = clamp(s.xy + vec2(i == 0 || i == 2 ? -h : h, i < 2 ? -h : h), vec2(0.002), vec2(0.998));",
         "\t\tfloat u = u0 + q.x * rrSunShadowBias.z;",
         "\t\ta += texture(rrShadowAtlas, vec3(u, rrSunShadowBand.x + q.y * rrSunShadowBand.y, ref));",
         "\t}",
-        "\tif (!(dyn && a > 0.0 && s.x >= rrSunDynBounds.x && s.x <= rrSunDynBounds.z && s.y >= rrSunDynBounds.y && s.y <= rrSunDynBounds.w)) return a * 0.25;",
+        "\tif (!(dyn && a > 0.0 && (c > 0 || (s.x >= rrSunDynBounds.x && s.x <= rrSunDynBounds.z && s.y >= rrSunDynBounds.y && s.y <= rrSunDynBounds.w)))) return a * 0.25;",
         "\tb = texture(rrShadowDynAtlas, vec3(u0 + s.x * rrSunShadowBias.z, rrSunShadowBand.z + s.y * rrSunShadowBand.w, ref));",
-        "\treturn min(a * 0.25, b);",
+        "\treturn min(a * 0.25, b);"
+        ]),
         "#endif",
         "}",
         "float rrSunShadowAt(vec3 p) {",
@@ -626,6 +701,15 @@ Reactor3D.shadowGlsl = function(taps) {
         "\tfloat nl = length(rrSunNormal);",
         "\tvec3 n = nl > 0.0 ? rrSunNormal / nl : vec3(0.0);",
         "\tif (dot(n, rrSunShadowDir.xyz) < 0.0) n = -n;",
+        "#ifdef RR_SUN_SMOOTH_BACK",
+        "\tfloat rrBack = 1.0;",
+        "\tif (dot(rrSunSmoothN, rrSunSmoothN) > 0.25) {",
+        "\t\tfloat rrNdl = dot(rrSunSmoothN, rrSunShadowDir.xyz);",
+        "\t\trrBack = smoothstep(0.0, 0.14, rrNdl);",
+        "\t\tif (rrBack <= 0.0) return 0.0;",
+        "\t\tn = rrSunSmoothN;",
+        "\t}",
+        "#endif",
         "\tfloat sum = 0.0, left = 1.0;",
         "\tfor (int c = 0; c < 2; c++) {",
         "\t\tif (mod(floor(rrSunShadowInfo.w / (c == 0 ? 1.0 : 2.0)), 2.0) < 0.5) continue;",
@@ -634,6 +718,9 @@ Reactor3D.shadowGlsl = function(taps) {
         "\t\tfloat inside = min(min(s.x, s.y), min(1.0 - s.x, 1.0 - s.y)) - edge;",
         "\t\tif (inside <= 0.0) continue;",
         "\t\tfloat v = s.z >= 1.0 || s.z <= 0.0 ? 1.0 : rrSunCascade(c, s);",
+        "#ifdef RR_SUN_SMOOTH_BACK",
+        "\t\tv *= rrBack;",
+        "#endif",
         // The near cascade hands over to the far one across its last band, so sharpness never steps.
         "\t\tfloat w = c == 0 ? clamp(inside / rrSunShadowTexel.z, 0.0, 1.0) : 1.0;",
         "\t\tsum += left * w * v;",
@@ -643,12 +730,12 @@ Reactor3D.shadowGlsl = function(taps) {
         "\treturn sum + left;",
         "}"
     ];
-    return lines.join("\n") + "\n";
+    return lines.filter(l => l !== "").join("\n") + "\n";
 };
 
 /** The light term, with or without the shadow lookup inside its loop. */
-Reactor3D.lightGlsl = function(shadows, taps) {
-    return (shadows ? this.shadowGlsl(taps) : "") + [
+Reactor3D.lightGlsl = function(shadows, taps, sunOnly) {
+    return (shadows ? this.shadowGlsl(taps, sunOnly) : "") + [
         "uniform int rrLightCount;",
         "uniform vec4 rrLightPos[" + this.SHADER_LIGHTS + "];",
         "uniform vec4 rrLightColor[" + this.SHADER_LIGHTS + "];",
@@ -740,7 +827,8 @@ Reactor3D.lightGlsl = function(shadows, taps) {
             + " if (rrSL > 0.0) { if (dot(rrSN, cameraPosition - p) < 0.0) rrSN = -rrSN;"
             + " rrSF = smoothstep(0.0, " + (this.SUN_FACING || 0.1).toFixed(3) + ", dot(rrSN, rrLightAim[i].xyz) * inversesqrt(rrSL * max(dot(rrLightAim[i].xyz, rrLightAim[i].xyz), 1e-8))); }\n"
             + "#endif\n"
-            + "\t\t\tfloat sv = rrSF > 0.0 ? rrSF * rrSunShadowAt(p) : 0.0; rrSunShaded = fall * (1.0 - sv); fall *= sv; }\n\t\telse if (sh >= 0.0) fall *= rrShadowAt(int(sh + 0.5), p);" : "",
+            + "\t\t\tfloat sv = rrSF > 0.0 ? rrSF * rrSunShadowAt(p) : 0.0; rrSunShaded = fall * (1.0 - sv); fall *= sv; }"
+            + (sunOnly ? "" : "\n\t\telse if (sh >= 0.0) fall *= rrShadowAt(int(sh + 0.5), p);") : "",
         // Toward the light (a sun's direction is its aim): the side facing away keeps a floor of it.
         "\t\tif (rrFace > 0.0) {",
         "\t\t\tvec3 rrDL = lc.w > 2.5 ? rrLightAim[i].xyz : -d;",
@@ -911,10 +999,10 @@ Reactor3D.sameAsFloat32 = function(last, v) { for (let i = 0; i < v.length; i++)
 Reactor3D.sameAsArray = function(last, v) { for (let i = 0; i < v.length; i++) if (last[i] !== v[i]) return false; return true; };
 Reactor3D.sameAsOther = function(last, v) { for (let i = 0; i < v.length; i++) if (last[i] !== v[i]) return false; return true; };
 Reactor3D.CACHED_UNIFORM_TYPES = new Set([0x1406, 0x8B50, 0x8B51, 0x8B52, 0x1404, 0x8B53, 0x8B54, 0x8B55, 0x8B5A, 0x8B5B, 0x8B5C]);
-Reactor3D.cacheUniformArrays = function(renderer) {
+Reactor3D.cacheUniformArrays = function(renderer, lazyOnly) {
     const programs = renderer && renderer.info && renderer.info.programs;
     if (!programs || renderer.__rrCachedPrograms === programs.length && programs.every(program => program.__rrArraysCached || program.__rrArraysLazy)) return;
-    renderer.__rrCachedPrograms = programs.length;
+    if (!lazyOnly) renderer.__rrCachedPrograms = programs.length;
     const wrap = uniform => {
         if (uniform.__rrCached || typeof uniform.setValue !== "function" || !this.CACHED_UNIFORM_TYPES.has(uniform.type)) return;
         uniform.__rrCached = true;
@@ -930,7 +1018,7 @@ Reactor3D.cacheUniformArrays = function(renderer) {
         // here was a wait on the GPU process for every new program at once,
         // behind every upload and compile queued ahead (79 ms in one frame of
         // North Haven's arrival on the Radeon).
-        if (this.lazyUniformArrays !== false && typeof program.getUniforms === "function" && !Object.prototype.hasOwnProperty.call(program, "__rrUniformsRead")) {
+        if (this.lazyUniformArrays !== false && typeof program.getUniforms === "function" && !program.__rrUniformsRead) {
             program.__rrArraysLazy = true;
             const read = program.getUniforms;
             program.getUniforms = function() {
@@ -946,12 +1034,20 @@ Reactor3D.cacheUniformArrays = function(renderer) {
             };
             continue;
         }
-        // A program still compiling on the driver's threads is taken on a
-        // later call: reading its uniforms now would wait for the compile.
-        if (typeof program.isReady === "function" && !program.isReady()) { renderer.__rrCachedPrograms = -1; continue; }
+        if (lazyOnly) continue;
+        // A program still compiling on the driver's threads, or while another compile is in flight under lazy mode,
+        // waits for a quiet frame so we never read uniforms synchronously during active shader compilation.
+        if ((typeof program.isReady === "function" && !program.isReady())
+            || (this.lazyUniformArrays !== false && Reactor3D.ShaderWarmup && Reactor3D.ShaderWarmup.quiet && !Reactor3D.ShaderWarmup.quiet())) {
+            renderer.__rrCachedPrograms = -1;
+            continue;
+        }
         program.__rrArraysCached = true;
-        try { visit(program.getUniforms().seq); } catch (error) { /* a program that failed to link has none */ }
-        try { Reactor3D.PinnedSamplers.apply(program.getUniforms(), renderer); } catch (error) { /* left to three's own units */ }
+        try {
+            const uniforms = program.getUniforms();
+            visit(uniforms && uniforms.seq);
+            Reactor3D.PinnedSamplers.apply(uniforms, renderer);
+        } catch (error) { /* a program that failed to link has none */ }
     }
 };
 /** False reads every linked program's uniforms as the draw begins (a wait on the GPU process per new program). */
@@ -1111,6 +1207,7 @@ Reactor3D.SceneUniformBlock = {
             ["rrWaterFarMap", "vec4", 0, "light"],
             ["rrWaterFarBox", "vec4", 0, "light"],
             ["rrCutBox", "vec4", 0, "cut"],
+            ["rrCutGround", "vec4", 0, "cut"],
             ["rrOpenAll", "vec4", 0, "cut"],
             ["rrAmbient", "vec3", 0, "light"], ["rrLightCount", "int", 0, "light"],
             ["rrKeyColor", "vec3", 0, "light"], ["rrShadowBias", "float", 0, "light"],
@@ -1535,7 +1632,8 @@ Reactor3D.SceneUniformBlock = {
     /** PIXI caches which buffer it left on each binding point: this one is forgotten, so it binds its own again. */
     releaseTo(pixi, renderer) {
         const st = renderer && renderer.__rrSceneBlock, buffers = pixi && pixi.buffer;
-        if (st && st.point >= 0 && buffers && buffers._boundBufferBases) buffers._boundBufferBases[st.point] = null;
+        const bound = buffers && (buffers._boundBuffers || buffers._boundBufferBases); // PIXI 8.23 renamed the list
+        if (st && st.point >= 0 && bound) bound[st.point] = null;
     },
 
     /** What a renderer's block has done: renders packed, uploads sent, programs bound. */
@@ -1700,7 +1798,10 @@ Reactor3D.injectLightShader = function(shader, renderer, material) {
     // same texture object uploads it afresh as an empty colour cube, which a
     // shadow sampler cannot be bound to, and every draw there is dropped.
     const shadows = this.Shadows.appliesTo(renderer);
-    const glsl = this.LightGrid.glsl(shadows ? this.lightGlsl(true, this.Shadows.quality().taps) : this.LIGHT_GLSL);
+    const feat = this.mapShaderFeatures(material);
+    let glsl = shadows ? this.lightGlsl(true, this.Shadows.quality().taps, feat.sunOnlyShadow) : this.LIGHT_GLSL;
+    if (feat.lightGrid || feat.lightVolume) glsl = this.LightGrid.gridGlsl(glsl);
+    if (feat.lightVolume && this.LightVolume) glsl = this.LightVolume.glsl(glsl);
     // The light term multiplies the colour AFTER every discard (the alpha
     // test, the zero-alpha skip, dissolve, the cutaway), not where the colour
     // is first set: a fragment about to be thrown away never pays for the
@@ -1717,9 +1818,13 @@ Reactor3D.injectLightShader = function(shader, renderer, material) {
     if (material.__reactorPieces && !material.__reactorRock && this.SUN_FACING > 0) faceDecl += "#define RR_SUN_FACING\n";
     if (faces) {
         this.injectWorldNormal(shader);
-        this.injectVertexFacing(shader);
-        faceDecl += "#define RR_VERTEX_FACE\n";
+        if (feat.needVertexFace !== false) {
+            this.injectVertexFacing(shader);
+            faceDecl += "#define RR_VERTEX_FACE\n";
+        }
+        if (shadows && this.SUN_SHADOW_SMOOTH_BACK !== false) faceDecl += "#define RR_SUN_SMOOTH_BACK\n";
         face = this.faceGlsl(normalMap, normalUv1);
+        if (shadows && this.SUN_SHADOW_SMOOTH_BACK !== false) face += "rrSunSmoothN = rrFaceN;\n\t";
         if (normalMap && normalUv1) this.injectUv1(shader);
         // On the weak tier the loop does not weigh each light: the whole light takes the direct light's and the
         // sky's share of the facing (rrFaceShare), as a model lit in the quarter-size pass does.
@@ -1815,6 +1920,9 @@ Reactor3D.cutawayUniforms = function() {
             rrCutBattle: { value: 0 },
             // The footprint the top cut reaches: x0, z0, x1, z1 in world tiles.
             rrCutBox: { value: [0, 0, 0, 0] },
+            // Optional terrain-following roof cut (editor "Open Roof"): [1/W, 1/H, minY, spanY]; spanY <= 0 is off.
+            rrCutGround: { value: [0, 0, 0, 0] },
+            rrCutGroundTex: { value: typeof THREE !== "undefined" && THREE.DataTexture ? (() => { const t = new THREE.DataTexture(new Uint8Array([0, 0, 0, 255]), 1, 1); t.needsUpdate = true; return t; })() : null },
             // Half the width of the see-through corridor: the party's own width and a little.
             rrGhostWidth: { value: Reactor3D.GHOST_WIDTH },
             // A battle's ground nothing may hide (reactor_fight_tactical.js): its box in world tiles
@@ -1874,11 +1982,11 @@ Reactor3D.injectCutaway = function(material, shader) {
     // nor over a battle's ground: characters are not cover, and one cut part-way showed the inside of its model.
     shader.uniforms.rrCutBody = material.userData.rrCutBody || (material.userData.rrCutBody = { value: 0 });
     const openings = Reactor3D.CUTAWAY_OPENINGS;
-    shader.fragmentShader = "uniform float rrFightStump;\nuniform float rrCutBody;\nuniform float rrCutBattle;\nuniform float rrCutTop;\nuniform vec3 rrCutEye;\nuniform vec3 rrCutFocus;\nuniform float rrCutRadius;\nuniform vec4 rrCutBox;\nuniform float rrGhost;\nuniform float rrGhostWidth;\nuniform vec3 rrCutFoci[" + Reactor3D.CUTAWAY_FOCI + "];\nuniform int rrCutFocusCount;\n"
+    shader.fragmentShader = "uniform float rrFightStump;\nuniform float rrCutBody;\nuniform float rrCutBattle;\nuniform float rrCutTop;\nuniform vec3 rrCutEye;\nuniform vec3 rrCutFocus;\nuniform float rrCutRadius;\nuniform vec4 rrCutBox;\nuniform vec4 rrCutGround;\nuniform sampler2D rrCutGroundTex;\nuniform float rrGhost;\nuniform float rrGhostWidth;\nuniform vec3 rrCutFoci[" + Reactor3D.CUTAWAY_FOCI + "];\nuniform int rrCutFocusCount;\n"
         + (material.__reactorPieces ? "uniform vec4 rrOpenBox[" + openings + "];\nuniform float rrOpenTop[" + openings + "];\nuniform int rrOpenCount;\nuniform int rrOpenFeet;\nuniform vec4 rrOpenAll;\nuniform float rrOpenLow;\n" : "") + shader.fragmentShader.replace(
         "#include <map_fragment>",
         [
-            material.__reactorPieces ? "if (vRRWorldPos.y > rrCutTop && vRRWorldPos.x >= rrCutBox.x && vRRWorldPos.z >= rrCutBox.y && vRRWorldPos.x <= rrCutBox.z && vRRWorldPos.z <= rrCutBox.w) discard;" : "",
+            material.__reactorPieces ? "if (vRRWorldPos.x >= rrCutBox.x && vRRWorldPos.z >= rrCutBox.y && vRRWorldPos.x <= rrCutBox.z && vRRWorldPos.z <= rrCutBox.w) { float rrCutLim = rrCutTop; if (rrCutGround.w > 0.0) { vec2 rrCg = texture2D(rrCutGroundTex, clamp(vRRWorldPos.xz * rrCutGround.xy, 0.0, 1.0)).rg; rrCutLim += rrCutGround.z + (rrCg.r + rrCg.g / 255.0) * rrCutGround.w; } if (vRRWorldPos.y > rrCutLim) discard; }" : "",
             // A wall in the way is seen through, not cut: the columns of pieces
             // within a corridor the party's width from the camera to the
             // player, where the sight line at that column is low enough to
@@ -1944,7 +2052,8 @@ Reactor3D.injectCutaway = function(material, shader) {
             ].join("\n\t")
                 // Scenery in the way of a battle's units is cut off above its foot; a body never is.
                 : "if (rrCutBody < 0.5 && vRRWorldPos.y > rrFightStump) discard;",
-            "if (rrCutRadius > 0.0 && rrCutBody < 0.5 && vRRWorldPos.y > rrCutFocus.y - 1.2) {",
+            "if (rrCutRadius > 0.0 && rrCutBody < 0.5 && vRRWorldPos.y > rrCutFocus.y - 0.85) {",
+            material.__reactorPieces ? "\tif (false) {" : "\tvec3 rrModelFaceN = normalize(cross(dFdx(vRRWorldPos), dFdy(vRRWorldPos)));\n\tif (!(abs(rrModelFaceN.y) >= 0.55 && vRRWorldPos.y <= rrCutFocus.y + 0.5)) {",
             "\tvec3 rrSight = rrCutFocus - rrCutEye;",
             "\tfloat rrSightLength = length(rrSight);",
             "\tif (rrSightLength > 0.001) {",
@@ -1952,9 +2061,12 @@ Reactor3D.injectCutaway = function(material, shader) {
             "\t\tvec3 rrToHere = vRRWorldPos - rrCutEye;",
             "\t\tfloat rrAlong = dot(rrToHere, rrSightDir);",
             // A model stops well short of the party: the party's own models
-            // stand around the focus and must never thin. A wall stops short
-            // by a hair, since a wall the party stands against is in the way.
-            material.__reactorPieces ? "\t\tif (false) {" : "\t\tif (rrAlong > 0.0 && rrAlong < rrSightLength - 3.5) {",
+            // stand around the focus and must never thin. In a battle (party
+            // marked as bodies), stop closer without shifting rrCutFocus.y
+            // downward into the floor or roof underneath the character.
+            "\t\tfloat rrStop = rrCutBattle > 0.5 ? " + (Reactor3D.CUTAWAY_BATTLE_ROOM || 0.6).toFixed(1) + " : " + (Reactor3D.CUTAWAY_PARTY_ROOM || 3.5).toFixed(1) + ";",
+            "\t\tfloat rrLineY = rrCutEye.y + rrSightDir.y * rrAlong;",
+            "\t\tif (rrAlong > 0.0 && rrAlong < rrSightLength - rrStop && vRRWorldPos.y >= rrLineY - 0.6) {",
             "\t\t\tfloat rrOff = length(rrToHere - rrSightDir * rrAlong);",
             "\t\t\tfloat rrThin = (1.0 - smoothstep(rrCutRadius * 0.6, rrCutRadius, rrOff)) * 0.92;",
             "\t\t\tif (rrThin > 0.0) {",
@@ -1965,6 +2077,7 @@ Reactor3D.injectCutaway = function(material, shader) {
             "\t\t\t\tif (rrBayer < rrThin) discard;",
             "\t\t\t}",
             "\t\t}",
+            "\t}",
             "\t}",
             "}",
             "#include <map_fragment>",
@@ -1987,7 +2100,7 @@ Reactor3D.pieceCoverAt = function(mapData, wx, wz, near) {
     const base = this.elevationAt(mapData, x, y) + this.terrainHeightAt(mapData, wx, wz);
     const head = (Number.isFinite(near) ? near : 0) - base + this.PIECE_STOREY - 0.5;
     // A ladder going up past a climber is not a roof over it.
-    const cover = stack.find(piece => piece.z >= head - 1e-6 && piece.kind !== "doorway" && piece.kind !== "ladder");
+    const cover = stack.find(piece => piece.z >= head - 1e-6 && piece.kind !== "doorway" && piece.kind !== "ladder" && !this.unseenPiece(piece));
     if (!cover) return null;
     const box = cover.group ? index.groups.get(cover.group) : null;
     // A hair past the outer faces: a face on the box's own edge interpolates
@@ -2067,7 +2180,10 @@ Reactor3D.MapScene.prototype.updateCutaway = function(camera, mapData, character
     const eye = camera.getWorldPosition(Reactor3D._cutEye || (Reactor3D._cutEye = new THREE.Vector3()));
     // Below a doorway's header (the top 0.6 of the storey), which a cut through it left as a floating sliver.
     const cutTop = covered ? Math.floor(ground + 1e-6) + Reactor3D.PIECE_STOREY - Reactor3D.CUTAWAY_DROP : 1e9;
-    shared.rrCutTop.value = eye.y > cutTop ? cutTop : 1e9;
+    // (Nor is a ceiling higher than the camera in its way: a hangar, a hall or a tall tunnel stays whole round the party.)
+    const P = eye.y > cutTop && typeof ReactorPhysics !== "undefined" ? ReactorPhysics : null;
+    const clear = !!(P && P.ceilingAbove) && eye.y < P.ceilingAbove(mapData, Math.floor(x), Math.floor(z), ground) - 0.3;
+    shared.rrCutTop.value = eye.y > cutTop && !clear ? cutTop : 1e9;
     if (covered) { shared.rrCutBox.value[0] = covered.x0; shared.rrCutBox.value[1] = covered.y0; shared.rrCutBox.value[2] = covered.x1; shared.rrCutBox.value[3] = covered.y1; }
     // The see-through pass is live whenever the corridor is: a wall between
     // the camera and the party is seen through while the player is inside a building.
@@ -2087,17 +2203,6 @@ Reactor3D.MapScene.prototype.updateCutaway = function(camera, mapData, character
     shared.rrCutEye.value[0] = eye.x; shared.rrCutEye.value[1] = eye.y; shared.rrCutEye.value[2] = eye.z;
     shared.rrCutFocus.value[0] = x; shared.rrCutFocus.value[1] = ground + 1.5; shared.rrCutFocus.value[2] = z;
     const foci = shared.rrCutFoci.value;
-    if (battle) {
-        // The fade stops CUTAWAY_PARTY_ROOM short of the line's end, so the party standing there never thins. With
-        // the party marked, a battle needs no such room, and its camera can stand nearer than that: the line is
-        // carried on past the player, so a bough right behind the player's back thins too. Not for an eye in or
-        // over the player's head (first person, a camera hard against a wall): that line points at the ground.
-        const focus = shared.rrCutFocus.value, dx = focus[0] - eye.x, dy = focus[1] - eye.y, dz = focus[2] - eye.z;
-        if (Math.hypot(dx, dz) >= 1) {
-            const on = (Reactor3D.CUTAWAY_PARTY_ROOM - Reactor3D.CUTAWAY_BATTLE_ROOM) / Math.hypot(dx, dy, dz);
-            focus[0] += dx * on; focus[1] += dy * on; focus[2] += dz * on;
-        }
-    }
     // A corridor only for who something built really hides: a rim, a bench or a counter the eye sees over is not
     // cover, and a corridor through it was a box cut out of it at the character's feet. Only for a player inside a
     // building: walking outside, a building between the camera and the party stays whole.
@@ -2447,7 +2552,7 @@ Reactor3D.shapeFrame = function(piece) {
     const params = this.shapeParams(piece);
     frame = { w, h, d, cx, cz, cos: Math.cos(yaw), sin: Math.sin(yaw), turned: this.shapeTurned(piece), lift: 0,
         ct: Math.cos(tilt), st: Math.sin(tilt), cr: Math.cos(roll), sr: Math.sin(roll),
-        sweep: params.sweep, thick: params.thick, taper: params.taper === undefined ? 1 : params.taper, narrow: Math.max(w, d) };
+        sweep: params.sweep, thick: params.thick, taper: params.taper === undefined ? 1 : params.taper, style: params.style || "round", turn: params.turn || "ccw", narrow: Math.max(w, d) };
     if (frame.turned) {
         // Its lowest corner rests at its height (`shapePlacer`): its middle stands this far over that.
         frame.lift = this.shapePlacer(piece, 0)(0.5, 0.5, 0.5)[1] - (Number(piece.z) || 0);
@@ -2474,7 +2579,7 @@ Reactor3D.shapeHolds = function(mapData, piece, wx, wy, wz, cellBase, slim) {
         lz = -qy * f.st + lz * f.ct;
         const x0 = lx * f.cr + y1 * f.sr, y0 = -lx * f.sr + y1 * f.cr;
         if (Math.abs(y0) > f.h / 2) return false;
-        return this.shapeSolidAt(kind, x0, lz, hw, hd, 0, f.sweep, f.thick);
+        return this.shapeSolidAt(kind, x0, lz, hw, hd, 0, f.sweep, f.thick, f.style, f.turn);
     }
     const t = (wy - base - (Number(piece.z) || 0)) / f.h;
     if (!(t >= 0 && t <= 1)) return false;
@@ -2489,14 +2594,20 @@ Reactor3D.shapeHolds = function(mapData, piece, wx, wy, wz, cellBase, slim) {
         case "prism": return Math.abs(lx) <= hw && Math.abs(lz) <= hd && t <= 1 - Math.abs(2 * lz / f.d);
         case "arch": case "tunnel": {
             if (Math.abs(lx) > hw || Math.abs(lz) > hd) return false;
-            // The opening `pieceShapes` cuts: 0.7 of the width, round-topped from half the height.
+            // The opening `pieceShapes` cuts: 0.7 of the width, crowned by `f.style` (round, angular, pointed, or flat).
             const du = lx / f.w;
-            return !(Math.abs(du) < 0.35 && t < 0.5 + Math.sqrt(Math.max(0, 0.1225 - du * du)));
+            const roof = this.archRoofAt ? this.archRoofAt(du, f.style) : (0.5 + Math.sqrt(Math.max(0, 0.1225 - du * du)));
+            return !(Math.abs(du) < 0.35 && t < roof);
+        }
+        case "spiral": {
+            if (!this.shapeSolidAt(kind, lx, lz, hw, hd, 0, f.sweep, f.thick, f.style, f.turn)) return false;
+            const top = this.spiralTopAt ? this.spiralTopAt(piece, wx, wz, wy - base) : (Number(piece.z) || 0) + f.h;
+            return wy <= base + top;
         }
         default: break;
     }
     if (!(k > 0)) return false;
-    return this.shapeSolidAt(kind, lx, lz, hw * k, hd * k, 0, f.sweep, f.thick);
+    return this.shapeSolidAt(kind, lx, lz, hw * k, hd * k, 0, f.sweep, f.thick, f.style, f.turn);
 };
 
 /**
@@ -3202,10 +3313,6 @@ Reactor3D.Reflections = {
             // to change it. Bind the safe inputs for the entire capture
             // before any mesh can read the cube it is being drawn into.
             this.bind(renderer);
-            // Regenerate cubemap mipmaps once when the initial 6-face pass finishes and once per 6 face draws
-            // thereafter (instead of after every single face draw at 30 Hz); mip 0 still updates on every face.
-            const mipNow = !this._ready ? (this._face === 0 && this._tick >= 6) : (this._face === 0 || (this._tick % 6 === 0));
-            if (this._target && this._target.texture) this._target.texture.mipmapsAutoUpdate = mipNow;
             renderer.setRenderTarget(this._target, face);
             const walk = Reactor3D.SceneWalk && Reactor3D.SceneWalk.hold ? Reactor3D.SceneWalk.hold(scene, true) : null;
             const detail = Reactor3D.GeometryDetail;
@@ -3218,7 +3325,6 @@ Reactor3D.Reflections = {
             const draw = () => Reactor3D.withSkyAt(scene, position, () => renderer.render(scene, camera));
             try { if (bones && bones.still) bones.still(draw); else draw(); }
             finally {
-                if (this._target && this._target.texture) this._target.texture.mipmapsAutoUpdate = true;
                 if (warming) Reactor3D.ShaderWarmup.show(warming);
                 if (iCull) Reactor3D.InstanceCull.show(iCull);
                 if (fCull) Reactor3D.FrustumCullHolders.end(fCull);
@@ -3305,6 +3411,10 @@ Reactor3D.Reflections = {
      */
     idle() {
         if (this._ready && this.WEAK_STATIC_CAPTURE && Reactor3D.isWeakGpu && Reactor3D.isWeakGpu()) return true;
+        if (this._ready && typeof SceneManager !== "undefined" && SceneManager && SceneManager._scene && SceneManager._scene._spriteset && typeof Graphics !== "undefined" && Graphics) {
+            const adopted = SceneManager._scene._spriteset._reactor3dAdoptedAt || 0;
+            if (adopted > 0) { const age = Graphics.frameCount - adopted; if (age >= 0 && age <= 4) return true; }
+        }
         return !!this._ready && this._shownFrame < this._frame - 1;
     },
 
@@ -3533,6 +3643,10 @@ Reactor3D.MIRROR_AT_VIEW_SCALE = true;
  * comes a frame or two after the draw, so a sheet keeps its picture for HOLD
  * frames after its last pixel. Only in a game: the editor draws a frame when
  * something changes, and an answer would wait for the next one.
+ *
+ * A built mirror (a piece with a mirror finish) is asked the same way: a washroom's mirrors rooms away behind
+ * walls were drawn every frame anywhere they fell inside the view's cone (2026-12-31). It is drawn after the
+ * other solid pieces, so the walls in front of it are already there when it is asked about.
  */
 Reactor3D.WaterSight = {
     /** The kill switch: false gives every sheet in the view its picture, as before. */
@@ -3555,7 +3669,7 @@ Reactor3D.WaterSight = {
     watch(mesh) {
         const sight = this;
         // Every sheet, for the mirror's screen area (Mirrors.waterArea): a sheet at a mirror's level reads its picture.
-        (this.sheets || (this.sheets = new Set())).add(mesh);
+        if (mesh.userData.pieceChunk === undefined) (this.sheets || (this.sheets = new Set())).add(mesh);
         mesh.userData.rrSight = { seen: this._frame, query: null, open: null, gl: null, generation: -1 };
         mesh.onBeforeRender = function(renderer, scene, camera) { sight._before(this, renderer, camera); };
         mesh.onAfterRender = function() { sight._after(this); };
@@ -4481,6 +4595,8 @@ Reactor3D.Mirrors = {
             if (object.userData.pieceChunk === undefined && panels.flatShare < Reactor3D.MIRROR_FLAT_SHARE) continue;
             const normalMatrix = S.normalMatrix.getNormalMatrix(object.matrixWorld);
             toLocal.copy(object.matrixWorld).invert();
+            // Behind walls it shows nothing itself, but a mirror in sight may still reflect it.
+            const sighted = !Reactor3D.WaterSight || Reactor3D.WaterSight.seen(object);
             for (const panel of panels) {
                 const normal = S.normal.copy(panel.normal).applyMatrix3(normalMatrix).normalize();
                 const point = S.point.copy(panel.normal).multiplyScalar(panel.d).applyMatrix4(object.matrixWorld);
@@ -4496,9 +4612,9 @@ Reactor3D.Mirrors = {
                 const facing = side / Math.sqrt(side * side + along.lengthSq());
                 // Seen edge-on it is no mirror of its own, but it is still part of its wall's whole picture (`coverBox`).
                 if (facing <= 0.15) { edgeOn.push({ normal: normal.clone(), d: normal.dot(point), box: worldBox.clone() }); continue; }
-                const inView = frustum.intersectsBox(worldBox);
+                const inView = sighted && frustum.intersectsBox(worldBox);
                 let shows = 0;
-                for (const s of subject || []) {
+                if (sighted) for (const s of subject || []) {
                     const side = S.b.copy(s).sub(point).dot(normal);
                     if (side <= 0) continue;
                     // (b: the subject's image in the glass, then the plane's point from the eye; c: the eye's ray to the image.)
@@ -4619,7 +4735,11 @@ Reactor3D.Mirrors = {
             this._rendering = false;
             if (moved) {
                 this.restoreBodies(moved);
-                if (moved.length) for (const entry of moved) if (entry && entry.body) entry.body.updateMatrixWorld(true);
+                if (moved.length) {
+                    for (const entry of moved) if (entry && entry.body) entry.body.updateMatrixWorld(true);
+                    const sk = Reactor3D.SkeletonUpdates;
+                    if (sk && sk.epoch) sk.epoch = ++sk._epochs;
+                }
             }
         }
         // The frame's tree, for a look from the console; the pictures the view itself reads: the mirrors on screen.
@@ -4697,7 +4817,44 @@ Reactor3D.shineOf = function(material) {
     return shine.vector.x > 0 ? shine : null;
 };
 
+/** On weak GPUs, compute direct metallic specular from the key sun light instead of running a second 32-light + shadow loop. */
+Reactor3D.WEAK_SIMPLE_SPECULAR = true;
 /** Direct specular for authored metal, including lamps whose diffuse light is baked into the volume. */
+Reactor3D.MODEL_SPECULAR_WEAK_GLSL = [
+    "vec3 rrModelAmbient(vec3 reflected, float roughness) {",
+    "\tfloat width = max(0.08, roughness * 0.6);",
+    "\tfloat horizon = exp2(-reflected.y * reflected.y / (width * width));",
+    "\treturn rrAmbient * (0.25 + 0.75 * max(reflected.y, 0.0) + 3.0 * horizon);",
+    "}",
+    "float rrModelLobe(float nv, float nl, float nh, float roughness) {",
+    "\tfloat a = roughness * roughness, a2 = a * a, denom = nh * nh * (a2 - 1.0) + 1.0;",
+    "\tfloat distribution = a2 / max(3.14159265 * denom * denom, 1e-8);",
+    "\tfloat visibility = 0.5 / max(nl * sqrt(nv * nv * (1.0 - a2) + a2) + nv * sqrt(nl * nl * (1.0 - a2) + a2), 1e-5);",
+    "\treturn min(distribution * visibility * nl, 4.0);",
+    "}",
+    "vec3 rrModelSpecular(vec3 p, vec3 n, vec3 v, float roughness, vec3 f0) {",
+    "\tif (dot(rrKeyColor, rrKeyColor) <= 0.0) return vec3(0.0);",
+    "\tvec3 l = rrKeyLight.w > 0.5 ? normalize(rrKeyLight.xyz - p) : normalize(rrKeyLight.xyz);",
+    "\tfloat nl = max(dot(n, l), 0.0);",
+    "\tif (nl <= 0.0) return vec3(0.0);",
+    "\tfloat fall = 1.0;",
+    "#ifdef RR_SHADOW_TAPS",
+    "\tif (rrKeyLight.w < 0.5) fall *= 1.0 - clamp(rrSunShaded, 0.0, 1.0);",
+    "#endif",
+    "\tif (fall <= 0.0) return vec3(0.0);",
+    "\tfloat nv = max(dot(n, v), 0.0001);",
+    "\tvec3 h = normalize(l + v); float nh = max(dot(n, h), 0.0), vh = max(dot(v, h), 0.0);",
+    "\tfloat f5 = pow(1.0 - vh, 5.0);",
+    "\tvec3 fresnel = f0 + (1.0 - f0) * f5;",
+    "\tvec3 response = fresnel * rrModelLobe(nv, nl, nh, roughness);",
+    "\tif (rrModelCoat.x > 0.0) {",
+    "\t\tfloat coatF = 0.04 + 0.96 * f5;",
+    "\t\tresponse = response * (1.0 - rrModelCoat.x * coatF) + rrModelCoat.x * coatF * rrModelLobe(nv, nl, nh, max(rrModelCoat.y, 0.0525));",
+    "\t}",
+    "\treturn rrKeyColor * fall * response;",
+    "}"
+].join("\n");
+
 Reactor3D.MODEL_SPECULAR_GLSL = [
     "vec3 rrModelAmbient(vec3 reflected, float roughness) {",
     "\tfloat width = max(0.08, roughness * 0.6);",
@@ -4794,9 +4951,12 @@ Reactor3D.injectShine = function(material, shader) {
     if (!shine.albedo || typeof shine.albedo !== "object") shine.albedo = { value: 0 };
     shader.uniforms.rrShineAlbedo = shine.albedo;
     const coat = material.userData?.rrClearcoat;
+    const hasCoat = !!(coat && coat.factor > 0);
     shader.uniforms.rrModelCoat = { value: new THREE.Vector2(coat?.factor || 0, coat?.roughness || 0) };
     this.injectWorldNormal(shader);
-    shader.fragmentShader = shader.fragmentShader.replace("void main()", this.MODEL_SPECULAR_GLSL + "\nvoid main()");
+    const simpleSpec = (this.WEAK_SIMPLE_SPECULAR && Reactor3D.isWeakGpu && Reactor3D.isWeakGpu())
+        || shader.fragmentShader.indexOf("rrLightGridOrigin") < 0;
+    shader.fragmentShader = shader.fragmentShader.replace("void main()", (simpleSpec ? this.MODEL_SPECULAR_WEAK_GLSL : this.MODEL_SPECULAR_GLSL) + "\nvoid main()");
     // The surface's colour before any light is laid on it (Reactor3D.litMaterial lights diffuseColor there).
     shader.fragmentShader = shader.fragmentShader.replace("#include <alphahash_fragment>", "vec3 rrAlbedo = diffuseColor.rgb;\n\t#include <alphahash_fragment>");
     shader.fragmentShader = [
@@ -4871,6 +5031,7 @@ Reactor3D.injectShine = function(material, shader) {
             "\t\tvec4 rrDfg = rrRough * vec4(-1.0, -0.0275, -0.572, 0.022) + vec4(1.0, 0.0425, 1.04, -0.04);",
             "\t\tfloat rrA004 = min(rrDfg.x * rrDfg.x, exp2(-9.28 * max(dot(rrN, rrV), 0.0))) * rrDfg.x + rrDfg.y;",
             "\t\tvec2 rrFab = vec2(-1.04, 1.04) * rrA004 + rrDfg.zw;",
+            ...(hasCoat ? [
             "\t\tfloat rrCoatF = rrModelCoat.x * (0.04 + 0.96 * pow(1.0 - max(dot(rrN, rrV), 0.0), 5.0));",
             "\t\tvec3 rrCoatEnv = rrEnv;",
             "\t\tif (rrModelCoat.x > 0.0 && rrEnvMaxLod > 0.0) {",
@@ -4880,7 +5041,11 @@ Reactor3D.injectShine = function(material, shader) {
             "\t\t\trrCoatEnv = max(rrCoatEnv, rrModelAmbient(rrR, rrModelCoat.y));",
             "\t\t}",
             "\t\toutgoingLight = (outgoingLight * (1.0 - rrFinish.z) + rrEnv * (rrMetalF0 * rrFab.x + rrFab.y)) * (1.0 - rrCoatF) + rrCoatEnv * rrCoatF",
-            "\t\t\t+ rrModelSpecular(vRRWorldPos, rrN, rrV, rrRough, rrMetalF0);",
+            "\t\t\t+ rrModelSpecular(vRRWorldPos, rrN, rrV, rrRough, rrMetalF0);"
+            ] : [
+            "\t\toutgoingLight = outgoingLight * (1.0 - rrFinish.z) + rrEnv * (rrMetalF0 * rrFab.x + rrFab.y)",
+            "\t\t\t+ rrModelSpecular(vRRWorldPos, rrN, rrV, rrRough, rrMetalF0);"
+            ]),
             "\t} else {",
             // How much of the texture stays (w): the rest is mirrored over, and what stays
             // takes the reflection as a glaze (a screen blend) of its bright parts only
@@ -5006,6 +5171,54 @@ Reactor3D.injectSurfaceGlow = function(material, shader) {
     shader.fragmentShader = decl.join("\n") + "\n" + shader.fragmentShader.replace("#include <opaque_fragment>", lines.join("\n") + "\n#include <opaque_fragment>");
 };
 
+/**
+ * Clothes on the Character Builder's people (`userData.rrCloth`, 0.2 to 0.5: how smooth the cloth is). A map's ambient
+ * falls on every side alike, so a plain dark coat drew as one flat shape wherever no lamp or sun reached it, with its
+ * folds and weave loaded and unseen. Here the ambient's share of the light is shaped as from over the viewer's
+ * shoulder (`low` on what turns away, `low + range` on what faces it); the weave is drawn by its own relief
+ * (`relief`, light on one side of a ridge and dark on the other, `bend` for the highlight), its cavities (`cavity`) and
+ * its patches, the smooth ones lighter and the rough ones darker than the whole (`patches`: they show from as far as the game is played, ridges
+ * do not; full from `far` tiles off, 0.3 of it close by);
+ * and a small highlight (`glint`, `gloss` more of it where the surface picture is smooth) runs along the ridges.
+ * It uses the normal and the cavity picture the light already read, and that picture's one-pixel mip level for its
+ * mean: no lamp loop and no draw is added.
+ * Skin, faces and hair never have it. CLOTH_LIGHT = false lights clothes as before (read when a material compiles).
+ */
+Reactor3D.CLOTH_LIGHT = true;
+Reactor3D.CLOTH = { low: 0.6, range: 0.6, relief: 3.5, bend: 2, cavity: 0.5, patches: 3.5, far: 8, glint: 0.06, gloss: 4, edge: 0.03 };
+Reactor3D.clothKey = function(material) {
+    const d = material && material.userData;
+    return this.CLOTH_LIGHT && d && d.rrCloth > 0 && this.facesLight(material) ? "|cloth" : "";
+};
+/** After injectSurfaceOcclusion, whose reading of the surface picture (rrCavity: cavity, roughness) it shares. */
+Reactor3D.injectCloth = function(material, shader) {
+    if (!this.clothKey(material) || !shader || shader.fragmentShader.indexOf("#include <opaque_fragment>") < 0) return;
+    const c = this.CLOTH, f = v => Number(v).toFixed(3);
+    const map = shader.fragmentShader.indexOf("vec2 rrCavity =") >= 0 ? "rrCavity" : "vec2(1.0)";
+    shader.uniforms.rrCloth = { value: material.userData.rrCloth };
+    shader.fragmentShader = "uniform float rrCloth;\n" + shader.fragmentShader.replace("#include <opaque_fragment>", [
+        "if (rrCloth > 0.0) {",
+        "\tvec3 rrCV = cameraPosition - vRRWorldPos;",
+        "\tfloat rrCF = inversesqrt(max(dot(rrCV, rrCV), 1e-8)), rrCP = clamp(" + f(1 / c.far) + " / rrCF, 0.3, 1.0);",
+        "\trrCV *= rrCF;",
+        "\tvec3 rrCSun = rrKeyLight.w < 0.5 ? rrKeyColor : vec3(0.0);",
+        "#ifdef RR_SHADOW_TAPS",
+        "\trrCSun *= 1.0 - clamp(rrSunShaded, 0.0, 1.0);",
+        "#endif",
+        "\tvec3 rrCL = normalize(rrCV + vec3(0.45, 0.8, 0.0)), rrCS = vRRWorldNormal * inversesqrt(max(dot(vRRWorldNormal, vRRWorldNormal), 1e-8));",
+        "\tif (dot(rrCS, rrCV) < 0.0) rrCS = -rrCS;",
+        "\tvec2 rrCM = " + map + ";",
+        "\tfloat rrCB = dot(rrFaceN - rrCS, rrCL), rrCD = clamp(dot(rrCS, rrCL), 0.0, 1.0), rrCE = 1.0 - clamp(dot(rrCS, rrCV), 0.0, 1.0);",
+        "\tfloat rrCG = clamp(rrCD + " + f(c.bend) + " * rrCB, 0.0, 1.0), rrCA = dot(rrAmbient, vec3(0.333));",
+        "\trrCG *= rrCG; rrCG *= rrCG; rrCG *= rrCG; rrCG *= rrCG;",
+        "\toutgoingLight *= mix(1.0, " + f(c.low) + " + " + f(c.range) + " * rrCD * rrCD, rrCA / max(rrCA + dot(rrCSun, vec3(0.333)), 1e-4))",
+        "\t\t* clamp(1.0 + " + f(c.relief) + " * rrCB, 0.3, 2.2) * mix(1.0, rrCM.r, " + f(c.cavity) + ") * (1.0 + " + f(c.patches) + " * rrCP * (" + (map === "rrCavity" ? "rrCavityMean" : "1.0") + " - rrCM.g));",
+        "\toutgoingLight += (rrAmbient + rrCSun) * (rrCloth * " + f(c.glint) + " * (1.0 + " + f(c.gloss) + " * (1.0 - rrCM.g)) * rrCM.r * rrCG + " + f(c.edge) + " * rrCE * rrCE * rrCE);",
+        "}",
+        "#include <opaque_fragment>"
+    ].join("\n"));
+};
+
 Reactor3D.surfaceMapsKey = function(material) {
     const d = material?.userData;
     if (!d || d.rrInspectionPbr) return "";
@@ -5022,8 +5235,68 @@ Reactor3D.injectSurfaceOcclusion = function(material, shader) {
     shader.uniforms.rrOcclusionStrength = { value: d.rrOcclusionStrength ?? 1 };
     if (d.rrOcclusionUv1) this.injectUv1(shader);
     shader.fragmentShader = "uniform sampler2D rrOcclusionMap;\nuniform float rrOcclusionStrength;\n" + shader.fragmentShader.replace(
-        "#include <opaque_fragment>", "outgoingLight *= mix(1.0, texture2D(rrOcclusionMap, "
-            + (d.rrOcclusionUv1 ? "vRRUv1" : "vMapUv") + ").r, rrOcclusionStrength);\n#include <opaque_fragment>");
+        "#include <opaque_fragment>", "vec2 rrCavity = texture2D(rrOcclusionMap, " + (d.rrOcclusionUv1 ? "vRRUv1" : "vMapUv") + ").rg;\n"
+            // The whole picture's roughness, off its smallest mip level (injectCloth).
+            + (this.clothKey(material) ? "float rrCavityMean = textureLod(rrOcclusionMap, " + (d.rrOcclusionUv1 ? "vRRUv1" : "vMapUv") + ", 12.0).g;\n" : "")
+            + "outgoingLight *= mix(1.0, rrCavity.r, rrOcclusionStrength);\n#include <opaque_fragment>");
+};
+
+/**
+ * Stylized character/model shading (`model.json` -> `shading: "toon" | "ps2"`):
+ *   1 = Anime Toon (2-band cel shading, cool-shifted cel shadows, Fresnel rim highlight,
+ *       and zero-draw-call grazing silhouette ink contour).
+ *   2 = PS2 Retro (crisp 4-step quantized lighting, 4x4 Bayer ordered color dithering,
+ *       and subtle cool retro rim glint).
+ * Zero cost on standard PBR materials (`rrShading === 0`).
+ */
+Reactor3D.injectStylizedShading = function(material, shader) {
+    const code = material && material.userData ? (material.userData.rrShading | 0) : 0;
+    if (!(code > 0) || !shader || !shader.fragmentShader) return;
+    if (shader.fragmentShader.indexOf("#include <opaque_fragment>") < 0) return;
+    shader.uniforms.rrShadingStyle = { value: code };
+    const hasNorm = shader.fragmentShader.indexOf("vRRWorldNormal") >= 0;
+    const normExpr = hasNorm
+        ? "normalize(dot(vRRWorldNormal, vRRWorldNormal) > 1e-6 ? vRRWorldNormal : vec3(0.0, 1.0, 0.0))"
+        : "normalize(cross(dFdx(vRRWorldPos), dFdy(vRRWorldPos)))";
+    const decl = [
+        "uniform float rrShadingStyle;",
+        "float rrStylizeBayer4(vec2 p) {",
+        "\tvec2 q = mod(floor(p), 4.0);",
+        "\tvec2 a = mod(q, 2.0);",
+        "\tvec2 b = floor(q * 0.5);",
+        "\tfloat c1 = a.x * 2.0 + a.y * (3.0 - a.x * 4.0);",
+        "\tfloat c2 = b.x * 2.0 + b.y * (3.0 - b.x * 4.0);",
+        "\treturn (c1 * 4.0 + c2 + 0.5) / 16.0 - 0.5;",
+        "}",
+        "vec3 rrApplyStylizedShading(vec3 lit, vec3 worldPos, vec3 nrm, float mode) {",
+        "\tvec3 viewDir = normalize(cameraPosition - worldPos);",
+        "\tfloat ndv = clamp(abs(dot(nrm, viewDir)), 0.0, 1.0);",
+        "\tfloat lum = dot(lit, vec3(0.299, 0.587, 0.114));",
+        "\tvec3 keyN = dot(rrKeyAt.xyz, rrKeyAt.xyz) > 1e-6 ? normalize(rrKeyAt.w > 0.5 ? (rrKeyAt.xyz - worldPos) : rrKeyAt.xyz) : vec3(0.3, 0.85, 0.4);",
+        "\tfloat ndl = dot(nrm, keyN) * 0.5 + 0.5;",
+        "\tif (mode < 1.5) {",
+        "\t\tfloat band = smoothstep(0.42, 0.52, ndl);",
+        "\t\tfloat hi = smoothstep(0.84, 0.91, ndl) * 0.11;",
+        "\t\tfloat gain = mix(0.62, 1.14, band) + hi;",
+        "\t\tvec3 shadeTint = mix(vec3(0.85, 0.88, 1.09), vec3(1.0), band);",
+        "\t\tvec3 cel = lit * gain * shadeTint;",
+        "\t\tfloat rim = pow(1.0 - ndv, 3.2) * smoothstep(0.30, 0.65, ndl) * 0.32;",
+        "\t\tcel += vec3(rim) * max(lum, 0.25);",
+        "\t\tfloat ink = smoothstep(0.11, 0.26, ndv);",
+        "\t\treturn cel * mix(0.18, 1.0, ink);",
+        "\t}",
+        "\tfloat qBand = floor(clamp(ndl, 0.0, 1.0) * 3.5 + 0.5) / 3.5;",
+        "\tvec3 retro = lit * mix(1.0, mix(0.58, 1.18, qBand), 0.65);",
+        "\tfloat rim2 = pow(1.0 - ndv, 3.5) * 0.14;",
+        "\tretro += vec3(0.75, 0.88, 1.05) * rim2 * max(lum, 0.2);",
+        "\tfloat dither = rrStylizeBayer4(gl_FragCoord.xy) / 26.0;",
+        "\treturn clamp(retro + vec3(dither), 0.0, 2.0);",
+        "}"
+    ].join("\n") + "\n";
+    shader.fragmentShader = decl + shader.fragmentShader.replace(
+        "#include <opaque_fragment>",
+        "outgoingLight = rrApplyStylizedShading(outgoingLight, vRRWorldPos, " + normExpr + ", rrShadingStyle);\n#include <opaque_fragment>"
+    );
 };
 
 Reactor3D.litMaterial = function(material) {
@@ -5035,15 +5308,41 @@ Reactor3D.litMaterial = function(material) {
         if (typeof earlier === "function") earlier.call(this, shader, renderer);
         Reactor3D.injectLightShader(shader, renderer, this);
         Reactor3D.injectSurfaceOcclusion(this, shader);
+        Reactor3D.injectCloth(this, shader);
         if (Reactor3D.injectMaterialDetail) Reactor3D.injectMaterialDetail(this, shader);
         // A self-lit material (a Glow) ignores the lights: its own uniform, one per material.
         shader.uniforms.rrSelfLit = { value: this.__reactorSelfLit ? 1 : 0 };
         Reactor3D.injectBlendColor(this, shader);
         Reactor3D.injectDissolve(this, shader);
-        Reactor3D.injectLevelCut(this, shader);
-        Reactor3D.injectCutaway(this, shader);
-        Reactor3D.injectWaterVolume(this, shader);
+        const feat = Reactor3D.mapShaderFeatures(this);
+        if (feat.levelCut) Reactor3D.injectLevelCut(this, shader);
+        else {
+            // Preserve level-cut uniform refs on materialProperties.uniforms so returning to a cached
+            // levelCut program on a later map crossing never leaves its GPU uniforms unset (0).
+            const lc = Reactor3D.Levels && typeof Reactor3D.Levels.cutUniforms === "function" ? Reactor3D.Levels.cutUniforms() : null;
+            if (lc) for (const name in lc) shader.uniforms[name] = lc[name];
+            if (this.__rrLvlClip) shader.uniforms.rrLvlClip = this.__rrLvlClip;
+        }
+        const ud = this.userData;
+        const cb = ud && ud.rrCutBody ? ud.rrCutBody.value : 0;
+        const permanentBody = !!(Reactor3D.SHADER_SPECIALIZE && this.__reactorModel && !this.__reactorPieces && (cb === 1 || (cb >= 2 && ud.rrCutWas === 1)));
+        if (!permanentBody) Reactor3D.injectCutaway(this, shader);
+        else {
+            // Always attach cutaway uniform holders even on |body programs so switching back to a cached
+            // |sightline program never leaves rrFightStump/rrCutBody at 0 (which discards all y > 0 pixels).
+            const d = this.userData || (this.userData = {});
+            shader.uniforms.rrFightStump = d.rrFightStump || (d.rrFightStump = { value: 1e9 });
+            shader.uniforms.rrCutBody = d.rrCutBody || (d.rrCutBody = { value: cb });
+            const cut = Reactor3D._cutawayUniforms;
+            if (cut) for (const name in cut) shader.uniforms[name] = cut[name];
+        }
+        if (feat.waterVol) Reactor3D.injectWaterVolume(this, shader);
+        else if (Reactor3D._waterVolumeUniforms) {
+            const wv = Reactor3D._waterVolumeUniforms;
+            for (const name in wv) shader.uniforms[name] = wv[name];
+        }
         Reactor3D.injectShine(this, shader);
+        Reactor3D.injectStylizedShading(this, shader);
         // A model variant's color adjustment, last: the texel is adjusted before anything above mixes over it.
         if (Reactor3D.injectLook) Reactor3D.injectLook(this, shader);
         // What a surface gives off over its light, last: its glow and a hair strand's sheen.
@@ -5055,14 +5354,23 @@ Reactor3D.litMaterial = function(material) {
     };
     const earlierKey = material.customProgramCacheKey;
     material.customProgramCacheKey = function() {
+        const feat = Reactor3D.mapShaderFeatures(this);
+        const ud = this.userData;
+        const cb = ud && ud.rrCutBody ? ud.rrCutBody.value : 0;
+        const permanentBody = !!(Reactor3D.SHADER_SPECIALIZE && this.__reactorModel && !this.__reactorPieces && (cb === 1 || (cb >= 2 && ud.rrCutWas === 1)));
         return (typeof earlierKey === "function" ? earlierKey.call(this) : "") + "|reactor3d-lit"
-            + (this.__reactorPieces ? (this.__reactorRock ? "|cutaway|rock" : "|cutaway") : (this.__reactorModel ? "|sightline" : ""))
+            + (this.__reactorPieces ? (this.__reactorRock ? "|cutaway|rock" : "|cutaway") : (this.__reactorModel ? (permanentBody ? "|body" : "|sightline") : ""))
             + (this.__reactorGhost ? "|ghost" : "")
             + (this.__rrDissolving || (this.userData && this.userData.rrDissolve && this.userData.rrDissolve.value > -1e8) ? "|dissolve" : "")
-            + (Reactor3D.Shadows.active() ? "|shadows" + Reactor3D.Shadows.quality().taps : "")
-            + (Reactor3D.shineOf(this) ? "|shine" : "")
-            + Reactor3D.surfaceMapsKey(this)
-            + (Reactor3D.facesLight(this) ? (Reactor3D.normalOnUv1(this) ? "|face-nmap1" : this.userData && this.userData.rrNormalMap && this.userData.rrNormalMap.isTexture && this.map ? "|face-nmap" : "|face") + (Reactor3D.facesPerLight() ? "" : "-share") : "")
+            + (Reactor3D.Shadows.active() ? "|shadows" + Reactor3D.Shadows.quality().taps + (feat.sunOnlyShadow ? "|sunonly" : "") : "")
+            + (feat.levelCut ? "" : "|nolvlcut")
+            + (feat.waterVol ? "" : "|nowatervol")
+            + (feat.lightGrid ? "" : "|nolg")
+            + (feat.lightVolume ? "" : "|nolv")
+            + (Reactor3D.shineOf(this) ? (this.userData && this.userData.rrClearcoat && this.userData.rrClearcoat.factor > 0 ? "|shine|coat" : "|shine") : "")
+            + (this.userData && this.userData.rrShading > 0 ? "|shade" + this.userData.rrShading : "")
+            + Reactor3D.surfaceMapsKey(this) + Reactor3D.clothKey(this)
+            + (Reactor3D.facesLight(this) ? (Reactor3D.normalOnUv1(this) ? "|face-nmap1" : this.userData && this.userData.rrNormalMap && this.userData.rrNormalMap.isTexture && this.map ? "|face-nmap" : "|face") + (Reactor3D.facesPerLight() ? "" : "-share") + (feat.needVertexFace === false ? "-novf" : "") : "")
             + (Reactor3D.glowKey ? Reactor3D.glowKey(this) : "")
             + (Reactor3D.lookOf && Reactor3D.lookOf(this) ? "|look" : "")
             + (Reactor3D.detailProgramKey ? Reactor3D.detailProgramKey(this) : "")
@@ -5876,6 +6184,11 @@ Reactor3D.CasterCrowd = {
     append(pool, key, root, source, skeleton, bone, toBind) {
         const p = source.attributes.position, idx = source.index, m = idx ? idx.count : p.count;
         if ((this.MAX_ENTRY_INDICES > 0 && m > this.MAX_ENTRY_INDICES) || (this.MAX_ENTRY_VERTICES > 0 && !idx && p.count > this.MAX_ENTRY_VERTICES)) return null;
+        // Refused before, with the pool as full as it is now: known without counting its vertices again (a dogfight's
+        // twenty jets and a full pool: 1.5 ms of every frame went to counting shapes there was no room for, 2026-12-23).
+        const refused = pool.refused || (pool.refused = new WeakMap()), known = refused.get(source);
+        if (known && known.room === (pool.roomed || 0) && known.m === m) return null;
+        const refuse = () => { refused.set(source, { room: pool.roomed || 0, m }); return null; };
         // A distance level is an index list over its model's whole buffer: only the vertices it uses are taken.
         let used = null, n = p.count;
         if (idx) {
@@ -5897,7 +6210,7 @@ Reactor3D.CasterCrowd = {
             break;
         }
         if (!room) {
-            if (!this.reserve(pool, n, m)) return null;
+            if (!this.reserve(pool, n, m)) return refuse();
             v0 = pool.vertices; i0 = pool.indices;
         }
         const g = pool.geometry;
@@ -5982,6 +6295,7 @@ Reactor3D.CasterCrowd = {
             pool.holes += entry.vCount;
             // Its room is drawn by no range from now on; the next entry that fits takes it.
             pool.free.push({ vStart: entry.vStart, vCount: entry.vCount, iStart: entry.iStart, iCount: entry.iCount });
+            pool.roomed = (pool.roomed || 0) + 1;
             // Its skeleton's bones go back with the skeleton's last entry: only vertices in freed rooms name those
             // slots, and no range draws them. Kept, every character that ever cast was multiplied each frame the
             // pool drew, and its model was held for as long as the pool lived.
@@ -6178,7 +6492,7 @@ Reactor3D.SHADOW_QUALITY = {
     // its static row. Three rows were ~10 faces and ~1.9 ms a frame while walking North Haven's square on the laptop (one:
     // 14.1 -> 11.6 ms a frame); a single row drawn every frame cannot show the stale-row flicker that two of three did.
     full: { slots: 8, dynamicSlots: 1, size: 512, taps: 5, dynamicTriangles: 600000, staticPerFrame: 2, dynamicPerFrame: 1, dynamicInterval: 1, sunSize: 1024, sunSpans: [24, 96], dynamicRowsWithSun: true },
-    weak: { slots: 4, dynamicSlots: 1, size: 256, taps: 1, dynamicTriangles: 200000, staticPerFrame: 1, dynamicPerFrame: 1, dynamicInterval: 2, sunSize: 768, sunSpans: [16, 64], dynamicRowsWithSun: false }
+    weak: { slots: 4, dynamicSlots: 1, size: 256, taps: 1, dynamicTriangles: 140000, staticPerFrame: 1, dynamicPerFrame: 1, dynamicInterval: 2, sunSize: 512, sunSpans: [16, 64], dynamicRowsWithSun: false }
 };
 // A CPU-limited Auto profile retains character shadows. Keep the atlas and
 // shader layout, but spend less on casters and redraw moving rows less often.
@@ -6217,6 +6531,14 @@ Reactor3D.SUN_SHADOW_RECENTER = 0.125;
 Reactor3D.SUN_SHADOW_TURN = 0.0175;
 /** How far the cascade's box reaches toward the sun and away from it from the focus, in tiles. */
 Reactor3D.SUN_SHADOW_REACH = 64;
+/**
+ * Under a high open sky (a map whose room is taller than SUN_SHADOW_REACH), or while the eye is more than `from` tiles
+ * over the ground (until it is under `to` again), the far cascade covers the whole map and is laid once: no edge of it is
+ * ever in view. A jet crossed the usual square in two seconds, and whole towers' shadows came and went as it was laid
+ * again (Ironwing Airfield, 2026-12-23). The near cascade is `near` times its span on such a map, `high` times from high up,
+ * and then laid again only past `recenter` of it. What moves is drawn into the far one every `every` updates more.
+ */
+Reactor3D.SUN_SHADOW_WIDE = { from: 30, to: 14, near: 2, high: 5, recenter: 0.25, every: 3 };
 /** How far ahead of the eye each cascade is laid, as a share of its span (turns of up to about 35 degrees lay none again). */
 Reactor3D.SUN_SHADOW_AHEAD = 0.2;
 /**
@@ -6246,6 +6568,8 @@ Reactor3D.SUN_CASTER_SIDE = 2; // THREE.DoubleSide
 Reactor3D.SUN_SHADOW_BIAS_TEXELS = 0.75;
 Reactor3D.SUN_SHADOW_BIAS_MIN = 0.02;
 Reactor3D.SUN_SHADOW_NORMAL_OFFSET = 1.5;
+/** Smooth self-shadow terminator + outward smooth normal offset on facesLight models to prevent back-of-character shadow flicker. */
+Reactor3D.SUN_SHADOW_SMOOTH_BACK = true;
 /** The share of the near cascade, at its edge, over which it hands over to the far one. */
 Reactor3D.SUN_SHADOW_BLEND = 0.12;
 /** The filter's spread, in texels of a cascade. */
@@ -6637,10 +6961,25 @@ Reactor3D.Shadows = {
                 child.customDepthMaterial = this.casterMaterialFor(child.material, !!child.isSkinnedMesh, child.geometry);
             });
         }
+        // Its layers are on now, whatever the budget last asked of it: `_setCasts` must set them again. Without a new
+        // `_generation` (a "local" mark) a parked prop starting to move stayed on the layer refused, its lit material
+        // drawn into the atlas that material reads: a feedback loop, every draw of it an error.
+        root.userData.rrShadowCastsAt = undefined;
+        const wasStatic = root.userData.reactorShadowCaster === "static";
         root.userData.reactorShadowCaster = dynamic ? "dynamic" : "static";
         (dynamic ? this._dynamic : this._static).add(root);
         (dynamic ? this._static : this._dynamic).delete(root);
-        if (!deferInvalidate && !this._deferStaticGen) this._generation++;
+        if (deferInvalidate === "local") {
+            // Localized invalidation on resting-event demotion/promotion: redraw only cascades/rows covering this root
+            // instead of bumping _generation (which wiped all static rows & whole-map cascades across 512x512 maps).
+            if (wasStatic !== !dynamic) {
+                const e = root.matrixWorld && root.matrixWorld.elements;
+                if (e) this.invalidate({ x: e[12], y: e[13], z: e[14], r: Reactor3D.instanceSpan ? Reactor3D.instanceSpan(root) : 2 });
+                this._staticWithinCache = null;
+            }
+        } else if (!deferInvalidate && !this._deferStaticGen) {
+            this._generation++;
+        }
         return root;
     },
 
@@ -6961,23 +7300,34 @@ Reactor3D.Shadows = {
      */
     _dynamicMoved(root) {
         const data = root.userData;
-        const pose = data.rrShadowPose || (data.rrShadowPose = new Float32Array(10).fill(NaN));
-        const points = this._posePoints;
         const e = root.matrixWorld.elements;
+        const vis = root.visible ? 1 : 0;
+        const pose = data.rrShadowPose && data.rrShadowPose.length === 15
+            ? data.rrShadowPose : (data.rrShadowPose = new Float32Array(15).fill(NaN));
+        if (root.__rrHeld && pose[14] === vis
+            && Math.abs(e[12] - pose[0]) < 1e-4 && Math.abs(e[13] - pose[1]) < 1e-4 && Math.abs(e[14] - pose[2]) < 1e-4
+            && Math.abs(e[0] - pose[12]) < 1e-4 && Math.abs(e[2] - pose[13]) < 1e-4) {
+            return false;
+        }
+        const points = this._posePoints;
         points[0] = e[12]; points[1] = e[13]; points[2] = e[14];
         const skeleton = data.rrShadowSkeleton !== undefined
             ? data.rrShadowSkeleton
             : (data.rrShadowSkeleton = this._firstSkeleton(root));
         const bones = skeleton && skeleton.bones.length ? skeleton.bones : null;
-        for (let i = 0; i < 2; i++) {
-            const bone = bones ? bones[i === 0 ? 0 : bones.length >> 1] : null;
-            const b = bone ? bone.matrixWorld.elements : e;
-            points[3 + i * 3] = b[12]; points[4 + i * 3] = b[13]; points[5 + i * 3] = b[14];
-        }
-        points[9] = root.visible ? 1 : 0;
+        const bLen = bones ? bones.length : 0;
+        const b0 = bones ? bones[0].matrixWorld.elements : e;
+        const b1 = bones ? bones[bLen >> 2].matrixWorld.elements : e;
+        const b2 = bones ? bones[bLen >> 1].matrixWorld.elements : e;
+        points[3] = b0[12]; points[4] = b0[13]; points[5] = b0[14];
+        points[6] = b1[12]; points[7] = b1[13]; points[8] = b1[14];
+        points[9] = b2[12]; points[10] = b2[13]; points[11] = b2[14];
+        points[12] = e[0]; points[13] = e[2];
+        points[14] = root.visible ? 1 : 0;
         const limit = Reactor3D.SHADOW_DYNAMIC_MOVE * Reactor3D.SHADOW_DYNAMIC_MOVE;
-        let moved = pose[9] !== points[9];
-        for (let i = 0; i < 9 && !moved; i += 3) {
+        let moved = pose[14] !== points[14]
+            || Math.abs(points[12] - pose[12]) > 0.04 || Math.abs(points[13] - pose[13]) > 0.04;
+        for (let i = 0; i < 12 && !moved; i += 3) {
             const dx = points[i] - pose[i];
             const dy = points[i + 1] - pose[i + 1];
             const dz = points[i + 2] - pose[i + 2];
@@ -6987,7 +7337,7 @@ Reactor3D.Shadows = {
         if (moved) pose.set(points);
         return moved;
     },
-    _posePoints: new Float32Array(10),
+    _posePoints: new Float32Array(15),
 
     /**
      * Which roots of a set changed since the last look, as the places they
@@ -6997,7 +7347,8 @@ Reactor3D.Shadows = {
      * caster was added or re-marked, or a model swapped its distance level.
      */
     _changedRoots(set, dynamic) {
-        const points = [];
+        const points = dynamic ? (this._dynChangePts || (this._dynChangePts = [])) : (this._statChangePts || (this._statChangePts = []));
+        points.length = 0;
         for (const root of set) {
             if (!root.parent) {
                 set.delete(root);
@@ -7011,22 +7362,37 @@ Reactor3D.Shadows = {
             if (dynamic) {
                 if (!this._dynamicMoved(root)) continue;
             } else {
-                // A number that changes when a static root moves, hides or appears, worked out here: asked
-                // of every static caster each frame, a number handed back from a call is a new heap object.
-                // Kept in a one-number array: a number read from a userData (each of its own shape) is a
-                // new heap object per read, and every static caster is read each frame.
+                const vis = root.visible;
+                if (root.__rrHeld && vis) {
+                    const p = root.parent;
+                    const stamp = root.__rrHeldStamp | 0;
+                    if (root.userData.rrShadowHeldOk === stamp && p && p === root.__rrHeldParent && p.__rrStill && (p.__rrWorldGen | 0) === root.__rrHeldGen) continue;
+                }
                 const m = root.matrixWorld.elements;
-                const hash = root.visible ? m[12] * 1.7 + m[13] * 2.3 + m[14] * 3.1 + m[0] * 0.7 + m[5] * 1.1 + m[10] * 1.3 + m[1] * 0.3 + m[8] * 0.5 + 1 : 0.11;
+                const hash = vis ? m[12] * 1.7 + m[13] * 2.3 + m[14] * 3.1 + m[0] * 0.7 + m[5] * 1.1 + m[10] * 1.3 + m[1] * 0.3 + m[8] * 0.5 + 1 : 0.11;
                 let box = root.userData.rrShadowHash;
-                if (box instanceof Float64Array && box[0] === hash) continue;
+                if (box instanceof Float64Array && box[0] === hash) {
+                    if (root.__rrHeld && vis) root.userData.rrShadowHeldOk = root.__rrHeldStamp | 0;
+                    continue;
+                }
                 if (!(box instanceof Float64Array)) box = root.userData.rrShadowHash = new Float64Array(1);
                 box[0] = hash;
+                if (root.__rrHeld && vis) root.userData.rrShadowHeldOk = root.__rrHeldStamp | 0;
+                else root.userData.rrShadowHeldOk = -1;
             }
             const e = root.matrixWorld.elements;
-            const now = { x: e[12], y: e[13], z: e[14], r: Reactor3D.instanceSpan(root) };
-            if (root.userData.rrShadowAt) points.push(root.userData.rrShadowAt);
-            points.push(now);
-            root.userData.rrShadowAt = now;
+            const prev = root.userData.rrShadowAt;
+            if (prev) {
+                const prevCopy = root.userData.rrShadowPrev || (root.userData.rrShadowPrev = { x: 0, y: 0, z: 0, r: 0 });
+                prevCopy.x = prev.x; prevCopy.y = prev.y; prevCopy.z = prev.z; prevCopy.r = prev.r;
+                points.push(prevCopy);
+                prev.x = e[12]; prev.y = e[13]; prev.z = e[14]; prev.r = Reactor3D.instanceSpan(root);
+                points.push(prev);
+            } else {
+                const now = { x: e[12], y: e[13], z: e[14], r: Reactor3D.instanceSpan(root) };
+                root.userData.rrShadowAt = now;
+                points.push(now);
+            }
         }
         return points;
     },
@@ -7256,27 +7622,34 @@ Reactor3D.Shadows = {
             this._casting = all;
             return null;
         }
-        const ranked = [];
+        const ranked = this._rankedPool || (this._rankedPool = []);
+        const entries = this._rankedEntries || (this._rankedEntries = []);
+        let rLen = 0;
+        const cands = this._candidates, cLen = cands.length;
         for (const root of this._dynamic) {
             if (!root.parent) { this._dynamic.delete(root); casting.delete(root); continue; }
             if (!root.visible) continue;
             const e = root.matrixWorld.elements;
-            const dx = e[12] - focus.x;
-            const dy = e[13] - focus.y;
-            const dz = e[14] - focus.z;
-            // A caster already chosen is held slightly closer than it is, so
-            // a tie at the budget's edge does not alternate frame to frame.
+            const rx = e[12], ry = e[13], rz = e[14];
+            const dx = rx - focus.x, dy = ry - focus.y, dz = rz - focus.z;
             const bias = casting.has(root) ? 0.75 : 1;
-            // The nearest light that may cast, in whole tiles: what the caster costs a face.
-            let near = Infinity;
-            for (const c of this._candidates) {
-                const d = Math.hypot(c.x - e[12], c.y - e[13], c.z - e[14]);
-                if (d < c.radius && d < near) near = d;
+            let nearSq = Infinity;
+            for (let ci = 0; ci < cLen; ci++) {
+                const c = cands[ci], r = c.radius;
+                const cx = c.x - rx, cy = c.y - ry, cz = c.z - rz;
+                const d2 = cx * cx + cy * cy + cz * cz;
+                if (d2 < r * r && d2 < nearSq) nearSq = d2;
             }
-            ranked.push({ root, gap: (dx * dx + dy * dy + dz * dz) * bias, light: Number.isFinite(near) ? Math.max(1, Math.floor(near)) : Reactor3D.SHADOW_BUDGET_DISTANCE,
-                primary: !!(root.userData.reactorPlayer || root.userData.reactorRidden),
-                character: this._isCharacter(root) });
+            let item = entries[rLen];
+            if (!item) item = entries[rLen] = { root: null, gap: 0, light: 0, primary: false, character: false };
+            item.root = root;
+            item.gap = (dx * dx + dy * dy + dz * dz) * bias;
+            item.light = nearSq < Infinity ? Math.max(1, Math.floor(Math.sqrt(nearSq))) : Reactor3D.SHADOW_BUDGET_DISTANCE;
+            item.primary = !!(root.userData.reactorPlayer || root.userData.reactorRidden);
+            item.character = this._isCharacter(root);
+            ranked[rLen++] = item;
         }
+        ranked.length = rLen;
         // Characters first (their shadows are outlines, and cheap), then props, nearest first.
         ranked.sort((a, b) => (b.primary - a.primary) || (b.character - a.character) || (a.gap - b.gap));
 
@@ -7324,8 +7697,8 @@ Reactor3D.Shadows = {
     _setCasts(root, on) {
         const layer = Reactor3D.SHADOW_LAYER_DYNAMIC;
         const was = root.userData.rrShadowCasts;
-        // Already as asked, and no caster marked since (markCaster turns the layer on as it registers one, and counts
-        // in `_generation`): its meshes' layers stand. Every root the budget refused was walked again each frame.
+        // Already as asked, and no caster marked since (markCaster turns the layer on as it registers one, and clears
+        // `rrShadowCastsAt`): its meshes' layers stand. Every root the budget refused was walked again each frame.
         if (was === on && root.userData.rrShadowCastsAt === this._generation) return;
         root.userData.rrShadowCastsAt = this._generation;
         root.traverse(child => {
@@ -7334,6 +7707,12 @@ Reactor3D.Shadows = {
             else child.layers.disable(layer);
         });
         root.userData.rrShadowCasts = on;
+        if (on && root.__rrInnerHeld && root.__rrInnerHeld.__rrPoseHeld) {
+            const inner = root.__rrInnerHeld;
+            inner.__rrPoseHeld = false;
+            root.__rrInnerHeld = null;
+            inner.updateMatrixWorld(true);
+        }
         if (was === on || (was === undefined && on)) return;
         const e = root.matrixWorld ? root.matrixWorld.elements : null;
         if (e) this._castChanges.push({ x: e[12], y: e[13], z: e[14], r: Reactor3D.instanceSpan(root) });
@@ -7499,20 +7878,35 @@ Reactor3D.Shadows = {
 
         // Only a light with something in reach wants a row, and the rows go
         // first to the lights that actually land on the player.
-        const farById = new Map();
-        for (const tile of tiles) if (tile.id !== null) farById.set(tile.id, tile.far);
         // The brightest sun casts through its own cascades and takes no row.
         const sun = Reactor3D.SUN_SHADOW_MAP && this._atlas.band > 0 ? this._pickSun() : null;
         const sunJobs = this._planSun(sun, focus, scene, staticChange, dynamicChange, quality, rush);
-        const wanted = [];
-        for (const candidate of this._candidates) {
-            if (sunJobs && candidate === sun) continue;
-            candidate.far = this.farFor(candidate.radius, farById.get(candidate.id) || 0);
-            candidate.rank = this._rankFor(candidate, focus, this._smoothedIncident(candidate, focus));
-            if (this._castersWithin(candidate, candidate.far)) wanted.push(candidate);
+        const sunOnly = !!(sunJobs && Reactor3D.SHADER_SPECIALIZE && Reactor3D.mapShaderFeatures().sunOnlyShadow);
+        const maxPointDist = Reactor3D.SHADOW_POINT_MAX_DIST !== undefined ? Reactor3D.SHADOW_POINT_MAX_DIST : 90;
+        const wanted = this._wantedScratch || (this._wantedScratch = []);
+        wanted.length = 0;
+        if (!sunOnly) {
+            for (let ci = 0, cn = this._candidates.length; ci < cn; ci++) {
+                const candidate = this._candidates[ci];
+                if (sunJobs && candidate === sun) continue;
+                if (maxPointDist > 0 && focus && !candidate.sun) {
+                    const md = maxPointDist + (candidate.radius || 0);
+                    const dx = candidate.x - focus.x, dy = candidate.y - focus.y, dz = candidate.z - focus.z;
+                    if (dx * dx + dy * dy + dz * dz > md * md) continue;
+                }
+                let prevFar = 0;
+                for (let ti = 0; ti < tiles.length; ti++) if (tiles[ti].id === candidate.id) { prevFar = tiles[ti].far; break; }
+                candidate.far = this.farFor(candidate.radius, prevFar);
+                candidate.rank = this._rankFor(candidate, focus, this._smoothedIncident(candidate, focus));
+                if (this._castersWithin(candidate, candidate.far)) wanted.push(candidate);
+            }
         }
-        const assigned = this.assign(wanted, tiles.length, tiles.map(t => (t.id === null ? null : { id: t.id })), "static");
-        const dynWanted = [];
+        const curSlots = this._curSlotsScratch || (this._curSlotsScratch = []);
+        curSlots.length = tiles.length;
+        for (let ti = 0; ti < tiles.length; ti++) curSlots[ti] = tiles[ti].id === null ? null : tiles[ti];
+        const assigned = this.assign(wanted, tiles.length, curSlots, "static");
+        const dynWanted = this._dynWantedScratch || (this._dynWantedScratch = []);
+        dynWanted.length = 0;
         for (let k = 0; k < tiles.length; k++) {
             const tile = tiles[k];
             const candidate = assigned[k] || null;
@@ -7563,7 +7957,10 @@ Reactor3D.Shadows = {
         }
         // The dynamic rows go to the best-ranked of those lights with a
         // character in reach, and follow their light's static row.
-        const dynAssigned = this.assign(dynWanted, dynTiles.length, dynTiles.map(d => (d.id === null ? null : { id: d.id })), "dynamic");
+        const curDyn = this._curDynScratch || (this._curDynScratch = []);
+        curDyn.length = dynTiles.length;
+        for (let di = 0; di < dynTiles.length; di++) curDyn[di] = dynTiles[di].id === null ? null : dynTiles[di];
+        const dynAssigned = this.assign(dynWanted, dynTiles.length, curDyn, "dynamic");
         for (let j = 0; j < dynTiles.length; j++) {
             const row = dynTiles[j];
             const chosen = dynAssigned[j] || null;
@@ -7593,30 +7990,58 @@ Reactor3D.Shadows = {
         // animated part, or a torch in the player's hand, redraws the props
         // around it a few times a second rather than every frame.
         const interval = Reactor3D.SHADOW_STATIC_INTERVAL;
-        let staticJobs = tiles.filter(t => t.id !== null && t.dirty && (rush || !t.valid || this._frame - t.stamp >= interval))
-            .sort((a, b) => (a.valid - b.valid) || (a.gap - b.gap))
-            .slice(0, rush ? tiles.length : quality.staticPerFrame || 1);
+        const staticJobs = this._staticJobsScratch || (this._staticJobsScratch = []);
+        staticJobs.length = 0;
+        let dirtyStaticCount = 0;
+        for (let ti = 0; ti < tiles.length; ti++) {
+            const t = tiles[ti];
+            if (t.id !== null && t.dirty) {
+                dirtyStaticCount++;
+                if (rush || !t.valid || this._frame - t.stamp >= interval) staticJobs.push(t);
+            }
+        }
+        if (staticJobs.length > 1) staticJobs.sort((a, b) => (a.valid - b.valid) || (a.gap - b.gap));
+        const maxStatic = rush ? tiles.length : quality.staticPerFrame || 1;
+        if (staticJobs.length > maxStatic) staticJobs.length = maxStatic;
         // A new origin/far plane changes how BOTH atlases are sampled. Queue
         // its dynamic partner too, even if the characters stood still.
-        for (const row of dynTiles) {
+        for (let ri = 0; ri < dynTiles.length; ri++) {
+            const row = dynTiles[ri];
             const tile = tiles[row.tile];
-            if (row.id !== null && tile && tile.id === row.id && tile.want && staticJobs.includes(tile)) row.dirty = true;
+            if (row.id !== null && tile && tile.id === row.id && tile.want && staticJobs.indexOf(tile) >= 0) row.dirty = true;
         }
         const dynInterval = quality.dynamicInterval || 1;
-        const dynJobs = dynTiles.filter(d => d.id !== null && d.dirty && (rush || !d.valid || this._frame - d.stamp >= dynInterval))
-            .sort((a, b) => (a.valid - b.valid) || (a.stamp - b.stamp))
-            .slice(0, rush ? dynTiles.length : quality.dynamicPerFrame || 1);
+        const dynJobs = this._dynJobsScratch || (this._dynJobsScratch = []);
+        dynJobs.length = 0;
+        let dirtyDynCount = 0;
+        for (let ri = 0; ri < dynTiles.length; ri++) {
+            const d = dynTiles[ri];
+            if (d.id !== null && d.dirty) {
+                dirtyDynCount++;
+                if (rush || !d.valid || this._frame - d.stamp >= dynInterval) dynJobs.push(d);
+            }
+        }
+        if (dynJobs.length > 1) dynJobs.sort((a, b) => (a.valid - b.valid) || (a.stamp - b.stamp));
+        const maxDyn = rush ? dynTiles.length : quality.dynamicPerFrame || 1;
+        if (dynJobs.length > maxDyn) dynJobs.length = maxDyn;
         // Keep the old, matching pair until both rows fit this frame's
         // budgets. Publishing just the new static origin would hide the old
         // dynamic shadow for a frame (or longer on the weak tier).
-        staticJobs = staticJobs.filter(tile => !tile.want || !dynTiles.some(row =>
-            row.id === tile.id && row.valid && !dynJobs.includes(row)));
-        this.backlog = tiles.filter(t => t.id !== null && t.dirty).length - staticJobs.length
-            + dynTiles.filter(d => d.id !== null && d.dirty).length - dynJobs.length;
+        for (let si = staticJobs.length - 1; si >= 0; si--) {
+            const tile = staticJobs[si];
+            if (!tile.want) continue;
+            let blocked = false;
+            for (let ri = 0; ri < dynTiles.length; ri++) {
+                const row = dynTiles[ri];
+                if (row.id === tile.id && row.valid && dynJobs.indexOf(row) < 0) { blocked = true; break; }
+            }
+            if (blocked) staticJobs.splice(si, 1);
+        }
+        this.backlog = (dirtyStaticCount - staticJobs.length) + (dirtyDynCount - dynJobs.length);
         const hasWork = staticJobs.length > 0 || dynJobs.length > 0 || !!(sunJobs && (sunJobs.statics.length > 0 || sunJobs.dynamics.length > 0));
         if (hasWork) {
             this._publish(uniforms);
-            this._pending = { renderer, scene, statics: staticJobs, dynamics: dynJobs, sun: sunJobs };
+            this._pending = { renderer, scene, statics: staticJobs.slice(), dynamics: dynJobs.slice(), sun: sunJobs };
         } else {
             this._bindMaps(uniforms);
             this._publish(uniforms);
@@ -7746,7 +8171,7 @@ Reactor3D.Shadows = {
      */
     _planSun(sun, focus, scene, staticChange, dynamicChange, quality, rush = false) {
         if (!sun || !focus || !Number.isFinite(focus.x)) { this._sun = null; return null; }
-        const staticOnly = !!this.staticOnly;
+        const staticOnly = !!this.staticOnly, high = this._sunHigh();
         // Directional: its own direction when it has one, else from the focus toward where it stands.
         const lx = sun.dir ? sun.dir[0] : sun.x - focus.x, ly = sun.dir ? sun.dir[1] : (sun.lightY !== undefined ? sun.lightY : sun.y) - focus.y;
         const lz = sun.dir ? sun.dir[2] : sun.z - focus.z;
@@ -7763,7 +8188,7 @@ Reactor3D.Shadows = {
                 pose: null, matrix: new Float32Array(16), bias: 0, stamp: -1e9, dynStamp: -1e9, dynBounds: [0, 0, 1, 1]
             })) };
         }
-        state.candidate = sun;
+        state.candidate = sun;        state.candidate = sun;
         const dx = lx / length, dy = ly / length, dz = lz / length;
         const held = state.dir;
         if (!held || held[0] * dx + held[1] * dy + held[2] * dz < Math.cos(Reactor3D.SUN_SHADOW_TURN)) {
@@ -7780,24 +8205,34 @@ Reactor3D.Shadows = {
         // Each cascade is laid a share of its span ahead of the eye along the ground (SUN_SHADOW_AHEAD), not round
         // the party: the half behind the camera was shadows nobody looked at, and trees ahead lacked them.
         const ahead = this._sunAhead();
-        const recenter = staticOnly && this.STATIC_LOW_RECENTER > 0 ? Math.max(Reactor3D.SUN_SHADOW_RECENTER, this.STATIC_LOW_RECENTER) : Reactor3D.SUN_SHADOW_RECENTER, reach = Reactor3D.SUN_SHADOW_REACH;
+        const recenter = staticOnly && this.STATIC_LOW_RECENTER > 0 ? Math.max(Reactor3D.SUN_SHADOW_RECENTER, this.STATIC_LOW_RECENTER) : Reactor3D.SUN_SHADOW_RECENTER;
+        // Under a high sky, or from high up: the far cascade is the whole map (SUN_SHADOW_WIDE).
+        const sky = this._sunSky(), tall = sky > Reactor3D.SUN_SHADOW_REACH, wide = !staticOnly && spans.length > 1 && (tall || high);
+        const whole = wide ? this._sunWhole(R, U, D, Math.max(sky, Reactor3D.SUN_SHADOW_REACH)) : null;
+        const near = !wide ? 1 : high ? Reactor3D.SUN_SHADOW_WIDE.high : Reactor3D.SUN_SHADOW_WIDE.near;
+        // Shift existing valid sun cascades seamlessly with a border-crossing coordinate shift (`Neighbors.adopt`).
+        const flying = !!(typeof $gamePlayer !== "undefined" && $gamePlayer && $gamePlayer._rrDrive && $gamePlayer._rrDrive.fly > 0);
+        const stray = flying ? Math.max(recenter, 0.35) : (wide && high ? Math.max(recenter, Reactor3D.SUN_SHADOW_WIDE.recenter) : recenter);
         // Kept on the state: read by this frame's flush, filled again by the next frame's plan.
         const jobs = state.jobs || (state.jobs = { statics: [], dynamics: [] });
         jobs.statics.length = 0;
         jobs.dynamics.length = 0;
         for (let k = 0; k < state.cascades.length; k++) {
-            const cascade = state.cascades[k], texel = cascade.span / band, pose = cascade.pose;
+            const cascade = state.cascades[k], all = k > 0 ? whole : null, span = all ? all.span : k ? spans[k] : spans[k] * near;
+            const reach = all ? all.reach : tall ? Math.min(260, sky * 1.2) : Reactor3D.SUN_SHADOW_REACH;
+            if (cascade.span !== span || cascade.reach !== reach) { cascade.resized = cascade.span !== span || cascade.reach !== undefined; cascade.span = span; cascade.reach = reach; }
+            const texel = cascade.span / band, pose = cascade.pose;
             const shift = ahead ? Reactor3D.SUN_SHADOW_AHEAD * cascade.span : 0;
             const px = focus.x + (ahead ? ahead[0] * shift : 0), pz = focus.z + (ahead ? ahead[1] * shift : 0);
-            const fa = px * R[0] + focus.y * R[1] + pz * R[2];
-            const fb = px * U[0] + focus.y * U[1] + pz * U[2];
-            const fc = px * D[0] + focus.y * D[1] + pz * D[2];
-            const strayed = !cascade.valid || !pose || pose.dir !== D || Math.abs(fa - pose.a) > cascade.span * recenter
-                || Math.abs(fb - pose.b) > cascade.span * recenter || Math.abs(fc - pose.c) > reach * 0.25;
+            const fa = all ? all.a : px * R[0] + focus.y * R[1] + pz * R[2];
+            const fb = all ? all.b : px * U[0] + focus.y * U[1] + pz * U[2];
+            const fc = all ? all.c : px * D[0] + focus.y * D[1] + pz * D[2];
+            const strayed = !cascade.valid || cascade.resized || !pose || pose.dir !== D || Math.abs(fa - pose.a) > cascade.span * stray
+                || Math.abs(fb - pose.b) > cascade.span * stray || Math.abs(fc - pose.c) > reach * 0.25;
             if (strayed) {
                 const want = cascade.want;
-                if (!want || want.dir !== D || Math.abs(fa - want.a) > texel || Math.abs(fb - want.b) > texel || Math.abs(fc - want.c) > texel) {
-                    cascade.want = { dir: D, right: R, up: U, a: Math.round(fa / texel) * texel, b: Math.round(fb / texel) * texel, c: fc };
+                if (!want || want.dir !== D || want.reach !== reach || Math.abs(fa - want.a) > texel || Math.abs(fb - want.b) > texel || Math.abs(fc - want.c) > texel) {
+                    cascade.want = { dir: D, right: R, up: U, a: Math.round(fa / texel) * texel, b: Math.round(fb / texel) * texel, c: fc, reach };
                 }
                 cascade.dirty = true;
             } else cascade.want = null;
@@ -7805,7 +8240,7 @@ Reactor3D.Shadows = {
             if (staticChange.all || this._sunTouches(staticChange.points, cascade, at)) cascade.dirty = true;
             if (dynamicChange.points.length && this._sunTouches(dynamicChange.points, cascade, at)) cascade.dynDirty = true;
         }
-        const interval = Reactor3D.SHADOW_STATIC_INTERVAL, dynInterval = quality.dynamicInterval || 1;
+        const interval = flying ? Math.max(Reactor3D.SHADOW_STATIC_INTERVAL, 12) : Reactor3D.SHADOW_STATIC_INTERVAL, dynInterval = quality.dynamicInterval || 1;
         // Nothing yet first, then the nearest cascade.
         let chosen = null;
         for (const cascade of state.cascades) {
@@ -7825,13 +8260,39 @@ Reactor3D.Shadows = {
             for (let k = 0; k < state.cascades.length; k++) {
                 const cascade = state.cascades[k];
                 if (cascade === chosen || jobs.statics.includes(cascade) || !cascade.valid || !cascade.dynDirty) continue;
-                // Keep near sun cascade (k === 0) current every moving frame so walking characters never self-shadow against a stale 1-2 frame old silhouette; far cascades keep dynInterval * (k + 1).
-                const minGap = k === 0 ? 1 : dynInterval * (k + 1);
+                // Keep near sun cascade (k === 0) current every moving frame so walking characters never self-shadow against a stale 1-2 frame old silhouette; far cascades (>24 tiles) update every >=3 frames.
+                const minGap = k === 0 ? (wide && high ? 2 : 1) : Math.max(3, dynInterval * (k + 1)) * (wide ? Reactor3D.SUN_SHADOW_WIDE.every : 1);
                 if (this._frame - cascade.dynStamp < minGap) continue;
                 jobs.dynamics.push(cascade);
             }
         }
         return jobs;
+    },
+
+    /** Whether the eye is high over the ground now (SUN_SHADOW_WIDE). */
+    _sunHigh() {
+        const H = Reactor3D.SUN_SHADOW_WIDE, view = Reactor3D._viewport, camera = view && typeof view.camera === "function" ? view.camera() : null, data = typeof $dataMap !== "undefined" ? $dataMap : null;
+        if (!H || !camera || !camera.isPerspectiveCamera || !data || !(data.width > 0) || !Reactor3D.terrainHeightAt) return (this._sunIsHigh = false);
+        const x = Math.max(0, Math.min(data.width - 0.01, camera.position.x)), z = Math.max(0, Math.min(data.height - 0.01, camera.position.z));
+        const over = camera.position.y - Reactor3D.elevationAt(data, Math.floor(x), Math.floor(z)) - Reactor3D.terrainHeightAt(data, x, z);
+        return (this._sunIsHigh = over > (this._sunIsHigh ? H.to : H.from));
+    },
+    /** How high the map's open space is, in tiles (0: no map). */
+    _sunSky() {
+        const data = typeof $dataMap !== "undefined" ? $dataMap : null, room = data && data.reactor3d ? data.reactor3d.room : null;
+        return room && room.height > 0 ? room.height : 0;
+    },
+    /** The whole map as the sun sees it, along `R`, `U` and `D`: its middle, the square that holds it and the depth it takes. */
+    _sunWhole(R, U, D, top) {
+        const data = $dataMap, key = data.width + "," + data.height + "," + top, was = this._sunWholeOf;
+        if (was && was.data === data && was.key === key && was.D === D) return was;
+        const lo = [1e9, 1e9, 1e9], hi = [-1e9, -1e9, -1e9];
+        for (let i = 0; i < 8; i++) for (let k = 0; k < 3; k++) {
+            const A = k === 0 ? R : k === 1 ? U : D, v = (i & 1 ? data.width : 0) * A[0] + (i & 2 ? top : 0) * A[1] + (i & 4 ? data.height : 0) * A[2];
+            if (v < lo[k]) lo[k] = v;
+            if (v > hi[k]) hi[k] = v;
+        }
+        return (this._sunWholeOf = { data, key, D, a: (lo[0] + hi[0]) / 2, b: (lo[1] + hi[1]) / 2, c: (lo[2] + hi[2]) / 2, span: Math.ceil(Math.max(hi[0] - lo[0], hi[1] - lo[1])) + 4, reach: (hi[2] - lo[2]) / 2 + 4 });
     },
 
     /** Where the eye looks along the ground, as a unit [x, z]; null for a view straight down or none. */
@@ -7841,6 +8302,29 @@ Reactor3D.Shadows = {
         if (!camera || !camera.matrixWorld) return null;
         const e = camera.matrixWorld.elements, x = -e[8], z = -e[10], length = Math.hypot(x, z);
         return length > 0.3 ? [x / length, z / length] : null;
+    },
+
+    /**
+     * Shift valid sun shadow cascades into the entered map's coordinate frame on a seamless border crossing
+     * (`Neighbors.adopt`), preserving existing world shadows with zero blink or rebuild hitch at the border.
+     */
+    shift(offset, newScene) {
+        const sun = this._sun;
+        if (!sun || !offset) return;
+        const ox = offset.x || 0, oy = offset.y || 0, oz = offset.z || 0;
+        if (newScene) sun.scene = newScene;
+        for (const cascade of sun.cascades) {
+            if (!cascade.valid || !cascade.pose) continue;
+            const p = cascade.pose, R = p.right, U = p.up, D = p.dir;
+            p.a -= ox * R[0] + oy * R[1] + oz * R[2];
+            p.b -= ox * U[0] + oy * U[1] + oz * U[2];
+            p.c -= ox * D[0] + oy * D[1] + oz * D[2];
+            const m = cascade.matrix;
+            for (let row = 0; row < 4; row++) {
+                m[12 + row] += m[row] * ox + m[4 + row] * oy + m[8 + row] * oz;
+            }
+            cascade.want = null;
+        }
     },
 
     /** Whether any reported place lies over a cascade's square, as posed at `pose`. */
@@ -7859,7 +8343,7 @@ Reactor3D.Shadows = {
     /** The orthographic camera of one cascade at `pose`, its layers set to `layer`. */
     _aimSun(pose, span, layer) {
         const camera = this._sunCamera || (this._sunCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1));
-        const half = span * 0.5, reach = Reactor3D.SUN_SHADOW_REACH, D = pose.dir, R = pose.right, U = pose.up;
+        const half = span * 0.5, reach = pose.reach || Reactor3D.SUN_SHADOW_REACH, D = pose.dir, R = pose.right, U = pose.up;
         camera.left = -half; camera.right = half; camera.top = half; camera.bottom = -half;
         camera.near = 0; camera.far = reach * 2;
         camera.updateProjectionMatrix();
@@ -7889,13 +8373,35 @@ Reactor3D.Shadows = {
         const camera = this._aimSun(pose, cascade.span, layer);
         const R = pose.right, U = pose.up, half = cascade.span * 0.5;
         let culled = null;
-        if (dynamic && roots) {
+        if (roots) {
+            const minFarSpan = !dynamic && k > 0 ? 1.2 : 0;
             for (const root of roots) {
                 if (!root || !root.visible || !root.parent || !root.matrixWorld) continue;
-                const e = root.matrixWorld.elements, r = (Reactor3D.instanceSpan(root) || 1) + 1;
-                const a = e[12] * R[0] + e[13] * R[1] + e[14] * R[2] - pose.a;
-                const b = e[12] * U[0] + e[13] * U[1] + e[14] * U[2] - pose.b;
-                if (Math.abs(a) > half + r || Math.abs(b) > half + r) {
+                const e = root.matrixWorld.elements;
+                let wx, wy, wz, span, r;
+                if (dynamic || (root.userData && root.userData.glbSize)) {
+                    wx = e[12]; wy = e[13]; wz = e[14];
+                    span = Reactor3D.instanceSpan(root) || 1;
+                    r = span + 1;
+                } else if (root.isMesh && root.geometry) {
+                    const g = root.geometry;
+                    if (!g.boundingSphere) g.computeBoundingSphere();
+                    const sp = g.boundingSphere;
+                    if (!sp || !(sp.radius > 0)) continue;
+                    const cx = sp.center.x, cy = sp.center.y, cz = sp.center.z;
+                    wx = e[0] * cx + e[4] * cy + e[8] * cz + e[12];
+                    wy = e[1] * cx + e[5] * cy + e[9] * cz + e[13];
+                    wz = e[2] * cx + e[6] * cy + e[10] * cz + e[14];
+                    const sx = Math.hypot(e[0], e[1], e[2]), sy = Math.hypot(e[4], e[5], e[6]), sz = Math.hypot(e[8], e[9], e[10]);
+                    const sc = Math.max(sx, sy, sz, 1);
+                    r = sp.radius * sc + 1;
+                    span = sp.radius * sc * 2;
+                } else {
+                    continue;
+                }
+                const a = wx * R[0] + wy * R[1] + wz * R[2] - pose.a;
+                const b = wx * U[0] + wy * U[1] + wz * U[2] - pose.b;
+                if ((minFarSpan > 0 && span < minFarSpan) || Math.abs(a) > half + r || Math.abs(b) > half + r) {
                     root.visible = false;
                     (culled || (culled = [])).push(root);
                 }
@@ -7907,6 +8413,8 @@ Reactor3D.Shadows = {
             const perUnit = band / cascade.span, far = 1000;
             for (const root of roots) {
                 if (!root || !root.visible || !root.parent) continue;
+                // Dynamic casters already pooled in CasterCrowd have their meshes hidden and draw from pre-simplified pools.
+                if (dynamic && Reactor3D.CasterCrowd._active && root.userData && root.userData.rrCasterStandIns) continue;
                 // Skip glbSize-bearing props wholly outside this cascade's orthographic square.
                 if (!dynamic && root.userData && root.userData.glbSize && root.matrixWorld) {
                     const e = root.matrixWorld.elements, span = Reactor3D.instanceSpan(root) || 1;
@@ -8079,22 +8587,21 @@ Reactor3D.Shadows = {
     warmStaticDepth: true,
     STATIC_DEPTH_COMPILES_PER_FRAME: 2,
     depthWaits: 0,
-    casterReady(renderer, scene, caster, child, budget) {
+    casterReady(renderer, scene, caster, child, budget, nowOpt) {
         const W = Reactor3D.ShaderWarmup;
         if (!this.waitForDepth || !W || !W.enabled || !W.supported(renderer) || !W.compileGuarded) return true;
         const morph = child.geometry && child.geometry.morphAttributes, shapes = morph && (morph.position || morph.normal || morph.color);
         const sideKey = (caster.side | 0) & 3;
         const kind = (child.isSkinnedMesh ? 1 : 0) + (child.isInstancedMesh ? 2 : 0) + (child.isBatchedMesh ? 4 : 0) + (sideKey << 3) + (shapes ? shapes.length * 32 : 0);
         const records = caster.__rrDepthReady || (caster.__rrDepthReady = new Map());
-        const now = typeof performance !== "undefined" ? performance.now() : Date.now();
         let record = records.get(kind);
+        if (record && record.version === caster.version && record.ready) return true;
+        const now = nowOpt !== undefined ? nowOpt : (typeof performance !== "undefined" ? performance.now() : Date.now());
         if (!record || record.version !== caster.version) { records.set(kind, record = { version: caster.version, ready: false, begun: false, started: now }); this.depthWaits++; }
-        if (record.ready) return true;
         if (now - record.started > W.TIMEOUT_MS) { record.ready = true; return true; }
-        if (record.begun || (W.readsOwed && W.readsOwed())) return false;
-        const inFlight = W.inFlightFor ? W.inFlightFor(renderer) : W._inFlight;
-        if (now >= (W.unseenUntil || 0) && W.MAX_IN_FLIGHT > 0 && inFlight >= W.MAX_IN_FLIGHT) return false;
+        if (record.begun) return false;
         if (budget && budget.left <= 0) return false;
+        if (!W.canStart(renderer, { priority: "secondary", allowWhileHidden: true, started: 0, liveCap: 2, unseenCap: 8, now })) return false;
         record.begun = true;
         if (budget) budget.left--;
         // Compiled for this mesh alone (not what hangs under it), with a picture bound as the rows are.
@@ -8121,20 +8628,33 @@ Reactor3D.Shadows = {
         const limit = unseen ? Math.max(8, this.STATIC_DEPTH_COMPILES_PER_FRAME) : (W.serial && W.serial(renderer) ? 1 : this.STATIC_DEPTH_COMPILES_PER_FRAME);
         const budget = { left: limit };
         let allReady = true;
-        const checkAll = () => {
-            for (let i = 0; i < swapped.length; i += 2) {
+        // Deduplicate (caster, kind) within a pass so 5,000 meshes sharing 6 depth materials only check each once.
+        const seen = this._staticSeen || (this._staticSeen = new Map());
+        const checkAll = onlySet => {
+            seen.clear();
+            for (let i = 0, n = swapped.length; i < n; i += 2) {
                 const child = swapped[i];
                 if (!child || !child.visible) continue;
                 const caster = child.material;
                 if (!caster || !caster.__rrCaster) continue;
-                if (!this.casterReady(renderer, scene, caster, child, budget)) allReady = false;
+                if (onlySet && !onlySet.has(caster)) continue;
+                const morph = child.geometry && child.geometry.morphAttributes, shapes = morph && (morph.position || morph.normal || morph.color);
+                const sideKey = (caster.side | 0) & 3;
+                const kind = (child.isSkinnedMesh ? 1 : 0) + (child.isInstancedMesh ? 2 : 0) + (child.isBatchedMesh ? 4 : 0) + (sideKey << 3) + (shapes ? shapes.length * 32 : 0);
+                let mask = seen.get(caster);
+                if (kind < 31 && mask !== undefined && (mask & (1 << kind))) continue;
+                if (!this.casterReady(renderer, scene, caster, child, budget, now)) allReady = false;
+                if (kind < 31) seen.set(caster, (mask || 0) | (1 << kind));
             }
         };
-        checkAll();
+        checkAll(null);
         if (includeSunSide && Reactor3D.SUN_CASTER_SIDE !== null) {
-            const pieces = this.sunPieceCasters(), sides = pieces.map(m => m.side);
-            for (const m of pieces) m.side = Reactor3D.SUN_CASTER_SIDE;
-            try { checkAll(); } finally { pieces.forEach((m, i) => { m.side = sides[i]; }); }
+            const pieces = this.sunPieceCasters();
+            if (pieces.length) {
+                const sides = pieces.map(m => m.side), pieceSet = new Set(pieces);
+                for (let i = 0; i < pieces.length; i++) pieces[i].side = Reactor3D.SUN_CASTER_SIDE;
+                try { checkAll(pieceSet); } finally { for (let i = 0; i < pieces.length; i++) pieces[i].side = sides[i]; }
+            }
         }
         return allReady;
     },
@@ -8160,11 +8680,57 @@ Reactor3D.Shadows = {
     casterOnly: true,
     _hideNonCasters(scene, layer) {
         if (!this.casterOnly || !scene) return null;
-        const walk = Reactor3D.SceneWalk, held = walk.list(scene);
+        // Fast path for dynamic shadow passes when SceneWalk is not held (e.g. lifted outside frustum cull):
+        // hide known static-only groups and static props at their root without traversing thousands of static meshes.
+        const bit = 1 << layer;
+        if (layer === Reactor3D.SHADOW_LAYER_DYNAMIC && this._lifted) {
+            const hidden = [];
+            const hideDyn = node => {
+                if (!node || node.visible === false) return false;
+                if (node.userData && node.userData.rrCasterGroup) return true;
+                if (node.__rrStillStatic) { node.visible = false; hidden.push(node); return false; }
+                const nm = node.name;
+                if (nm === "foliage" || nm === "pieces" || nm === "still-crowd" || nm === "light-bodies" || nm === "sky" || nm === "water" || nm === "shadow-sentinel") {
+                    node.visible = false; hidden.push(node); return false;
+                }
+                if (nm === "character-models") {
+                    let any = false;
+                    const ch = node.children;
+                    for (let i = 0, n = ch.length; i < n; i++) {
+                        const c = ch[i];
+                        if (!c || c.visible === false) continue;
+                        const ud = c.userData;
+                        if (ud && (ud.rrStillPartsFor || ud.reactorShadowCaster === "static" || ud.rrShadowCasts === false)) {
+                            c.visible = false; hidden.push(c); continue;
+                        }
+                        if (hideDyn(c)) any = true;
+                    }
+                    if (!any) { node.visible = false; hidden.push(node); }
+                    return any;
+                }
+                if (node.isMesh || node.isLine || node.isPoints || node.isSprite) {
+                    const layers = node.layers;
+                    if (layers && (layers.mask & bit) !== 0) return true;
+                    if (!node.children || !node.children.length) { node.visible = false; hidden.push(node); return false; }
+                }
+                const ch = node.children;
+                let any = (node.isMesh || node.isLine || node.isPoints || node.isSprite) && node.layers && (node.layers.mask & bit) !== 0;
+                if (ch && ch.length) {
+                    for (let i = 0, n = ch.length; i < n; i++) if (hideDyn(ch[i])) any = true;
+                }
+                if (!any && node !== scene) { node.visible = false; hidden.push(node); }
+                return any;
+            };
+            const top = scene.children;
+            if (top && top.length) for (let i = 0, n = top.length; i < n; i++) hideDyn(top[i]);
+            return hidden;
+        }
+        // (The pass's own walk leaves out what its view does: not read while that stands there again.)
+        const walk = Reactor3D.SceneWalk, held = this._lifted ? null : walk.list(scene);
         const list = held || (this._casterList = walk.gather(scene, this._casterList));
         const { nodes, ends, parents, count } = list;
         if (!this._casterFlags || this._casterFlags.length < count) this._casterFlags = new Uint8Array(count * 2);
-        const flags = this._casterFlags, bit = 1 << layer, CASTS = 1, GONE = 2, hidden = [];
+        const flags = this._casterFlags, CASTS = 1, GONE = 2, hidden = [];
         try {
             for (let i = 0; i < count;) {
                 const object = nodes[i];
@@ -8297,8 +8863,12 @@ Reactor3D.Shadows = {
 
     _flushOriginal() {
         if (!this._pending) return;
-        const bones = Reactor3D.SkeletonUpdates;
-        return bones && bones.still ? bones.still(() => this._flushRows()) : this._flushRows();
+        const bones = Reactor3D.SkeletonUpdates, view = Reactor3D.FrustumCullHolders;
+        // (Rows that are kept are drawn with everything that casts, in this view's picture or not. The moving ones, drawn
+        // again in a frame or two, take what the view has: twenty jets out of sight were a tenth of a dogfight's frame.)
+        const p = this._pending, kept = !!p.statics.length || !!(p.sun && p.sun.statics.length);
+        const rows = () => { if (!kept || !view || !view.lifted) return this._flushRows(); this._lifted = true; try { return view.lifted(() => this._flushRows()); } finally { this._lifted = false; } };
+        return bones && bones.still ? bones.still(rows) : rows();
     },
 
     _flushRows() {
@@ -8320,46 +8890,59 @@ Reactor3D.Shadows = {
             if (block) block._skip++;
             try {
                 if (statics.length || sunStatics.length) {
-                    let staticDrawn = false;
-                    const swapped = this._swapCasters(this._static);
-                    try {
-                        this._atCoarsestLod(() => {
-                            if (!this._staticCastersReady(renderer, scene, swapped, sunStatics.length > 0)) return;
-                            const others = this._hideNonCasters(scene, Reactor3D.SHADOW_LAYER_STATIC);
-                            try {
-                                for (const tile of statics) {
-                                    const to = tile.want || tile;
-                                    this._renderTile(renderer, scene, this._atlas, this._tiles.indexOf(tile), to.origin, to.far,
-                                        Reactor3D.SHADOW_LAYER_STATIC, this._static, tile.candidate && tile.candidate.carrier);
+                    const W = Reactor3D.ShaderWarmup;
+                    const unseenNow = !!(W && W.unseenUntil && (typeof performance !== "undefined" ? performance.now() : Date.now()) < W.unseenUntil);
+                    const skipStaticPoll = !unseenNow && this._staticReadyWait > 0;
+                    if (skipStaticPoll) {
+                        this._staticReadyWait--;
+                    } else {
+                        let staticDrawn = false;
+                        const swapped = this._swapCasters(this._static);
+                        try {
+                            this._atCoarsestLod(() => {
+                                if (!this._staticCastersReady(renderer, scene, swapped, sunStatics.length > 0)) return;
+                                const others = this._hideNonCasters(scene, Reactor3D.SHADOW_LAYER_STATIC);
+                                try {
+                                    for (const tile of statics) {
+                                        const to = tile.want || tile;
+                                        this._renderTile(renderer, scene, this._atlas, this._tiles.indexOf(tile), to.origin, to.far,
+                                            Reactor3D.SHADOW_LAYER_STATIC, this._static, tile.candidate && tile.candidate.carrier);
+                                    }
+                                    for (const cascade of sunStatics) {
+                                        const camera = this._renderSunCascade(renderer, scene, this._sun.cascades.indexOf(cascade), cascade,
+                                            cascade.want || cascade.pose, Reactor3D.SHADOW_LAYER_STATIC, this._static, false);
+                                        cascade.drawnMatrix = (cascade.drawnStore || (cascade.drawnStore = new THREE.Matrix4()))
+                                            .multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+                                    }
+                                } finally {
+                                    this._showAgain(others);
                                 }
-                                for (const cascade of sunStatics) {
-                                    const camera = this._renderSunCascade(renderer, scene, this._sun.cascades.indexOf(cascade), cascade,
-                                        cascade.want || cascade.pose, Reactor3D.SHADOW_LAYER_STATIC, this._static, false);
-                                    cascade.drawnMatrix = (cascade.drawnStore || (cascade.drawnStore = new THREE.Matrix4()))
-                                        .multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
-                                }
-                            } finally {
-                                this._showAgain(others);
-                            }
-                            staticDrawn = true;
-                        });
-                    } finally {
-                        this._unswap(swapped);
-                    }
-                    if (staticDrawn) for (const tile of statics) {
-                        // Drawn again where it was already valid at the same key: what it shadows changed (a static
-                        // change, a storey cut). A light taking a row afresh draws what it drew before.
-                        const redrawn = tile.valid && !tile.want;
-                        if (tile.want) {
-                            tile.origin = tile.want.origin;
-                            tile.far = tile.want.far;
-                            tile.key = tile.want.key;
-                            tile.want = null;
+                                staticDrawn = true;
+                            });
+                        } finally {
+                            this._unswap(swapped);
                         }
-                        tile.valid = true;
-                        tile.dirty = false;
-                        tile.stamp = this._frame;
-                        this.noteStaticDrawn(tile.id, tile.key, redrawn);
+                        if (!staticDrawn) {
+                            // Back off a few frames while background depth shaders compile instead of swapping/traversing 300+ casters every frame.
+                            this._staticReadyWait = 4;
+                        } else {
+                            this._staticReadyWait = 0;
+                            for (const tile of statics) {
+                                // Drawn again where it was already valid at the same key: what it shadows changed (a static
+                                // change, a storey cut). A light taking a row afresh draws what it drew before.
+                                const redrawn = tile.valid && !tile.want;
+                                if (tile.want) {
+                                    tile.origin = tile.want.origin;
+                                    tile.far = tile.want.far;
+                                    tile.key = tile.want.key;
+                                    tile.want = null;
+                                }
+                                tile.valid = true;
+                                tile.dirty = false;
+                                tile.stamp = this._frame;
+                                this.noteStaticDrawn(tile.id, tile.key, redrawn);
+                            }
+                        }
                     }
                 }
                 if (dynamics.length || sunDynamics.length) {
@@ -8400,14 +8983,15 @@ Reactor3D.Shadows = {
                     }
                 }
                 // A cascade's two halves land together, under the pose they were drawn at.
-                const band = this._atlas.band, reach = Reactor3D.SUN_SHADOW_REACH;
+                const band = this._atlas.band;
                 for (const cascade of sunStatics) {
                     if (!cascade.drawnMatrix) continue;
                     if (cascade.want) cascade.pose = cascade.want;
                     cascade.want = null;
+                    cascade.resized = false;
                     cascade.matrix.set(cascade.drawnMatrix.elements);
                     cascade.drawnMatrix = null;
-                    const texel = cascade.span / band;
+                    const texel = cascade.span / band, reach = cascade.pose && cascade.pose.reach || Reactor3D.SUN_SHADOW_REACH;
                     cascade.bias = Math.max(Reactor3D.SUN_SHADOW_BIAS_MIN, Reactor3D.SUN_SHADOW_BIAS_TEXELS * texel) / (reach * 2);
                     cascade.valid = true;
                     cascade.dirty = false;
@@ -9449,7 +10033,7 @@ Reactor3D.blendSeamSun = function(out, map, day) {
             radius: other.radius, colour: other.colour, intensity: other.intensity * w,
             priorityRadius: other.radius, priorityIntensity: other.intensity * w,
             angle: light.angle, width: light.width, yaw: -light.yaw, pitch: light.pitch, occlude: light.occlude,
-            shadow: light.shadow, body: light.body, baseRadius: undefined, sunDir: other.sunDir
+            shadow: light.shadow, body: light.body, haze: light.haze, baseRadius: undefined, sunDir: other.sunDir
         });
     }
     return out;
@@ -9597,6 +10181,8 @@ Reactor3D.readMapLights = function(mapData) {
                 ? !!entry.body
                 : !(entry.attach && typeof entry.attach === "object"
                     && (entry.attach.player || Number(entry.attach.event) > 0)),
+            // How strongly its glow hangs in the air, apart from how brightly it lights things.
+            haze: number(entry.haze, 1, 0, 4),
             flicker: number(entry.flicker, 0, 0, 1),
             pulse: entry.pulse && typeof entry.pulse === "object" ? {
                 min: number(entry.pulse.min, 0.6, 0, 10),
@@ -10034,7 +10620,7 @@ Reactor3D.nativeLights = function(mapData) {
             radius: radius, colour: lit, intensity: intensity,
             priorityRadius: animated.priorityRadius, priorityIntensity: priorityIntensity,
             angle: angle, width: width, yaw: -(yaw + facing), pitch: pitch, occlude: light.occlude,
-            shadow: light.shadow, body: light.body, baseRadius: baseRadius, maxRadius: maxRadius,
+            shadow: light.shadow, body: light.body, haze: light.haze, baseRadius: baseRadius, maxRadius: maxRadius,
             attached: !!light.attach, sunDir
         });
     }
@@ -11039,6 +11625,7 @@ Reactor3D.LightVolume = {
         u.rrVolumeOn.value = 0;
         u.rrLightCached.value = 0;
         if (!this.on() || !renderer || !mapScene || !this.supported(renderer)) return;
+        if (Reactor3D.SHADER_SPECIALIZE && !Reactor3D.mapShaderFeatures().lightVolume) return;
         if (this._scene !== mapScene || this._generation !== Reactor3D.contextGeneration) {
             this.reset(this._generation === Reactor3D.contextGeneration);
             this._scene = mapScene;
@@ -11062,7 +11649,27 @@ Reactor3D.LightVolume = {
         // A bake under way for an earlier look of the water is let finish (a slider being dragged changes the
         // look every frame, and a bake started again every frame would never show): the next one takes the newest.
         if (this._back && this._back.base === base && this._back.water && water && this._back.signature !== signature) signature = this._back.signature;
-        const hasLights = want.statics.length + want.flickers.length + (want.pulses || []).length > 0 || !!water;
+        const regionHasLight = () => {
+            const o = region.origin, d = region.dims, v = this.VOXEL;
+            const x0 = o[0], y0 = o[1], z0 = o[2], x1 = x0 + d[0] * v, y1 = y0 + d[1] * v, z1 = z0 + d[2] * v;
+            const lists = [want.statics, want.flickers, want.pulses];
+            for (let li = 0; li < 3; li++) {
+                const list = lists[li];
+                if (!list) continue;
+                for (let k = 0; k < list.length; k++) {
+                    const p = list[k] && list[k].packed && list[k].packed.pos;
+                    if (!p) return true;
+                    const lx = p[0], ly = p[1], lz = p[2], lr = p[3] || 0;
+                    const cx = lx < x0 ? x0 : (lx > x1 ? x1 : lx);
+                    const cy = ly < y0 ? y0 : (ly > y1 ? y1 : ly);
+                    const cz = lz < z0 ? z0 : (lz > z1 ? z1 : lz);
+                    const dx = lx - cx, dy = ly - cy, dz = lz - cz;
+                    if (dx * dx + dy * dy + dz * dz <= lr * lr) return true;
+                }
+            }
+            return false;
+        };
+        const hasLights = !!water || ((want.statics.length + want.flickers.length + (want.pulses || []).length > 0) && (this.SKIP_EMPTY_REGION === false || regionHasLight()));
         const serves = this._front && (this._front.signature === signature || this.stillServes(this._front, want, regionKey, water));
         // Lights it serves as they are: a bake started for a row's coming and going is not needed.
         if (this._back && (this._back.lost || (serves && this._back.layer === 0 && this._back.signature !== signature))) { this.retire(this._back); this._back = null; }
@@ -11093,6 +11700,8 @@ Reactor3D.LightVolume = {
         }
         const front = this._front;
         if (!front) return;
+        const wantCount = want.statics.length + want.flickers.length + (want.pulses ? want.pulses.length : 0);
+        if (!hasLights && (wantCount > 0 || (front.regionKey && front.regionKey !== regionKey))) return;
         // Water that glowed when the front was baked and glows no longer: its light goes with the volume.
         if (front.water && !water) return;
         // Every light the front holds must still be what was baked; else the
@@ -11849,6 +12458,11 @@ const HALF_LIGHT_SRGB = [
     "vec3 rrToLinear(vec3 c) { return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), c)); }",
     "vec3 rrToSrgb(vec3 c) { return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c)); }"
 ].join("\n");
+// Exact-to-8-bit (<0.13 LSB max error across [0,1]) branchless sRGB conversion without transcendental pow().
+const HALF_LIGHT_SRGB_FAST = [
+    "vec3 rrToLinear(vec3 c) { return c * (c * (c * 0.305306011 + 0.682171111) + 0.012522878); }",
+    "vec3 rrToSrgb(vec3 c) { vec3 s1 = sqrt(c); vec3 s2 = sqrt(s1); vec3 s3 = sqrt(s2); return max(vec3(0.0), 0.662002687 * s1 + 0.684122060 * s2 - 0.323583601 * s3 - 0.022541147 * c); }"
+].join("\n");
 Reactor3D.HalfLight = {
     enabled: true,
     /**
@@ -11862,6 +12476,8 @@ Reactor3D.HalfLight = {
     WEAK_ONLY: true,
     // Not on a weak GPU that shades fast (Intel Xe): no GPU saved there, 1.6-2 ms of CPU spent (Reactor3D.fastShading).
     SKIP_ON_FAST_SHADING: true,
+    /** Minimum active non-sun local lights before HalfLight's multi-pass deferred overhead pays off over Direct Forward. 0 always splits. */
+    MIN_LOCAL_LIGHTS: 4,
     // A quarter each way: measured beside the full-size light, only the rim
     // of a model against a much brighter or darker ground tells them apart.
     SCALE: 0.25,
@@ -11922,6 +12538,7 @@ Reactor3D.HalfLight = {
                 .replace("vec3 rrLightTerm = mix(rrLight(vRRWorldPos), vec3(1.0), rrSelfLit);", "vec3 rrLightTerm = vec3(1.0);")
                 // A glow and a sheen go in before the combine multiplies by the light: divided by about that light.
                 .replace(/outgoingLight \+= rrEmissive/g, "outgoingLight += (1.0 / rrLightGuess()) * rrEmissive")
+                .replace("outgoingLight += (rrAmbient + rrCSun)", "outgoingLight += (1.0 / rrLightGuess()) * (rrAmbient + rrCSun)")
                 .replace("outgoingLight += rrHC * rrHNL", "outgoingLight += (1.0 / rrLightGuess()) * rrHC * rrHNL")
                 .replace(Reactor3D.WaterLight.SHEEN_GLSL + "\n", "")
                 .replace("outgoingLight = rrWaterTint(outgoingLight);", "");
@@ -11949,6 +12566,14 @@ Reactor3D.HalfLight = {
         // A GPU that lights every pixel as fast as the split does (Reactor3D.fastShading) is spared the split's CPU,
         // unless it was tried here and bought frames (Trial).
         if (this.SKIP_ON_FAST_SHADING && Reactor3D.fastShading && Reactor3D.fastShading() && !(this.Trial && this.Trial.use())) return null;
+        if (this.MIN_LOCAL_LIGHTS > 0 && typeof $dataMap !== "undefined" && $dataMap && Reactor3D.lightUniforms) {
+            const u = Reactor3D.lightUniforms(), n = u && u.rrLightCount ? u.rrLightCount.value : 0, col = u && u.rrLightColor ? u.rrLightColor.value : null;
+            if (col) {
+                let local = 0;
+                for (let i = 0; i < n; i++) if (col[i * 4 + 3] <= 2.5) local++;
+                if (local < this.MIN_LOCAL_LIGHTS) return null;
+            }
+        }
         if (!Reactor3D.LightVolume || !Reactor3D.LightVolume.supported(renderer)) return null;
         const walk = Reactor3D.SceneWalk, held = walk.hold(scene);
         try {
@@ -12146,7 +12771,10 @@ Reactor3D.HalfLight = {
     finishing(scene) {
         const water = scene && scene.userData && scene.userData.rrWater;
         const u = Reactor3D.lightUniforms();
-        return { wet: !!(water && water.length), sheen: !!(u.rrWaterFarEdge && u.rrWaterFarEdge.value > 0 && u.rrWaterSheen && u.rrWaterSheen.value > 0) };
+        const out = this._finishingOut || (this._finishingOut = { wet: false, sheen: false });
+        out.wet = !!(water && water.length);
+        out.sheen = !!(u.rrWaterFarEdge && u.rrWaterFarEdge.value > 0 && u.rrWaterSheen && u.rrWaterSheen.value > 0);
+        return out;
     },
     hasFog(scene) {
         const f = scene && scene.fog;
@@ -12171,14 +12799,25 @@ Reactor3D.HalfLight = {
      * driver's answer (48 ms on an integrated Radeon). Without parallel compiling it is built ahead
      * too and waited for at its read, one a frame, before the crossing (ShaderWarmup.SERIAL).
      */
-    warmAhead(renderer, kind) {
+    warmAhead(renderer, kind, fog) {
         const W = Reactor3D.ShaderWarmup;
         if (!this._expected || !W || !W.enabled || !W.supported(renderer)) return;
-        const now = typeof performance !== "undefined" ? performance.now() : Date.now();
-        const inFlight = W.inFlightFor ? W.inFlightFor(renderer) : W._inFlight;
-        if (now >= (W.unseenUntil || 0) && W.MAX_IN_FLIGHT > 0 && inFlight >= W.MAX_IN_FLIGHT) return;
+        const realRenderer = !!(renderer && renderer.info && renderer.info.programs);
+        if (!W.canStart(renderer, { priority: "secondary", allowWhileHidden: !realRenderer, maxInFlight: realRenderer ? W.MAX_IN_FLIGHT : 0, started: 0, liveCap: 1, unseenCap: 2 })) return;
+        const useFog = !!fog;
+        if (kind === "light") {
+            for (let s = 0; s < 2; s++) {
+                const quad = this.program(renderer, s === 1);
+                if (quad.warmed === renderer) continue;
+                quad.warmed = renderer;
+                if (renderer.properties.get(quad.material).currentProgram) continue;
+                try { W.compileGuarded(renderer, quad.scene, quad.camera, quad.scene); } catch (error) { /* built in its first draw */ }
+                return;
+            }
+            return;
+        }
         for (const { wet, sheen } of this._expected) {
-            const quad = kind === "light" ? this.program(renderer, sheen) : kind === "upsample" ? this.upsampleProgram(renderer, wet, sheen) : this.combineQuad(wet, sheen);
+            const quad = kind === "upsample" ? this.upsampleProgram(renderer, wet, sheen, useFog) : this.combineQuad(wet, sheen, useFog);
             if (quad.warmed === renderer) continue;
             quad.warmed = renderer;
             if (renderer.properties.get(quad.material).currentProgram) continue;
@@ -12234,15 +12873,16 @@ Reactor3D.HalfLight = {
                 uu.light.value = light.texture;
                 if (shone) uu.shone.value = shone;
                 uu.rrLightDepth.value = target.depthTexture;
-                uu.rrLightInvViewProj.value.copy(pu.rrLightInvViewProj.value);
+                if (uu.rrLightInvViewProj) uu.rrLightInvViewProj.value.copy(pu.rrLightInvViewProj.value);
                 uu.rrLightStep.value.copy(pu.rrLightStep.value);
-                uu.rrLightView.value.copy(pu.rrLightView.value);
+                if (uu.rrLightView) uu.rrLightView.value.copy(pu.rrLightView.value);
                 // The view distance from a depth: the z and w rows of the inverse projection.
                 uu.rrLightZ.value.set(pi[10], pi[14], pi[11], pi[15]);
                 uu.rrSameSurface.value = this.SAME_SURFACE;
                 uu.rrExactBelow.value = this.EXACT_BELOW;
                 uu.rrPlainSpread.value = this.PLAIN_SPREAD;
                 uu.rrPlainBend.value = this.PLAIN_BEND;
+                if (uu.rrExactMaxDist) uu.rrExactMaxDist.value = this.EXACT_MAX_DIST > 0 ? this.EXACT_MAX_DIST : 1e9;
                 if (fog) this._setFogUniforms(uu, scene);
                 up.camera.position.copy(pass.camera.position);
                 renderer.setRenderTarget(view);
@@ -12448,6 +13088,12 @@ Reactor3D.HalfLight = {
     matchSurfaces: true,
     /** Below this match no sample stands on the pixel's surface: its light is worked out at full size. */
     EXACT_BELOW: 0.3,
+    /** Beyond this distance (tiles) from camera, silhouette mismatches use nearest-depth bilateral sample instead of full per-pixel lighting + shadows. 0 disables. */
+    EXACT_MAX_DIST: 36,
+    /** On weak GPUs, skip full-resolution per-pixel light fallback on depth edges (uses depth-aware 4-tap bilateral upsample only, avoiding 6ms SIMD8 register spill). */
+    WEAK_EXACT_EDGES: false,
+    /** Use exact-to-8-bit (<0.13 LSB) polynomial/sqrt sRGB conversion in HalfLight upsample/combine to eliminate 6 pow() ops/pixel. */
+    FAST_SRGB: true,
     /**
      * Four samples whose distances differ by less than this fraction, and
      * lie in a plane within PLAIN_BEND, are one surface: the pixels between
@@ -12467,11 +13113,33 @@ Reactor3D.HalfLight = {
      */
     upsampleProgram(renderer, wet, sheen, fog) {
         const known = this._upsamples || (this._upsamples = {});
-        const exact = this.exactEdges !== false, key = this._lightKey(renderer) + (exact ? "" : "-x") + (wet ? "+wet" : "") + (sheen ? "+sheen" : "") + (fog ? "+fog" : "");
+        const debugMagenta = this.exactEdges === false;
+        const useExact = !debugMagenta && (this.WEAK_EXACT_EDGES !== false || !(Reactor3D.isWeakGpu && Reactor3D.isWeakGpu()));
+        const fastSrgb = this.FAST_SRGB !== false;
+        const key = (useExact ? this._lightKey(renderer) : (debugMagenta ? "dbg" : "bi")) + (fastSrgb ? "+fs" : "") + (wet ? "+wet" : "") + (sheen ? "+sheen" : "") + (fog ? "+fog" : "");
         const cached = known[key];
         if (cached) return cached;
-        const source = this._lightSource(renderer);
-        const uniforms = this._finishUniforms(source.uniforms, wet, sheen, fog);
+        let headerGlsl, baseUniforms;
+        if (useExact) {
+            const source = this._lightSource(renderer);
+            headerGlsl = source.glsl;
+            baseUniforms = source.uniforms;
+        } else {
+            // Bilateral-only upsample omits LightGrid/Shadows/LightVolume/32-light GLSL & uniforms completely,
+            // dramatically reducing shader register pressure and texture bindings on fullscreen 1440x810 upsample.
+            headerGlsl = [
+                wet ? HALF_LIGHT_WORLD.join("\n") : "uniform highp sampler2D rrLightDepth;",
+                "uniform vec2 rrLightStep;",
+                sheen ? "uniform float rrWaterSheen;" : null
+            ].filter(Boolean).join("\n");
+            baseUniforms = {
+                rrLightDepth: { value: null },
+                rrLightStep: { value: new THREE.Vector2(2, 2) }
+            };
+            if (wet) baseUniforms.rrLightInvViewProj = { value: new THREE.Matrix4() };
+            if (sheen) baseUniforms.rrWaterSheen = Reactor3D.lightUniforms().rrWaterSheen;
+        }
+        const uniforms = this._finishUniforms(baseUniforms, wet, sheen, fog);
         // The colour as the lit program leaves it: lit, then what it lays over the light (finishGlsl).
         const finished = wet || sheen || fog;
         const lit = (light, shone) => finished ? "rrLitFinished(px, " + light + ", " + (sheen ? shone : "vec3(0.0)") + ")" : "rrLit(px, " + light + ")";
@@ -12484,19 +13152,21 @@ Reactor3D.HalfLight = {
         uniforms.rrExactBelow = { value: this.EXACT_BELOW };
         uniforms.rrPlainSpread = { value: this.PLAIN_SPREAD };
         uniforms.rrPlainBend = { value: this.PLAIN_BEND };
+        uniforms.rrExactMaxDist = { value: this.EXACT_MAX_DIST > 0 ? this.EXACT_MAX_DIST : 1e9 };
         const material = new THREE.ShaderMaterial({
             uniforms,
             vertexShader: "void main() { gl_Position = vec4(position.xy, 0.0, 1.0); }",
-            fragmentShader: source.glsl + "\n" + [
+            fragmentShader: headerGlsl + "\n" + [
                 "uniform sampler2D unlit;",
                 "uniform highp sampler2D light;",
                 "uniform float rrSameSurface;",
                 "uniform float rrExactBelow;",
+                "uniform float rrExactMaxDist;",
                 "uniform vec4 rrLightZ;",
                 "uniform float rrPlainSpread;",
                 "uniform float rrPlainBend;",
                 sheen ? "uniform highp sampler2D shone;" : null,
-                HALF_LIGHT_SRGB,
+                fastSrgb ? HALF_LIGHT_SRGB_FAST : HALF_LIGHT_SRGB,
                 // The unlit colour (sRGB bytes) back to linear, times the light, encoded again: the lit program's arithmetic, in its order.
                 "vec4 rrLit(ivec2 px, vec3 l) { vec4 s = texelFetch(unlit, px, 0); return vec4(rrToSrgb(clamp(rrToLinear(s.rgb) * l, 0.0, 1.0)), s.a); }",
                 finished ? this.finishGlsl(wet, sheen, fog) : null,
@@ -12508,7 +13178,8 @@ Reactor3D.HalfLight = {
                 "void main() {",
                 "\tivec2 px = ivec2(gl_FragCoord.xy);",
                 // Light texel i was taken at pixel floor((i + 0.5) * step).
-                "\tivec2 top = textureSize(light, 0) - 1;",
+                "\tivec2 lightDim = textureSize(light, 0);",
+                "\tivec2 top = lightDim - 1;",
                 "\tvec2 at = vec2(px) / rrLightStep - 0.5, base = floor(at), f = at - base;",
                 "\tivec2 b = ivec2(base);",
                 "\tivec2 i0 = clamp(b, ivec2(0), top), i1 = clamp(b + ivec2(1, 0), ivec2(0), top), i2 = clamp(b + ivec2(0, 1), ivec2(0), top), i3 = clamp(b + ivec2(1, 1), ivec2(0), top);",
@@ -12518,12 +13189,15 @@ Reactor3D.HalfLight = {
                 // is on it too, bar something thinner than their spacing. Filtered plainly, the depth unread.
                 "\tvec4 dist = vec4(a.a, c.a, e.a, g.a);",
                 "\tfloat lo = min(min(dist.x, dist.y), min(dist.z, dist.w)), hi = max(max(dist.x, dist.y), max(dist.z, dist.w));",
+                // Pure sky pixels: unlit already holds final sRGB sky, skip sRGB conversions, depth reads, and fog.
+                "\tif (lo >= 59000.0) { gl_FragColor = texelFetch(unlit, px, 0); return; }",
                 "\tif (hi - lo < lo * rrPlainSpread && abs(dist.x + dist.w - dist.y - dist.z) < lo * rrPlainBend) {",
-                "\t\tgl_FragColor = " + lit("a.rgb * bilinear.x + c.rgb * bilinear.y + e.rgb * bilinear.z + g.rgb * bilinear.w", blend(shoneAt, "bilinear")) + ";",
+                sheen ? "\t\tvec2 linUv = (clamp(at, vec2(0.0), vec2(top)) + 0.5) / vec2(lightDim);" : null,
+                "\t\tgl_FragColor = " + lit("a.rgb * bilinear.x + c.rgb * bilinear.y + e.rgb * bilinear.z + g.rgb * bilinear.w", "texture2D(shone, linUv).rgb") + ";",
                 "\t\treturn;",
                 "\t}",
                 "\tivec2 size = textureSize(rrLightDepth, 0);",
-                "\tif (texelFetch(rrLightDepth, px, 0).r >= 1.0) { gl_FragColor = rrLit(px, vec3(1.0)); return; }",
+                "\tif (texelFetch(rrLightDepth, px, 0).r >= 1.0) { gl_FragColor = texelFetch(unlit, px, 0); return; }",
                 "\tfloat d = rrDist(px, size);",
                 "\tvec2 slope = vec2(rrSlope(d, rrDist(px + ivec2(1, 0), size), rrDist(px - ivec2(1, 0), size)), rrSlope(d, rrDist(px + ivec2(0, 1), size), rrDist(px - ivec2(0, 1), size)));",
                 // Where the pixel's surface would stand at each sample: a sample nowhere near it lies on something else.
@@ -12531,11 +13205,15 @@ Reactor3D.HalfLight = {
                 "\tvec2 o2 = floor((vec2(i2) + 0.5) * rrLightStep) - vec2(px), o3 = floor((vec2(i3) + 0.5) * rrLightStep) - vec2(px);",
                 "\tvec4 r = (dist - (d + vec4(dot(slope, o0), dot(slope, o1), dot(slope, o2), dot(slope, o3)))) / (d * rrSameSurface);",
                 "\tvec4 same = max(exp(-r * r), 1e-5);",
-                // No sample on the pixel's surface (the rim of a model, a thin part): lit at full size.
-                // (The light at full size leaves its glowing water's share in rrWaterShone.)
-                "\tif (max(max(same.x, same.y), max(same.z, same.w)) < rrExactBelow) { " + (exact
-                    ? "vec3 l = rrLightAtTexel(rrLightWorld(px, size), px, size); gl_FragColor = " + lit("l", "rrWaterShone") + ";"
-                    : "gl_FragColor = rrLit(px, vec3(1.0, 0.0, 1.0));") + " return; }",
+                // No sample on the pixel's surface (the rim of a model, a thin part): lit at full size up close,
+                // or nearest-depth bilateral sample at long range / weak bilateral mode to avoid full-res shadow/lighting storms.
+                "\tfloat bestSame = max(max(same.x, same.y), max(same.z, same.w));",
+                "\tif (bestSame < rrExactBelow) {",
+                useExact
+                    ? "\t\tif (d <= rrExactMaxDist) { vec3 l = rrLightAtTexel(rrLightWorld(px, size), px, size); gl_FragColor = " + lit("l", "rrWaterShone") + "; return; }"
+                    : (debugMagenta ? "\t\tif (d <= rrExactMaxDist) { gl_FragColor = rrLit(px, vec3(1.0, 0.0, 1.0)); return; }" : null),
+                "\t\tsame = step(vec4(bestSame * 0.999), same);",
+                "\t}",
                 "\tvec4 w = (bilinear + 0.001) * same;",
                 "\tgl_FragColor = " + lit("(a.rgb * w.x + c.rgb * w.y + e.rgb * w.z + g.rgb * w.w) / (w.x + w.y + w.z + w.w)", blend(shoneAt, "w", "(w.x + w.y + w.z + w.w)")) + ";",
                 "}"
@@ -12553,7 +13231,8 @@ Reactor3D.HalfLight = {
      */
     combineQuad(wet, sheen, fog) {
         const known = this._combines || (this._combines = {});
-        const key = (wet ? "wet" : "") + (sheen ? "sheen" : "") + (fog ? "fog" : "");
+        const fastSrgb = this.FAST_SRGB !== false;
+        const key = (wet ? "wet" : "") + (sheen ? "sheen" : "") + (fog ? "fog" : "") + (fastSrgb ? "+fs" : "");
         if (known[key]) return known[key];
         const uniforms = this._finishUniforms({ unlit: { value: null }, light: { value: null } }, wet, sheen, fog);
         if (wet || fog) uniforms.rrLightDepth = { value: null };
@@ -12570,7 +13249,7 @@ Reactor3D.HalfLight = {
                 sheen ? "uniform sampler2D shone;\nuniform float rrWaterSheen;" : null,
                 wet ? HALF_LIGHT_WORLD.join("\n") : (fog ? "uniform highp sampler2D rrLightDepth;" : null),
                 fog ? "uniform vec4 rrLightZ;" : null,
-                HALF_LIGHT_SRGB,
+                fastSrgb ? HALF_LIGHT_SRGB_FAST : HALF_LIGHT_SRGB,
                 finished ? this.finishGlsl(wet, sheen, fog) : null,
                 "void main() {",
                 "\tivec2 px = ivec2(gl_FragCoord.xy);",

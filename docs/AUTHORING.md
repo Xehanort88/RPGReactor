@@ -35,12 +35,17 @@ Shape terrain with the **Terrain** brushes in the Build bar:
 - **Radius** goes up to 32 and **Strength** up to 2.
 - **Dunes** raises wind-shaped ridges (**Wind direction**, **Ridge spacing**, **Height**).
 - **Rock** lays rock pieces (see [Laying pieces](#laying-pieces)).
+- **Tunnel** makes caves: see below.
 
 Keep slopes under 0.75 tile per tile wherever characters must walk.
 
 **Steep ground.** On a shaped map the floor material is laid from the sides where the ground leans, so slopes do not streak, and past a set angle it turns to rock. Set this in **Build bar › Terrain › Ground › Whole map › Steep Ground**: the material (or **None**, which turns off the other two), **Tint** and **Starts At** (the angle). Match the tint to your rock pieces so terrain cliffs and rocks blend.
 
-**Room and sky.** The room around the map (its height and its floor, wall and ceiling pictures from `img/parallaxes`) and the drifting sky over it are set in **Build bar › Terrain › Room and Sky**.
+**Room and sky.** The room around the map (its height and its floor, wall and ceiling pictures from `img/parallaxes`) and the drifting sky over it are set in **Build bar › Terrain › Room and Sky**. Under **Movement** the sky either **Turns around the map** or **Streams past**: for a ship or a train under way it runs from ahead to behind, out of the windows on both sides. **Heading** is where the map travels (0° the top of the map, 90° the right side) and **Speed** how fast.
+
+**Lamps.** The Light tool places light alone. For a lamp that is seen, press **Build a light fitting** there (or open **Prop Builder › Tools & Gear › Light Fittings**), choose one, and **Export Model To Project**. Then place it from **Build bar › Objects › Library**: ceiling lamps hang themselves under the ceiling over the spot pointed at, wall lamps sit flat on the wall. **Hang from the ceiling** and **Hang on walls** do the same for any other model.
+
+**Tunnels.** On an empty map, **Build bar › Terrain › Tunnel › Fill the map with rock**, then dig: **Free dig** (drag the way it goes), **Straight**, **Curve** (click points, **Enter** digs) or **Room** (one click). **Slope** under 0 goes down; **Twists** makes a straight or curved tunnel wander. A tunnel that starts in another, or crosses it at about the same height, joins it. One that crosses well above or below passes over or under, with a bridge of rock between: leave about half a tile of rock between the lower roof and the upper floor. **Adjust** picks a tunnel to bend by dragging, to raise or lower, or to change or fill in from the panel. The floor is the map's ground: paint it or shape it like any other. From above, the view is open and dark cells are solid rock.
 
 ### Ground types
 
@@ -131,7 +136,7 @@ The **Size** card sets the height of a wall, glass, pillar, doorway, window or f
 
 **Rocks.** Cliffs are rocks side by side and stacked. A drag lays a row and a **Ctrl**-drag fills an area; each rock varies a little unless **Vary each rock** is off. All rocks on a map melt into one craggy mass with nearly flat tops.
 
-**Shapes** (box, cylinder, dome, arch and others) turn with **Direction** and step **Bigger** or **Smaller** (**]** and **[**). A placed shape's **Handles** card shows all its handles, or only arrows, rings or size cubes.
+**Shapes** (box, cylinder, dome, arch and others) turn with **Direction** and step **Bigger** or **Smaller** (**]** and **[**). `arch` and `tunnel` also take a **Style** (`round` default semicircle, `angular` chamfered futuristic bulkhead, `pointed` Gothic arch, or `flat` rectangular portal). For round or elliptical rooms with curved walls, lay thin `cylinder` slabs for floors and ceilings instead of square `floor` tiles so corners never poke past curved hulls. A placed shape's **Handles** card shows all its handles, or only arrows, rings or size cubes.
 
 ### Selecting, moving and erasing
 
@@ -141,7 +146,7 @@ The **Size** card sets the height of a wall, glass, pillar, doorway, window or f
 - **Tint**, under the material, colors one piece, a part or a selection.
 - Changing the height of a selected building lifts each storey's floors, the storeys above and the roof.
 
-The bar warns when a stair's foot is laid against a wall.
+The bar warns when a stair's foot is laid against a wall. For curved or spiral staircases (from sweeping 45°–180° curved grand stairs up to 720° multi-turn tower spirals), pick **Spiral Stairs** in the Shape picker (or click **Curved / Spiral Stairs…** in the Stair panel) to set `style` (`pole`, `solid`, `open`), `sweep` (`15..720°`), `steps` (`3..48`), `thick` (tread width), and `turn` (`ccw` / `cw`).
 
 The map bar's **Floors** list shows the 3D view up to a floor (5 tiles each), as the game cuts away the roof over the player. It lists as many floors as the tallest piece reaches. While you build, the cut follows your level.
 
@@ -155,7 +160,7 @@ Materials named `Glass…` draw see-through. Materials named `…Glow` draw lit 
 
 ### Doors and window frames
 
-The **Door** slot hangs a door in the doorway you click; a run of doorways gets one door across it. Set **Width** (the opening it cuts) before placing it. The **Door** and **Window** cards set every field in [Door and window fields](#door-and-window-fields), including a door's **Casing** material and a window's **Frame**.
+The **Door** slot hangs a door in the doorway you click; a run of doorways gets one door across it. Set **Width** (the opening it cuts) before placing it. The **Door** and **Window** cards set every field in [Door and window fields](#door-and-window-fields), including a door's **Casing** material and a window's **Frame** (`cottage`, `two`, `arched`, `plain`, `beveled`, `round`, `oval`, `triangle`, or `pointed`, with optional built-in tinted **Glass pane**). For freeform, scalable, or curved windows at any angle or tilt (such as curved spaceship hull viewports, beveled hallway clerestories, round portholes, oval windows, or triangular gables), place the **Viewport** shape (`style`: `beveled`, `curved`, `round`, `oval`, `triangle`, `arched`, `pointed`, or `rect`, with `sweep`, `thick`, `mullions`, and optional tinted `glass`).
 
 How doors behave:
 
@@ -188,6 +193,8 @@ A window can wear a frame with small panes, a sash bar or an arched head, plus s
 - Gable roofs (45°) and slanted roofs can be walked; steeper ones cannot. Mantle onto an eave by pressing Jump a step or two before it. A one-storey eave is reachable from level ground; a two-storey one needs a `ladder` (one piece per level, turned to the wall) or something to climb from.
 - Party members walk off an edge when the fall is no deeper than the safe fall (6 tiles by default). Deeper drops, and ground cliffs taller than the height climbed by walking, take a Jump.
 - An event with `<climb>` in its note hops or mantles ledges on its route.
+- In third person the player zooms with the mouse wheel, or + and -. The distance set for the map is the middle of the range; a distance set by the 3D Camera command is zoomed too. **Database › Controls › Players can zoom the third person view** turns it off.
+- A transfer onto a low platform lands on top of it: the lowest floor with three tiles of room is taken.
 - In third person the camera rides over the roof the player is on, never inside it. Events more than three tiles below the player are not shown through the floor under them. In first person nobody is shown through a wall.
 
 The map bar's **Passage** tick marks every side of every reachable place in the 3D view and labels the tile under the pointer (**Walk**, **Hop**, **Mantle**, **Climb ladder**, **Drop** or **Blocked**, with the height and the reason for a block). Scripts can ask the same with `ReactorPhysics.edge(mapData, x, y, d, height)`, which returns `walk`, `ladder`, `hop`, `mantle`, `climb` (a battler up a wall), `drop`, or `blocked` with a reason.
@@ -291,7 +298,7 @@ The 3D map view shows the other side through the opening, as the game does: the 
 
 Each card also has:
 
-- **Bottom at (tiles)** (**Height** for a floor or ceiling): **Automatic** is the ground of the tile; a ceiling's is the room's height. Type a number to raise a wall opening off the floor.
+- **Bottom at (tiles)** (**Height** for a floor or ceiling): **Automatic** is the ground of the tile (a wide wall opening's, the lowest along it); a ceiling's is the room's height. Type a number to raise a wall opening off the floor.
 - **Width (tiles)** and **Tall (tiles)** (**Length** for a floor or ceiling). A wall opening is 3.5 tiles tall by default, room for a character.
 - **Shape**: **Round**, **Square** or **Triangle**.
 - **Glow**: the colour of the opening's surface and sparks.
@@ -334,6 +341,38 @@ The map's ambient light sets the time of day, and a sun follows it. Use the **Li
 
 A sun is directional: its position and radius set how far its light reaches, and its yaw and pitch aim it like a spotlight (yaw 0 shines south; pitch −40 shines down at 40 degrees). A level sun (pitch 0, as the Sun preset makes it) stands 50 degrees up, and at yaw 0 it shines mostly east, so shadows fall to the side in views facing north or south. The brightest sun casts shadows around the player; shade also loses part of the ambient, so it reads clearly but never goes black.
 
+## Screen filter
+
+**Screen Layers › Screen Filter** lays one look over the map's whole picture while the game is played: CRT TV, CCTV camera, VHS tape, Old film, Night vision, Black and white, Sepia, Glitch or Pixelated. It works on 2D and 3D maps alike. **Strength** runs from a hint of the look to all of it, **Show REC, camera number and clock** writes a security camera's text on the picture (the number is the map's own and the clock is the computer's), and **Shown** lets you gate the filter behind a Switch and/or Variable condition.
+
+Pictures and the timer are under the filter. Windows, messages and menus are not. While **Screen Layers** is open, the editor's 2D and 3D map views preview the filter live (use the eye button on **Screen Filter** to toggle the preview). A battle on its own screen is drawn without it, and a battle fought on the map keeps it.
+
+## Fireflies and smoke
+
+**Tools > Particles** (also a slot of the Build bar's Objects group) puts fireflies and smoke on a 3D map. Turn on the 3D view, pick **Fireflies** or **Smoke**, then click the map. A click on a roof or a model places it there, so smoke can stand on a chimney.
+
+- Every emitter wears a ring while the tool is open. Click a ring to select it, drag it to move it, press Delete to remove it. Hold Shift while placing to place several.
+- **Amount**, **Size**, **Spread**, **Rise**, **Speed**, **Opacity**, **Color** and **Height** change it while it plays. Untick **On** to keep it without showing it.
+- Fireflies glow in the dark by themselves. Smoke is lit by the map's ambient light, its sun and nearby point lights.
+
+Particles are drawn on 3D maps only, and are kept in the map's `MapNNN.r3d.json` file.
+
+## Animation layers
+
+**Show Animation** has a **Layer**, which says what the animation covers:
+
+| Choice | Where it plays |
+|---|---|
+| **Automatic** | Where the note tag of its event says. Without one: over everything on a flat map, just in front of its target on a 3D map. |
+| **Over everything (layer 8)** | Nothing on the map covers it. |
+| **Over characters, under overhead tiles (layer 3.5)** | Treetops, roofs and other overhead tiles cover it. |
+| **On the floor, under characters (layer 2)** | Characters stand on top of it. |
+| **Another layer number** | 0 is the ground, 3 the characters, 4 the overhead tiles, 8 over everything. |
+
+A layer chosen in the command wins over the note tag. The tag, `<animation z: 2>` or `<animation over>` in an event's Note, covers every animation played on that event.
+
+On a 3D map, an Effekseer animation between layers 0 and 3 lies on the ground, and characters that are 3D models stand on it too. Sheet, HDR and full-screen animations still show over them.
+
 ## Trigger range
 
 **Action Button**, **Player Touch** and **Event Touch** have a **Range (tiles)** under the trigger. At 0, they work as in RPG Maker. Above 0:
@@ -341,6 +380,12 @@ A sun is directional: its position and radius set how far its light reaches, and
 - **Action Button** starts when the player presses the button within range, facing the event.
 
 A touch page with a range starts once, and again only after the player has gone out of range and come back. If another event is running, it starts as soon as that one ends, if the player is still near. A page that turns a self switch on, and so shows another such page, doesn't start the new page until the player leaves and returns.
+
+## Sitting on furniture
+
+Any model can be a seat. In **Database › 3D Models** choose it, open **Rig** and pick **Furniture seat**. Drag the Seat point to the cushion, add hands and feet if they should rest somewhere, and click **Save seat**. **+** adds another seat, for a bench or a sofa.
+
+On the map, the player faces a free seat and presses the action button to sit, and moves to stand up. To have a person already seated, put the event on a tile beside the chair and tick **Sits down** in the event page's Options.
 
 ## Event size
 
@@ -395,6 +440,10 @@ The vehicle shows in both editor views without an event: an orange marker coveri
 
 Vehicles work on 2D and 3D maps; give a vehicle a character sprite for 2D.
 
+**Crash damage.** Under **Movement**, **Damaged above** is the speed (tiles a second) a hit has to be over to hurt the vehicle, and **Damage at top speed** the share of its HP that a hit at its top speed takes; slower hits take less. Another vehicle that is hit is hurt by its own two numbers. 0% is never hurt. A ground vehicle whose HP runs out blows up, is left as a wreck, and the party is put out beside it; Recover All mends it. Glancing off a wall does no damage, and a vehicle with no class has no HP to lose.
+
+**Riding together.** In a car, as many party members as it has Seats ride with the leader; only the rest take a vehicle of their own nearby. Those past the last seat placed on the model ride unseen.
+
 **Several of one vehicle.** **+ Add Another** under Starting Position adds a copy with its own start and facing; **Delete** removes a row (deleting the first row moves the next row's vehicle up; with no other row the vehicle is left unplaced). Each copy is its own vehicle in the game (place, condition, equipment), named in commands as "Motorcycle 2".
 
 **Where the rider sits.** In **Database › 3D Models**, choose **Vehicle rider** in the **Rig** tool. The model shows see-through. Click a dot (Seat, Left and Right grip, Left and Right footrest) and drag its arrows, or type its **X**, **Y** and **Z**; **Mirror sides** moves the other side's dot with it. **+** adds a passenger seat and the seat list switches between seats; followers sit in the passenger seats in party order, and those past the last seat ride unseen. Click **Save rider**. Without seats a rider is seated by the model's shape and kind.
@@ -420,6 +469,26 @@ The mouse moves an aim cursor on screen and the craft turns toward it: the furth
 
 **Ceiling** is the highest it flies over the ground, **Climb** how fast Space and Ctrl raise and lower it, **Pitch rate** and **Roll rate** how fast it turns in flight, and **Invert pitch** turns the right stick round. The shuttle kind flies freely by default; the airship keeps its height. In a web build, prefer **C**: browsers close the tab on Ctrl+W.
 
+**Airplanes.** The **Airplane** type (or any flying vehicle with **Needs speed to fly** ticked) does not hover. Its **Steering** is on the keys, and the mouse only aims its guns:
+
+| | Keyboard | Controller |
+| --- | --- | --- |
+| Nose down, nose up (**Invert pitch** swaps them) | **W**, **S** | Left stick |
+| Bank into a turn | **A**, **D** | Left stick |
+| Throttle up, throttle down | **Shift**, **Ctrl** | RB, LB |
+| Aim the guns | Mouse | Right stick |
+| Eject | **Escape**, twice | The cancel button, twice |
+
+Set **Steering** to **Mouse** for the keys of the other flying vehicles. Any flying type can use either.
+
+- **Taking off:** it rolls on its wheels, where **W** is the throttle and **S** the brake. Pull back on **S** once it passes its **Takeoff speed**. Leave it room: the sample jets need about 40 tiles of runway.
+- **Stalling:** a steep climb and hard turns cost speed. Under its **Stall speed** the wings no longer carry it: a warning sounds, the Flight HUD's speed turns red, the nose drops and it falls until a dive gives it its speed back.
+- **Landing:** come in level and gently, a little above the stall speed, then hold **S** to brake. **Escape** gets out once it stands still. A hard or steep touch damages it by how fast it hit.
+- **Crashing:** what it flies into in the air destroys it, however slow it was, and so does a hard enough crash on the ground. **A deadly crash kills** says who dies: the pilot (the rest of the party goes on from where it was boarded, or the game is over when nobody is left) or the whole party. The craft is back, whole, when the map is entered again.
+- **Ejecting:** with **Ejection seat** ticked, pressing **Escape** twice in the air throws the pilot out under a parachute, steered with the walking keys. The empty craft flies on and crashes. In a battle in the air, that battle is lost. A craft shot down can still be left, with one press, before it blows up.
+- **Buildings:** the pilots of other airplanes fly round what is built higher than they fly, or over it where its roof is near.
+- **Landing gear:** a model with the animations `Gear up` and `Gear down` folds and lowers it by itself.
+
 **Space and open sky.** A map marked as space (`"space": true` in its 3D settings) has no gravity, no ground to meet and no ceiling. A map with no ground (`"noGround": true`) keeps gravity but has nothing to land on: a sky between a landscape and space. Nobody gets off on either. Between two maps set over each other in **Beyond the Border › Above and Below**, a level marked as open sky (`"sky": true`) has nothing between them: the other map is drawn whole, and the craft flies into it without a fade. On a map with no ground a placed model's **Lift** can go below 0, so a planet can hang under an orbit; seen from a map below, models under the floor of the map above are not drawn.
 
 In the sample project, fly the Shuttle up from Open Road: Lake: through **Sky**, a map of clouds, and on into **Orbit**, over a planet among asteroids, where the Raider waits. Flying back down brings it home. The planet, asteroids and clouds are props from the Prop Builder's **Space** section.
@@ -430,15 +499,24 @@ When an enemy craft takes off, a battle on the map begins, fought in the air as 
 
 - **Weapons:** equip them on the vehicle in **Database › Vehicles** like any equipment. A weapon's **Action and First Person Battles** card sets its fire rate, spread, magazine, reload and projectile (bolts, bullets, arrows or rockets, each its own speed), its **Range** how far its shots reach, and its attack **Animation** the sound of each shot.
 - **Hardpoints:** where each weapon is mounted and fires from. In **Database › 3D Models › Rig › Vehicle rider**, switch to **Hardpoints**, add one with **+**, move it with the arrows and choose its **Slot**: the equipment slot of the vehicle's class whose weapon goes there. The weapon's 3D model is drawn at its hardpoint. Without hardpoints, the vehicle's weapons fire from either side of the nose. Vehicles from the Prop Builder come with their hardpoints.
-- **Enemy craft:** place a flying vehicle as an event and set its **In battle** row to **Enemy**, choosing the enemy that pilots it. It takes off when the player flies within 120 tiles and dogfights. Its HP, EXP, gold and drops are its pilot's.
+- **Enemy craft:** place a flying vehicle as an event and set its **In battle** row to **Enemy**, choosing the enemy that pilots it. It takes off when the player flies within 120 tiles and dogfights. Its HP, EXP, gold and drops are its pilot's. On a map whose battles only an event starts, it waits for that event.
+- **Wingmen:** set the row to **Ally** instead. It takes off when a battle in the air begins and fights for the player. Every pilot picks its own target, and shots pass through their own side. **Change Unit Side** swaps sides in play, so one airfield can serve either team.
 
 The sample project's Shuttle and Raider use the **Shuttle** class (two weapon slots and an engine) and carry **Railgun Cannons**; the Raider waits in Orbit.
+
+**Ironwing Airfield** is reached by the tunnel at the south end of Open Road: Forest. Climb into the lead jet of either hangar for a match of ten against ten; the event commands of the two lead jets run it. The jets, the MRAPs and the tanks were made in the Assembly Builder.
 
 **An event as a vehicle.** In the Event Editor's top band, **Vehicle** makes the event a vehicle of the Vehicles page (**None** removes it) and **Heading** sets its facing. A page with no picture wears the vehicle's own. OK boards it; an event with commands of its own is boarded by **Get On Reactor Vehicle**, so its commands still run. A Starting Position and a vehicle event are the two ways to put a vehicle on a map; use one, not both, for one vehicle.
 
 **Boat, Ship and Airship.** The Vehicles page also edits RPG Maker's originals. They keep native movement and commands, can take a model, class, equipment, traits and skills, and keep their starting positions in **Database › System 1**.
 
 **Cancel** in the Database restores vehicle records and class trait edits together.
+
+### A vehicle's interface
+
+**Interface**, under **General** in Database › Vehicles, picks what is drawn over the map while the vehicle is ridden: the system's flight HUD, none, or an interface from Database › User Interfaces (Flight or Overlay). Its stock layouts include **Motorcycle HUD**, **Tank Combat HUD** and **Car Dashboard HUD** to start from.
+
+Text there can use `{vehicle.name}`, `{vehicle.speed}`, `{vehicle.topSpeed}`, `{vehicle.throttle}`, `{vehicle.hp}`, `{vehicle.maxHp}`, `{vehicle.altitude}`, `{vehicle.compass}`, `{vehicle.riders}` and `{vehicle.seats}`. Gauges can show the vehicle's HP, MP, TP, speed, throttle or altitude.
 
 ### Riding and travel
 
@@ -525,6 +603,7 @@ A class without `rrEquipSlots` has one slot per type, with Dual Wield turning th
 | Part | File | Editor |
 | --- | --- | --- |
 | 3D switch | `<3d>` in the map note | Map Properties › 3D |
+| Screen filter (2D and 3D maps) | `MapNNN.json` › `screenFilter`: `{ type, strength, camera, switch, when }`; `type` is `crt`, `cctv`, `vhs`, `film`, `nightVision`, `mono`, `sepia`, `glitch` or `pixel`, `strength` 0 to 100, `camera: true` writes REC, the camera number and the clock; optional `switch` and `when: { variable, op, value }` conditions | Screen Layers › Screen Filter |
 | Terrain, elevation | `MapNNN.r3d.json` › `terrain`, `terrainWidth`, `elevation` | Build bar › Terrain (elevation: file only) |
 | Room, sky, steep ground | `MapNNN.r3d.json` › `room` | Build bar › Terrain › Room and Sky; Ground › Whole map |
 | Ground types | `MapNNN.r3d.json` › `ground.types` | Build bar › Terrain › Ground, Path |
@@ -545,6 +624,7 @@ A class without `rrEquipSlots` has one slot per type, with Dual Wield turning th
 | Vehicles | `data/ReactorVehicles.json` (optional); `traits`; `model.json` › `vehicle`, `parts`; an event's `rrVehicle` | Database › Vehicles; Event Editor › Vehicle |
 | Class equipment slots | `data/Classes.json` › `rrEquipSlots` | Database › Classes › Equipment Slots |
 | Battle settings of a record | `rrBattle` on skills, items, weapons, armors, states, actors, classes, enemies ([Battle modes](BATTLE-MODES.md#a-records-battle-settings)) | The record's **Combat** section |
+| An armor that is a parachute | `data/Armors.json` › `rrParachute: true` | Database › Armors › Parachute |
 | An armor's grapple | `data/Armors.json` › `rrGrapple`: `{ range, height, uses, cooldown, cost: "move" \| "action", moveCost }` | Database › Armors › Grapple |
 | An opening gun | `rrOpeningGun` on a weapon or armor: `{ range, fire, through, fireAnimation, throughAnimation }` (sounds as `{ name, volume, pitch, pan }`), or `<Opening Gun>` in its note; its two ends in the save (`$gameSystem._rrGunOpenings`) | Database › Weapons or Armors › Opening Gun |
 
@@ -623,7 +703,7 @@ A door hangs in a doorway (or a gap in a fence) across `width` cells (1-6), from
 
 | Field | Values |
 | --- | --- |
-| `style` | `plank` (default), `panelled`, `arched` (the wall comes down over its arched head), `double` (two leaves) or `gate` (fence high). Three cells wide or more hangs two leaves. |
+| `style` | `plank` (default), `panelled`, `arched` (the wall comes down over its arched head), `double` (two leaves), `gate` (fence high) or `sliding` (armored sci-fi sliding bulkhead leaves; two leaves at width 2 or more, using `door-futuristic-01`/`02` by default). Three cells wide or more hangs two leaves. |
 | `hinge` | `left` (default) or `right` |
 | `swing` | `away` (default: away from whoever opens it), `in` (always away from the front) or `out` (always toward it) |
 | `opens` | `auto` (default), `action` or `locked` |
@@ -756,7 +836,7 @@ A river adds a `path` and `flow`:
 "room": { "floor": "!Grass-01", "cliff": "Rock", "cliffSlope": 40, "cliffTint": "#a99f93" }
 ```
 
-`room` holds `height`; `floor`, `walls` and `ceiling` (pictures in `img/parallaxes`), with `floorTint` and `floorScale`; `sky`, drifting by `skyScrollX` and `skyScrollY` pixels a frame; and the steep ground: `cliff` (an image in `img/materials`; default `Rock` when present, `""` for off), `cliffSlope` (10-80 degrees, default 40) and `cliffTint` (multiplied in, as a rock's `tint`).
+`room` holds `height`; `floor`, `walls` and `ceiling` (pictures in `img/parallaxes`), with `floorTint` and `floorScale`; `sky`, drifting by `skyScrollX` and `skyScrollY` pixels a frame (optional `skyUnlit: true` keeps space skies at full brightness regardless of low indoor ambient light); and the steep ground: `cliff` (an image in `img/materials`; default `Rock` when present, `""` for off), `cliffSlope` (10-80 degrees, default 40) and `cliffTint` (multiplied in, as a rock's `tint`).
 
 ```json
 "ground": { "types": [ { "name": "Beach", "material": "Sand", "tint": "#e8866a", "scale": 4, "bare": true, "paint": "0x812 9x3 5" } ] }
@@ -847,6 +927,7 @@ These scripts read and write a project's files with the game's own rules. Run th
 
 | Script | What it does |
 | --- | --- |
+| `build-character.cjs --list <what>`, `--from <folder> --set <field>=<value> --out <folder>` | Lists the Character Builder's choices; makes a person, or a changed copy of one, with its `.glb`, `character.json` and `model.json` |
 | `validate-map.cjs <project> <mapId>` | Reports pieces off the map, materials with no image, models inside buildings, unreachable rooms, uneven ground under buildings, anything crossing a doorway, river courses that leave the map, run uphill or have no wet cell, and piece, triangle, model and light counts |
 | `build-structure.cjs <project> <mapId> <plan.json> <x> <y> [--check]` | Stamps a plan, levelling the ground and moving models off it, and reports which rooms are reachable from the front door |
 | `save-structure.cjs <project> <mapId> <x0> <y0> <x1> <y1> <name> [--events] [--note "text"] [--force] [--check]` | Saves a box of a map as a structure |

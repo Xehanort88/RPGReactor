@@ -39,7 +39,7 @@ test('the Objects group: the Library, Light, Screen, Select and Remove; no slot 
     const { context, props, bar } = load();
     context.reactor.mapTool = 'models';
     assert.equal(bar.group(), 'models');
-    assert.deepEqual([...bar.slots()], ['library', 'light', 'screen', 'mselect', 'mremove'], 'the Library at the far left; Lighting and Media Surfaces beside it (owner, 2026-11-22)');
+    assert.deepEqual([...bar.slots()], ['library', 'light', 'particles', 'screen', 'mselect', 'mremove'], 'the Library at the far left; Lighting, Particles and Media Surfaces beside it (owner, 2026-11-22)');
     props.chooseModel({ name: 'Actors/Fleagus', ext: 'glb' });
     assert.equal(bar.activeSlot(), 'library', 'a model in hand came from the Library');
     assert.equal(bar.label('library'), 'build.library');
@@ -71,9 +71,12 @@ test('Build\'s Select turns to Models with the model under the pointer', () => {
     assert.equal(props.tool, 'select');
     assert.equal(props.selectedId, 2);
     const view = read('editor/src/MapEditor3D.js');
-    assert.match(view, /const propHit = held \|\| water \? null : this\.propAt\(event\.clientX, event\.clientY, true\);/, 'the pick checks models by their triangles (water nearest under the pointer is left for the release, which turns to Terrain)');
+    assert.match(view, /const nearest = held \? null : this\.selectHitAt\(event\.clientX, event\.clientY\);/, 'a press takes what is nearest under the pointer');
+    assert.match(view, /const propHit = held \|\| water \? null : \(nearest\?\.kind === 'model' \? nearest\.propId : null\);/, 'a model behind a wall is not taken through it (water is left for the release, which turns to Terrain)');
+    assert.match(view, /selectHitAt\(clientX, clientY\) \{[\s\S]{0,1200}const propId = this\.propAt\(clientX, clientY, true\);/, 'models are checked by their triangles');
     assert.match(view, /if \(hitId && manager\.tool === 'erase'\) \{\s*manager\.remove\(hitId\);/, 'the hammer removes in 3D');
-    assert.match(view, /if \(point && manager\.placing\(\)\) \{/, 'the ground takes a model only while one is in hand');
+    assert.match(view, /const isPlacing = manager\.placing\(\);\s*const hitId = isPlacing \? null : this\.propAt\(event\.clientX, event\.clientY, true\);/, 'with a model in hand a click places it, on another model too');
+    assert.match(view, /\} else if \(point && isPlacing\) \{[\s\S]{0,300}manager\.place\(point\.x, point\.y\);/, 'the ground takes a model only while one is in hand');
     assert.match(read('editor/src/ModelPropsManager.js'), /if \(hit && this\.tool === 'erase'\) \{ this\.remove\(hit\.id\); return; \}/, 'and on the flat map');
 });
 

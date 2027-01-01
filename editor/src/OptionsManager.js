@@ -173,6 +173,20 @@ class OptionsManager {
         window.dispatchEvent(new CustomEvent('rr-major-grid-changed', { detail: { value: next } }));
     }
 
+    /** The touch layout: 'auto' (touch devices), 'on' or 'off'. TouchUIManager reads the same setting as it starts. */
+    getTouchUIMode() {
+        const stored = this.settings.touchUI;
+        return ['auto', 'on', 'off'].includes(stored) ? stored : 'auto';
+    }
+
+    setTouchUIMode(mode) {
+        const next = ['auto', 'on', 'off'].includes(mode) ? mode : 'auto';
+        this.settings.touchUI = next;
+        this._saveSettings();
+        window.RRTouchUI?.instance?.setMode(next);
+        return next;
+    }
+
     /** How many map edits Undo can take back: 10 to 500. */
     getUndoSteps() {
         const value = Math.round(Number(this.settings.undoSteps));
@@ -310,6 +324,29 @@ class OptionsManager {
      */
     static EDITOR_BACKEND_KEY = 'rr.editorBackend';
     static EDITOR_BACKENDS = Object.freeze(['d3d11', 'd3d11on12', 'gl', 'vulkan']);
+    static EDITOR_RENDERER_3D_KEY = 'rr.editorRenderer3d';
+    static EDITOR_RENDERERS_3D = Object.freeze(['webgpu', 'webgl']);
+    getEditorRenderer3D() {
+        let value = 'webgpu';
+        try { value = localStorage.getItem(OptionsManager.EDITOR_RENDERER_3D_KEY) || 'webgpu'; } catch (error) { value = 'webgpu'; }
+        return value === 'webgl' ? 'webgl' : 'webgpu';
+    }
+    setEditorRenderer3D(value) {
+        const next = value === 'webgl' ? 'webgl' : 'webgpu';
+        try {
+            if (next === 'webgl') localStorage.setItem(OptionsManager.EDITOR_RENDERER_3D_KEY, 'webgl');
+            else localStorage.removeItem(OptionsManager.EDITOR_RENDERER_3D_KEY);
+        } catch (error) { /* no storage */ }
+        try { if (window.reactor && typeof window.reactor.relaunchOnMachineBackend === 'function') window.reactor.relaunchOnMachineBackend(); }
+        catch (error) { /* written at the next start */ }
+        return next;
+    }
+    static graphicsCompatibilityWarning(renderer3d, backend) {
+        if (renderer3d === 'webgl') return '';
+        if (backend === 'vulkan') return 'Vulkan disables WebGPU on Windows (falls back to WebGL2). Use Auto or Direct3D 11 for WebGPU.';
+        if (backend === 'gl') return 'OpenGL disables WebGPU on Windows (falls back to WebGL2). Use Auto or Direct3D 11 for WebGPU.';
+        return '';
+    }
     /** Whether this editor can choose its backend at all: the desktop editor under Windows. */
     editorBackendOffered() {
         return typeof process !== 'undefined' && process.platform === 'win32' && typeof nw !== 'undefined';
@@ -336,11 +373,13 @@ class OptionsManager {
     _renderContent() {
         const tt = text => (window.I18n && typeof window.I18n.tText === 'function' ? window.I18n.tText(text) : text);
         const editorBackend = this.getEditorBackend();
+        const editorRenderer3d = this.getEditorRenderer3D();
         const { palette: currentPalette, mode: currentMode } = this._parseTheme(this.settings.theme);
         const animateAutotiles = this.getAnimateAutotiles();
         const databaseListLabels = this.getDatabaseListLabels();
         const majorGrid = this.getMajorGrid();
         const undoSteps = this.getUndoSteps();
+        const touchUIMode = this.getTouchUIMode();
         const t = (key) => window.I18n ? window.I18n.t(key) : key;
         const majorGridLabel = value => value === 'off' ? tt('Off') : value === 'screen' ? tt('Game screen') : tt('Every {n} tiles').replace('{n}', value);
 
@@ -372,13 +411,23 @@ class OptionsManager {
         const moonIcon = icon('<path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/>');
         const sunIcon = icon('<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>');
         const infoIcon = icon('<circle cx="12" cy="12" r="9"/><line x1="12" y1="11" x2="12" y2="16"/><line x1="12" y1="8" x2="12.01" y2="8"/>');
-        const editorBackendBlock = !this.editorBackendOffered() ? '' : `
+        const editorGraphicsWarn = this.editorBackendOffered()
+            ? OptionsManager.graphicsCompatibilityWarning(editorRenderer3d, editorBackend)
+            : '';
+        const editorBackendBlock = (!this.editorBackendOffered() ? '' : `
                             <label class="rr-opt-label" for="rr-opt-editor-backend">${tt('Graphics Backend')}</label>
                             <select id="rr-opt-editor-backend" class="rr-opt-editor-backend database-field-value">
                                 ${[['', 'Auto (best for this machine)'], ['d3d11', 'Direct3D 11'], ['d3d11on12', 'Direct3D 11 on 12'], ['gl', 'OpenGL'], ['vulkan', 'Vulkan']]
                                     .map(([value, label]) => `<option value="${value}"${value === editorBackend ? ' selected' : ''}>${tt(label)}</option>`).join('')}
                             </select>
-                            <div class="rr-opt-note">${tt('How the editor reaches the graphics card. Auto uses what the game found fastest on this machine. A change is used from the next time the editor starts.')}</div>`;
+                            <div class="rr-opt-note">${tt('How the editor reaches the graphics card. Auto uses what the game found fastest on this machine. A change is used from the next time the editor starts.')}</div>`) + `
+                            <label class="rr-opt-label" for="rr-opt-editor-renderer3d">${tt('3D Renderer')}</label>
+                            <select id="rr-opt-editor-renderer3d" class="rr-opt-editor-renderer3d database-field-value">
+                                ${[['webgpu', 'WebGPU (Default, WebGL2 fallback)'], ['webgl', 'WebGL2']]
+                                    .map(([value, label]) => `<option value="${value}"${value === editorRenderer3d ? ' selected' : ''}>${tt(label)}</option>`).join('')}
+                            </select>
+                            <div class="rr-opt-note">${tt('WebGPU renders the 3D map editor directly on modern graphics hardware with automatic WebGL2 fallback. Takes effect on the next editor restart.')}</div>${this.editorBackendOffered() ? `
+                            <div class="rr-opt-note rr-opt-graphics-warning" role="status" style="display: ${editorGraphicsWarn ? 'block' : 'none'}; padding: 6px 8px; border: 1px solid var(--color-warning-border); border-radius: 4px; background: color-mix(in srgb, var(--color-warning) 14%, transparent); color: var(--color-warning-text);">${editorGraphicsWarn ? tt(editorGraphicsWarn) : ''}</div>` : ''}`;
 
         this.modal.innerHTML = `
             <div class="rr-modal rr-options">
@@ -456,6 +505,14 @@ class OptionsManager {
                             <label class="rr-opt-label" for="rr-opt-undo-steps">${tt('Undo Steps')}</label>
                             <input id="rr-opt-undo-steps" class="rr-opt-undo-steps database-field-value" type="number" min="10" max="500" step="10" value="${undoSteps}">
                             <div class="rr-opt-note">${tt('How many map edits Undo can take back. A very large map keeps fewer, so the history stays within 64 MB.')}</div>
+
+                            <label class="rr-opt-label" for="rr-opt-touch-ui">${tt('Touch / Mobile UI')}</label>
+                            <select id="rr-opt-touch-ui" class="rr-opt-touch-ui database-field-value">
+                                <option value="auto"${touchUIMode === 'auto' ? ' selected' : ''}>${tt('Auto')}</option>
+                                <option value="on"${touchUIMode === 'on' ? ' selected' : ''}>${tt('On')}</option>
+                                <option value="off"${touchUIMode === 'off' ? ' selected' : ''}>${tt('Off')}</option>
+                            </select>
+                            <div class="rr-opt-note">${tt('Larger touch targets, slide-out sidebar drawer, and bottom quick bar for phones and tablets.')}</div>
 ${editorBackendBlock}
                         </div>
                     </section>
@@ -578,9 +635,21 @@ ${editorBackendBlock}
         if (majorGridSelect) majorGridSelect.addEventListener('change', () => this.setMajorGrid(majorGridSelect.value));
         const undoStepsInput = this.modal.querySelector('.rr-opt-undo-steps');
         if (undoStepsInput) undoStepsInput.addEventListener('change', () => { undoStepsInput.value = String(this.setUndoSteps(undoStepsInput.value)); });
+        const touchUISelect = this.modal.querySelector('.rr-opt-touch-ui');
+        if (touchUISelect) touchUISelect.addEventListener('change', () => { touchUISelect.value = this.setTouchUIMode(touchUISelect.value); });
 
+        const syncEditorGraphicsWarning = () => {
+            const warnEl = this.modal.querySelector('.rr-opt-graphics-warning');
+            if (!warnEl) return;
+            const tt = text => (window.I18n && typeof window.I18n.tText === 'function' ? window.I18n.tText(text) : text);
+            const msg = OptionsManager.graphicsCompatibilityWarning(this.getEditorRenderer3D(), this.getEditorBackend());
+            warnEl.textContent = msg ? tt(msg) : '';
+            warnEl.style.display = msg ? 'block' : 'none';
+        };
         const editorBackendSelect = this.modal.querySelector('.rr-opt-editor-backend');
-        if (editorBackendSelect) editorBackendSelect.addEventListener('change', () => { editorBackendSelect.value = this.setEditorBackend(editorBackendSelect.value); });
+        if (editorBackendSelect) editorBackendSelect.addEventListener('change', () => { editorBackendSelect.value = this.setEditorBackend(editorBackendSelect.value); syncEditorGraphicsWarning(); });
+        const editorRenderer3dSelect = this.modal.querySelector('.rr-opt-editor-renderer3d');
+        if (editorRenderer3dSelect) editorRenderer3dSelect.addEventListener('change', () => { editorRenderer3dSelect.value = this.setEditorRenderer3D(editorRenderer3dSelect.value); syncEditorGraphicsWarning(); });
 
         databaseListLabelButtons.forEach(btn => {
             btn.addEventListener('click', () => {

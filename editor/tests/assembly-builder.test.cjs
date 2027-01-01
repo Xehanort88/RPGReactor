@@ -7,6 +7,10 @@ const path = require('node:path');
 
 const root = path.join(__dirname, '..');
 const Blocks = require(path.join(root, 'src', 'forge', 'Assembly3D', 'AssemblyBlocks.js'));
+const VehicleParts = require(path.join(root, 'src', 'forge', 'Assembly3D', 'AssemblyVehicleParts.js'));
+const CityParts = require(path.join(root, 'src', 'forge', 'Assembly3D', 'AssemblyCityParts.js'));
+const CarParts = require(path.join(root, 'src', 'forge', 'Assembly3D', 'AssemblyCarParts.js'));
+const FinerParts = require(path.join(root, 'src', 'forge', 'Assembly3D', 'AssemblyFinerParts.js'));
 const Model = require(path.join(root, 'src', 'forge', 'Assembly3D', 'AssemblyModel.js'));
 const Img3D = require(path.join(root, 'src', 'forge', 'Assembly3D', 'ImageTo3D.js'));
 const Models = require(path.join(root, 'src', 'forge', 'ForgeModels.js'));
@@ -24,8 +28,8 @@ function meshVolume(mesh) {
     return vol;
 }
 
-test('all 177 modular assembly blocks build finite, indexed, positive-volume geometry across 13 categories', () => {
-    assert.ok(Blocks.BLOCKS.length >= 177, `expected >= 177 blocks, got ${Blocks.BLOCKS.length}`);
+test('every modular assembly block builds finite, indexed, positive-volume geometry across 13 categories', () => {
+    assert.ok(Blocks.BLOCKS.length >= 214, `expected >= 214 blocks, got ${Blocks.BLOCKS.length}`);
     assert.equal(Blocks.CATEGORIES.length, 13);
     const catIds = new Set(Blocks.CATEGORIES.map(c => c.id));
 
@@ -35,7 +39,7 @@ test('all 177 modular assembly blocks build finite, indexed, positive-volume geo
         const unit = Blocks.buildUnit(spec.id);
         let totalTris = 0;
         let totalVol = 0;
-        for (const slot of ['main', 'trim', 'glass', 'glow']) {
+        for (const slot of Blocks.SLOTS) {
             for (const m of unit[slot] || []) {
                 assert.ok(m.positions.length > 0 && m.positions.length % 3 === 0, `${spec.id}.${slot} positions`);
                 assert.ok(m.index.length > 0 && m.index.length % 3 === 0, `${spec.id}.${slot} index`);
@@ -51,7 +55,7 @@ test('all 177 modular assembly blocks build finite, indexed, positive-volume geo
                 totalVol += meshVolume(m);
             }
         }
-        assert.ok(totalTris >= 8 && totalTris < 6000, `${spec.id} triangle count ${totalTris}`);
+        assert.ok(totalTris >= 8 && totalTris < (CarParts.has(spec.id) ? 70000 : 20000), `${spec.id} triangle count ${totalTris}`);
         assert.ok(totalVol > 0.0005, `${spec.id} outward positive volume (${totalVol})`);
     }
 });
@@ -78,6 +82,24 @@ test('all 16 starter templates are sorted alphabetically, compile cleanly, and e
         const glb = await Model.toGlb(built, tpl.id, fakePng);
         assert.ok(glb.byteLength > 200, `${tpl.id} glb size`);
         assert.equal(String.fromCharCode(glb[0], glb[1], glb[2], glb[3]), 'glTF');
+    }
+});
+
+test('a person fits every seat of every car, and no seat stands through its glass, roof or doors', () => {
+    const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]], dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2], cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    const crosses = (o, p, [a, b, c]) => { const d = sub(p, o), e = sub(b, a), f = sub(c, a), h = cross(d, f), k = dot(e, h); if (Math.abs(k) < 1e-12) return false; const s = sub(o, a), u = dot(s, h) / k; if (u < 0 || u > 1) return false; const q = cross(s, e), v = dot(d, q) / k; if (v < 0 || u + v > 1) return false; const t = dot(f, q) / k; return t > 1e-5 && t < 1; };
+    for (const id of Object.keys(CarParts.SPECS)) {
+        const shell = [], seats = [];
+        const got = CarParts.draw(id, (slot, m, tag) => { if (!m || tag === 'column') return; if (tag === 'inside') { seats.push(m); return; } for (let t = 0; t < m.index.length; t += 3) shell.push([0, 1, 2].map(k => Array.from(m.positions.slice(m.index[t + k] * 3, m.index[t + k] * 3 + 3)))); });
+        assert.ok(got.seats.length >= 2, `${id} has seats`);
+        const boxed = shell.map(t => ({ t, lo: [0, 1, 2].map(k => Math.min(t[0][k], t[1][k], t[2][k])), hi: [0, 1, 2].map(k => Math.max(t[0][k], t[1][k], t[2][k])) })).filter(b => b.hi[1] > got.floor - 0.1);
+        const out = (o, p) => { const lo = [0, 1, 2].map(k => Math.min(o[k], p[k])), hi = [0, 1, 2].map(k => Math.max(o[k], p[k])); for (const b of boxed) if (b.hi[0] >= lo[0] && b.lo[0] <= hi[0] && b.hi[1] >= lo[1] && b.lo[1] <= hi[1] && b.hi[2] >= lo[2] && b.lo[2] <= hi[2] && crosses(o, p, b.t)) return true; return false; }, dash = CarParts.SPECS[id].dash;
+        for (const [i, balls] of got.seats.entries()) balls.forEach(([x, y, z, r], n) => {
+            if (y < got.floor + 0.2) return; // (the feet, under the dashboard)
+            const heart = [0, got.floor + 0.95, z];
+            for (const d of [[0, 0, 0], [r, 0, 0], [-r, 0, 0], [0, r, 0], [0, 0, -r]]) assert.ok(!out(heart, [x + d[0], y + d[1], z + d[2]]), `${id} seat ${i + 1}: body point ${n} is outside the cabin`);
+        });
+        for (const m of seats) for (let i = 0; i < m.positions.length; i += 63) { const p = Array.from(m.positions.slice(i, i + 3)); assert.ok(!out([0, got.floor + 0.95, Math.max(-1.2, Math.min(dash - 0.4, p[2]))], p), `${id}: a seat stands through the cabin at ${p.map(v => v.toFixed(2))}`); }
     }
 });
 
@@ -464,4 +486,79 @@ test('splitMirror viewport mode separates mirrored halves with identical triangl
     assert.equal(Math.round(split.triangles), Math.round(merged.triangles), 'splitMirror preserves exact triangle count');
     assert.ok(split.parts.some(p => p.partId === 'w1' && p.partSide === 1), 'has primary side mesh');
     assert.ok(split.parts.some(p => p.partId === 'w1' && p.partSide === -1), 'has mirrored side mesh');
+});
+
+test('AssemblyBuilder renders real PBR 3D part & template previews with persistent disk caching and clean WebGL disposal', () => {
+    const src = fs.readFileSync(path.join(root, 'src', 'forge', 'Assembly3D', 'AssemblyBuilder.js'), 'utf8');
+    assert.match(src, /_preloadThumbCache\(\)/, 'preloads disk-cached thumbnails before rendering the palette');
+    assert.match(src, /_saveThumbToDisk\(id \+ '\.png', url\)/, 'persists rendered 3D part thumbnails to disk cache');
+    assert.match(src, /_saveThumbToDisk\('tpl_' \+ tpl\.id \+ '\.png', url\)/, 'persists rendered 3D template thumbnails to disk cache');
+    assert.match(src, /AssemblyBuilder\.tplThumbs \|\| \(AssemblyBuilder\.tplThumbs = new Map\(\)\)/, 'keeps template thumbnails cached statically across opens');
+    assert.match(src, /RRAssemblyModel\.build\(rec, stage\.modelCache, \{ textureSize: 64, ground: false \}\)/, 'renders part thumbnails through RRAssemblyModel.build with real PBR materials/textures');
+    assert.match(src, /const box = new THREE\.Box3\(\)\.setFromObject\(group\);/, 'auto-frames every part thumbnail by Box3 bounds');
+    assert.match(src, /this\._stopThumbStage\(\);\s*this\._stopTplThumbStage\(\);/, 'disposes thumbnail WebGL renderers cleanly on detach without leaking contexts');
+    assert.match(src, /stage\.renderer\.forceContextLoss\?\.\(\);/, 'releases thumbnail WebGL context on completion and detach');
+});
+
+test('rootMotion: false eliminates whole-body root sway while keeping part motion bones spinning cleanly', async () => {
+    const Opt = require(path.join(root, 'src', 'utils', 'GlbOptimizer.js'));
+    const fakePng = async () => new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
+
+    // Static prop (console, locked machinery): zero clips emitted when rootMotion is false and no motion bones exist
+    const staticProp = Model.build({
+        rootMotion: false,
+        parts: [Model.newPart('box', { name: 'Console', pos: [0, 0.5, 0] })]
+    }, {}, { textureSize: 64, ground: true });
+    assert.equal(staticProp.clips.length, 0, 'static prop with rootMotion:false emits zero animation clips');
+
+    // Animated machinery (stargate): spinning child bone animates in Idle/Walk with ZERO bone-0 root sway tracks
+    const gate = Model.build({
+        rootMotion: false,
+        parts: [
+            Model.newPart('ring', { name: 'Outer Frame', pos: [0, 2, 0] }),
+            Model.newPart('ring', { name: 'Inner Dial', pos: [0, 2, 0], motion: 'spin_z', motionSpeed: 1 })
+        ]
+    }, {}, { textureSize: 64, ground: false });
+    assert.ok(gate.clips.length > 0, 'animated prop still emits clips for its motion bones');
+    for (const clip of gate.clips) {
+        assert.ok(clip.tracks.length > 0, `${clip.name} has motion bone track`);
+        assert.ok(clip.tracks.every(t => t.bone > 0), `${clip.name} never animates root bone 0`);
+    }
+    const glb = await Model.toGlb(gate, 'StaticBaseGate', fakePng);
+    const parsed = Opt.parseGlb(glb);
+    for (const anim of parsed.json.animations || []) {
+        assert.ok(anim.channels.every(ch => ch.target.node !== 0), `${anim.name} GLB has no root sway channel`);
+    }
+});
+
+test('custom texture on screen blocks fits 0..1 UVs and uses custom texture as emissiveTexture when glowing', async () => {
+    const Opt = require(path.join(root, 'src', 'utils', 'GlbOptimizer.js'));
+    const tinyPng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]).toString('base64');
+    const built = Model.build({
+        rootMotion: false,
+        parts: [
+            Model.newPart('screen', {
+                name: 'Telemetry Screen',
+                material: 'custom',
+                emissive: 1.35,
+                scale: [2.4, 1.2, 0.2],
+                customTex: { name: 'telemetry.png', mime: 'image/png', b64: tinyPng }
+            })
+        ]
+    }, {}, { textureSize: 64, ground: false });
+    const main = built.parts.find(p => p.slot === 'main');
+    assert.ok(main, 'main display mesh built');
+    assert.equal(main.emissive, '#ffffff', 'emissive uses white multiplier so custom screen colors stay true');
+    assert.equal(main.emissiveTexture, main.texture, 'custom screen texture is bound as emissiveTexture');
+    let minU = Infinity, maxU = -Infinity, minV = Infinity, maxV = -Infinity;
+    for (let i = 0; i < main.uvs.length; i += 2) {
+        minU = Math.min(minU, main.uvs[i]); maxU = Math.max(maxU, main.uvs[i]);
+        minV = Math.min(minV, main.uvs[i + 1]); maxV = Math.max(maxV, main.uvs[i + 1]);
+    }
+    assert.ok(Math.abs(minU) < 1e-4 && Math.abs(maxU - 1) < 1e-4, `screen U spans 0..1 (${minU}..${maxU})`);
+    assert.ok(Math.abs(minV) < 1e-4 && Math.abs(maxV - 1) < 1e-4, `screen V spans 0..1 (${minV}..${maxV})`);
+    const glb = await Model.toGlb(built, 'TelemetryScreen', async tex => Buffer.from(tex.b64, 'base64'));
+    const parsed = Opt.parseGlb(glb);
+    const screenMat = parsed.json.materials.find(m => m.emissiveTexture);
+    assert.ok(screenMat, 'exported GLB material binds emissiveTexture for glowing custom screen');
 });

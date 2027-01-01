@@ -560,6 +560,7 @@ class ProjectController {
         this.mediaSurfacePreviewManager?.beforeMapChange?.();
         if (typeof this.disableMap3DView === 'function') await this.disableMap3DView();
         this.modelPropsManager?.preview2D?.destroy();
+        if (typeof window !== 'undefined') window.reactor?.particlesManager?.setActive?.(false);
         this.lightingManager?.setActive(false);
         this.lightingManager?._stopTicking();
         this.lightingManager?._destroyOverlay();
@@ -2922,9 +2923,12 @@ class ProjectController {
         const physics = document.getElementById('map-physics-section');
         if (physics) physics.style.display = checkbox.checked ? '' : 'none';
 
-        // How tall the map is (Z): the room's height, the same number as Build › Terrain › Room and Sky.
+        // How tall the map is (Z) and its room shape: the same settings as Build › Terrain › Room and Sky.
+        const currentRoom = elevation && elevation.room ? elevation.room(mapData) : { height: 4 };
         const tall = document.getElementById('map-3d-room-height');
-        if (tall) tall.value = elevation && elevation.room ? elevation.room(mapData).height : 4;
+        if (tall) tall.value = currentRoom.height;
+        const shapeSel = document.getElementById('map-3d-room-shape');
+        if (shapeSel) shapeSel.value = currentRoom.shape || 'box';
         // The default camera: a mode, and blank overrides meaning "the mode's own".
         const camera = elevation && elevation.camera ? elevation.camera(mapData) : { mode: 'fixed' };
         const modeSelect = document.getElementById('map-3d-camera-select');
@@ -3000,7 +3004,10 @@ class ProjectController {
         // Its height alone is asked here (Height (Z)): a whole number of tiles in the allowed range, else what the map has.
         const typed = Number(document.getElementById('map-3d-room-height')?.value);
         const height = Number.isFinite(typed) && typed >= 1 ? Math.min(512, Math.round(typed)) : room.height;
-        const form = { height, floor: room.floor, walls: room.walls, ceiling: room.ceiling, sky: room.sky, skyScrollX: room.skyScrollX, skyScrollY: room.skyScrollY };
+        const shapeInput = document.getElementById('map-3d-room-shape')?.value;
+        const shape = shapeInput || room.shape || 'box';
+        const form = { height, shape, floor: room.floor, walls: room.walls, ceiling: room.ceiling, sky: room.sky, skyScrollX: room.skyScrollX, skyScrollY: room.skyScrollY };
+        for (const key of ['skyUnlit', 'skyMotion', 'skyHeading', 'skySpeed']) if (room[key] !== undefined) form[key] = room[key];
         // The floor's tint and scale are the room's too (the game reads them): without them OK reset both.
         if (room.floorTint !== undefined) form.floorTint = room.floorTint;
         if (room.floorScale !== undefined) form.floorScale = room.floorScale;
@@ -4438,6 +4445,11 @@ class ProjectController {
             const flips = RRTileTransforms.resize(sourceMap.rrTileFlips, newWidth, newHeight, offsetX, offsetY);
             if (flips) mapData.rrTileFlips = flips; else delete mapData.rrTileFlips;
         }
+        // So do the tiles placed off the grid (rrTileDecals, in pixels).
+        if (sourceMap.rrTileDecals) {
+            const decals = RRSubgridTiles.resize(sourceMap.rrTileDecals, newWidth, newHeight, offsetX, offsetY, this.tilemapManager?.TILE_SIZE);
+            if (decals.length) mapData.rrTileDecals = decals; else delete mapData.rrTileDecals;
+        }
         const resized = this.resizeMapEvents(sourceMap.events, newWidth, newHeight, offsetX, offsetY);
         mapData.events = resized.events;
         // The 3D sidecar (heights, terrain, pieces, props, lights, screens, ponds) moves with the tiles.
@@ -4574,7 +4586,7 @@ class ProjectController {
 
     /** The map's fields a resize rewrites: its size and what is laid out by it. Everything else is a property. */
     static get MAP_RESIZE_FIELDS() {
-        return ['id', 'width', 'height', 'data', 'events', 'rrTileFlips', 'rrStructures2D', 'rrImageLayers', 'rrPassage', 'rrTileFlags', 'reactor3d'];
+        return ['id', 'width', 'height', 'data', 'events', 'rrTileFlips', 'rrTileDecals', 'rrStructures2D', 'rrImageLayers', 'rrPassage', 'rrTileFlags', 'reactor3d'];
     }
 
     async _openResizeStep(entry, direction, history, target, opposite) {
@@ -4635,13 +4647,15 @@ class ProjectController {
         const { offsetX, offsetY } = this.computeResizeOffset(oldWidth, oldHeight, newWidth, newHeight, anchor);
         const tilesLost = this.countTilesOutsideResize(
             map?.data, oldWidth, oldHeight, newWidth, newHeight, offsetX, offsetY);
+        const decalsLost = map?.rrTileDecals ? RRSubgridTiles.read(map).length - RRSubgridTiles.resize(
+            map.rrTileDecals, newWidth, newHeight, offsetX, offsetY, this.tilemapManager?.TILE_SIZE).length : 0;
         const { lost: eventsLost } = this.resizeMapEvents(map?.events, newWidth, newHeight, offsetX, offsetY);
         return {
             offsetX,
             offsetY,
             shifts: offsetX !== 0 || offsetY !== 0,
             resized: oldWidth !== newWidth || oldHeight !== newHeight,
-            tilesLost,
+            tilesLost: tilesLost + decalsLost,
             eventsLost,
             startsOutside: this.startsLeftOutside(map?.id, newWidth, newHeight, offsetX, offsetY)
         };

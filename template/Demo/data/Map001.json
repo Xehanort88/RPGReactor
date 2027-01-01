@@ -436,7 +436,87 @@
       "x": 37,
       "y": 7
     },
-    null,
+    {
+      "id": 4,
+      "name": "EV004",
+      "note": "",
+      "pages": [
+        {
+          "conditions": {
+            "actorId": 1,
+            "actorValid": false,
+            "itemId": 1,
+            "itemValid": false,
+            "selfSwitchCh": "A",
+            "selfSwitchValid": false,
+            "switch1Id": 1,
+            "switch1Valid": false,
+            "switch2Id": 1,
+            "switch2Valid": false,
+            "variableId": 1,
+            "variableValid": false,
+            "variableValue": 0
+          },
+          "directionFix": false,
+          "image": {
+            "tileId": 0,
+            "characterName": "",
+            "direction": 2,
+            "pattern": 0,
+            "characterIndex": 0
+          },
+          "moveFrequency": 3,
+          "moveRoute": {
+            "list": [
+              {
+                "code": 0,
+                "indent": null,
+                "parameters": []
+              }
+            ],
+            "repeat": true,
+            "skippable": false,
+            "wait": false
+          },
+          "moveSpeed": 3,
+          "moveType": 0,
+          "priorityType": 1,
+          "stepAnime": false,
+          "through": false,
+          "trigger": 1,
+          "walkAnime": true,
+          "list": [
+            {
+              "code": 357,
+              "indent": 0,
+              "parameters": [
+                "RR_Arcade",
+                "PlayGame",
+                "Play Game",
+                {
+                  "game": "tetris"
+                }
+              ]
+            },
+            {
+              "code": 657,
+              "indent": 0,
+              "parameters": [
+                "game = tetris"
+              ]
+            },
+            {
+              "code": 0,
+              "indent": 0,
+              "parameters": []
+            }
+          ],
+          "rrTouchRange": 3
+        }
+      ],
+      "x": 24,
+      "y": 21
+    },
     null,
     null,
     null,
@@ -487,18 +567,6 @@
           },
           "list": [
             {
-              "code": 201,
-              "indent": 0,
-              "parameters": [
-                0,
-                5,
-                25,
-                2,
-                2,
-                0
-              ]
-            },
-            {
               "code": 132,
               "indent": 0,
               "parameters": [
@@ -508,6 +576,18 @@
                   "pitch": 100,
                   "pan": 0
                 }
+              ]
+            },
+            {
+              "code": 201,
+              "indent": 0,
+              "parameters": [
+                0,
+                5,
+                25,
+                2,
+                2,
+                0
               ]
             },
             {
@@ -1094,5 +1174,46 @@
       "x": 24,
       "y": 45
     }
-  ]
+  ],
+  "_rrOpeningsOf": {
+    "raw": [
+      {
+        "id": "o1",
+        "x": 45,
+        "y": 0,
+        "side": "north",
+        "w": 3,
+        "h": 5,
+        "color": "#ffffff",
+        "shape": "square",
+        "plain": true,
+        "to": {
+          "x": 0,
+          "y": 7,
+          "side": "west",
+          "map": 2
+        }
+      }
+    ],
+    "length": 1,
+    "list": [
+      {
+        "id": "o1",
+        "x": 45,
+        "y": 0,
+        "side": "north",
+        "w": 3,
+        "h": 5,
+        "color": "#ffffff",
+        "shape": "square",
+        "plain": true,
+        "to": {
+          "x": 0,
+          "y": 7,
+          "side": "west",
+          "map": 2
+        }
+      }
+    ]
+  }
 }

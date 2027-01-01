@@ -127,6 +127,18 @@
             plugins: ['VisuMZ_1_SkillsStatesCore', 'YEP_SkillCore']
         },
         {
+            id: 'subgridTiles', tier: 'basic', flag: 'rrFeatures.subgridTiles', default: true,
+            label: 'Sub-Grid Tile Placement',
+            description: 'Place tiles at half-tile, quarter-tile, or 1px map coordinates on top of the tile grid.',
+            plugins: ['GALV_LayerGraphicsMZ']
+        },
+        {
+            id: 'mobileTouchControls', tier: 'basic', flag: 'rrFeatures.mobileTouchControls', default: true,
+            label: 'Mobile Touch Controls',
+            description: 'On-screen virtual D-pad and action buttons for touch screen phones and tablets.',
+            plugins: ['VirtualPad', 'GALV_ScreenButtonsMZ', 'MBS_MobileDirPad']
+        },
+        {
             id: 'mapBattles', tier: 'advanced', flag: 'rrFeatures.mapBattles', default: true,
             label: 'On-Map Battles',
             description: 'Tactical, Action and First Person battles on the map. Off, every battle uses the battle screen.',

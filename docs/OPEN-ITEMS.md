@@ -1,10 +1,10 @@
-# Open items (2026-12-17)
+# Open items (2026-12-31)
 
-The working list for 0.99.8.5. [STATUS.md](STATUS.md#open-work) holds the standing threads and [OWNER-QUESTIONS.md](OWNER-QUESTIONS.md) the questions for the owner. Each item is short; "(was N)" points to the item of that number in [the list as it stood on 2026-12-09](archive/sessions/OPEN-ITEMS-2026-12-09.md), which keeps the full history, measurements and probe names. An item leaves when it is done; the doing goes in the changelog.
+The working list for 0.99.9. [STATUS.md](STATUS.md#open-work) holds the standing threads and [OWNER-QUESTIONS.md](OWNER-QUESTIONS.md) the questions for the owner. Each item is short; "(was N)" points to the item of that number in [the list as it stood on 2026-12-09](archive/sessions/OPEN-ITEMS-2026-12-09.md), which keeps the full history, measurements and probe names. An item leaves when it is done; the doing goes in the changelog.
 
 ## A. Steam launch (Thursday 21 January 2027)
 
-1. **Store page:** public as Coming Soon by 7 January at the latest (owner, in Steamworks).
+1. **Store page:** live (README). Still to upload: the release build, before 21 January ([STORE-PAGE.md](steam/STORE-PAGE.md)).
 2. **The 0.99.8.3 itch devlog** is drafted (`docs/posts/itch-devlog-0.99.8.3.md`), waiting for the owner's yes.
 3. **Two itch.io reports (2026-12-09),** replies drafted for the owner to post: 121542650's invisible event text (fixed: a 0.99.0 blank project's flat window skin is replaced on open; why their new project says 0.99.0 is unknown, ask for Help › About) and Opti_Prime's missing floors and walls (Cyclone Tile Priority, fixed in 20261210.3) and roof clipping (fixed in 20261213.12, B5).
 4. **The Workshop's Icon tag** (Type, for the Icon Generator) is added and published (2026-12-16), with no id from Steam yet, so its name is English everywhere. When Download Localization lists it, upload its names (the words are in `~/.cache/rr-tests/steam/workshop-tags.json`).
@@ -36,6 +36,8 @@ Each was checked by tests or on the hidden display only. None blocks anything; l
 11. **Forge › Voiceover Studio (2026-12-11):** listen to the voices: the changer was measured on a synthetic voice only, never heard. Recording was tried with the browser's fake microphone only; try a real one, on Windows too. Since 2026-12-12 Kokoro reads nine languages, any voice in any of them: listen to the non-English languages and the accented pairings (an American voice in Japanese), none of which has been heard. The emotions (2026-12-12) were measured on a test voice only: hear whether Happy, Sad, Angry, Scared, Whisper and Shout sound like it, and say which to push further.
 12. **Forge › Music Generator (2026-12-12):** listen to the models not yet tried: Magenta RealTime 2 and 3, ACE-Music, MiniMax (songs and instrumentals), HeartMuLa with lyrics, and ACE-Step's and HeartMuLa's sliders (never heard). Whether Stable Audio 3 Medium stays the Recommended model. A model larger than the card's free memory now shares it with system memory: see that MiniMax no longer drops to the processor with another program on the card. Save Music, album art and the Workshop's Music kind were checked on the hidden display only (a subscriber's copy opened in an empty project): share one for real and subscribe from another account.
 13. **2026-12-14 and 15, the editor:** Door on `Door-01`, the polygon lasso, custom opening shapes, `Show the portal`, `Sound going through` picker, the map picker's Pick buttons, and the far side seen through an opening in the 3D map view were checked visually in the live editor on 2026-12-17 (two live opening warm-up/cache bugs fixed in runtime 20261217.1). Still waiting on the owner to try an arched door by Pick by hand and corner snapping feel in person.
+14. **2026-12-31, runtime 20261231.3 to .8, the starship (Map021) and the editor:** not yet checked by the owner. In the Demo: stars streaming to the stern from both side windows, the ceiling and wall lamps, sitting on chairs, the mouse wheel zoom, followers, the way back from the ship to the cave, clothes' texture, and the movie on the bridge's front screen (not seen in the hidden runs, which leave movies out). In the editor: Room and Sky › Streams past, Build a light fitting, Hang from the ceiling, Hang on walls, seats in Rig, and the 17 languages' labels. Not run on the Iris Xe laptop. On WebGPU lamp beams look somewhat stronger than on OpenGL.
+15. **2026-12-31, tests:** `test:changed` was not run for this commit; single test files were, during the work. CI on `main` will be the first full run.
 
 ## D. Unfinished features
 
@@ -57,6 +59,13 @@ Each was checked by tests or on the hidden display only. None blocks anything; l
 4. **Battle start** (was 23): Classic battles now warm party and troop skills, action sequences, animations, pictures and 3D Battle Room projectile models two per frame on `Scene_Battle.start`/`update` (`ReactorFight.Stage.warmBattle`, runtime 20261217.3, verified live in NW.js on both 2D Classic and 3D Battle Room alongside Effekseer preloading from PR 120). Left: re-measure the first two seconds on weak GPUs to confirm whether any 0.4–0.8 s stop remains.
 5. **The party's seven models are 3.0 million triangles,** drawn every frame; stops of 30-59 ms while the camera turns at 600 fps in the Reactor room (was 24 (i), (l)).
 6. **Very large pictures on the card** (runtime 20261210.2): only the squares of a picture over the texture limit that are near the screen are on the graphics card (79 to 91 MB of a 6500 x 17000 parallax at a dash, against 442). The tuned version is measured on the Iris Xe under OpenGL only: measure it under Direct3D 11 (`scratchpad/bigpar-laptop/README.md`), then remove its five switches.
+7. **WebGPU renderer follow-ups** (code read 2026-12-27, 0.99.8.7), in order:
+   - Device loss is recovered from (20261230.1, [changelog](../editor/changelog/0.99.9.md)), checked on Linux and the RTX 5070 only. Left: a real driver reset and sleep, Windows, a map full of characters. On that desktop Chromium gives no adapter after a second GPU-process crash in one session, and there is no fallback to WebGL2 in a running game.
+   - Editor, 2D map: after a GPU-process crash its lighting tint is sometimes missing or too bright, also with the 3D view closed. Drawing the map again or resetting Pixi's state does not cure it.
+   - Iris Xe: owner tested WebGPU there (2026-12-30) and found frame pacing steadier and more even than OpenGL (which peaked higher at times but dipped lower and felt uneven). Keep WebGPU as the default on weak GPUs; still worth recording formal side-by-side numbers when profiling.
+   - The owner found WebGPU faster on every system tested, with some bugs and quirks to fix later (2026-12-27). No numbers against WebGL2 are written down (the 30-45% slower figure is the old prototype).
+   - `webgpu-renderer.test.cjs` mostly matches source text; a rendered-frame check would catch what it cannot.
+   - Linux: the Demo runs on WebGPU on the RTX 5070 desktop (forest, arena and airfield maps looked at 2026-12-28; no battle played). `nwjs-linux` there reports Chromium 157, not the 159 of NW.js 0.122.
 
 ## F. Elsewhere or parked
 

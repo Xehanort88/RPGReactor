@@ -21,6 +21,7 @@ class MapEditor {
         this.lastPreviewTile = { x: -1, y: -1, quadrant: -1 }; // PERFORMANCE: Track last preview position to avoid recreating
         this.lastPaintedTile = { x: -1, y: -1, quadrant: -1 }; // PERFORMANCE: Track last painted tile to avoid redundant paints
         this.layerMode = 'auto'; // auto, or layer number (0-3)
+        this.snapMode = 'grid'; // grid, half, quarter, pixel (sub-grid tile placement)
         this.enabled = true; // Whether map editor is enabled (disabled during event mode)
         this.preserveAutotileShape = false; // Shift-paint without reconnecting autotile shapes
         this.mapStamp = null; // Six-layer map rectangle sampled with right-drag
@@ -251,16 +252,45 @@ class MapEditor {
     }
 
     /**
-     * Why what is in hand cannot be turned, or null when it can: 'nothing' (no tile, or the eraser or shadow pen is
-     * out) or 'autotile' (one autotile, whose picture is its joins with the tiles around it).
+     * Why what is in hand cannot be turned, or null when it can: 'nothing' (no tile, or the eraser or shadow pen is out).
      */
     brushTurnProblem() {
         if (this.eraserMode || this.shadowPenMode) return 'nothing';
         if (this.mapStamp) return null;
         const palette = this.tilesetPaletteViewer;
         if (!this.brushSignature() || ['R', 'O', 'M', 'T', 'P', 'S'].includes(palette.currentLayer)) return 'nothing';
-        const tiles = palette.selectedTiles;
-        return tiles.length === 1 && ['A1', 'A2', 'A3', 'A4'].includes(tiles[0].layer || palette.currentLayer) ? 'autotile' : null;
+        return null;
+    }
+
+    /** Whether layer `z` of cell `(x, y)` currently carries a non-zero tile flip/rotation. */
+    isTurnedTileAt(x, y, z) {
+        const flips = this.tilemapManager?.currentMap?.rrTileFlips;
+        return !!(flips && typeof RRTileTransforms !== 'undefined' && RRTileTransforms.read(flips, x, y, z));
+    }
+
+    /** Effective flip orientation of `(x, y, z)`: the incoming stroke's flip while painting, else `map.rrTileFlips`. */
+    effectiveTileFlip(x, y, z) {
+        const pending = this._pendingFlipCells;
+        if (pending && pending.cells.has(`${x},${y}`)) return pending.flip;
+        const flips = this.tilemapManager?.currentMap?.rrTileFlips;
+        return flips && typeof RRTileTransforms !== 'undefined' ? RRTileTransforms.read(flips, x, y, z) : 0;
+    }
+
+    /** Resolve the orientation of an autotile cell when the caller didn't specify a z-layer (e.g. wall autotiles). */
+    effectiveAutotileFlipAt(x, y, baseTileId, layer = null, previewPattern = null) {
+        if (previewPattern && previewPattern.has(`${x},${y}`)) return this.currentBrushFlip();
+        const pending = this._pendingFlipCells;
+        if (pending && pending.cells.has(`${x},${y}`)) return pending.flip;
+        if (Number.isInteger(layer) && layer >= 0 && layer < 4) return this.effectiveTileFlip(x, y, layer);
+        const map = this.tilemapManager?.currentMap;
+        if (map && Array.isArray(map.data) && x >= 0 && x < map.width && y >= 0 && y < map.height) {
+            const plane = map.width * map.height;
+            for (let z = 3; z >= 0; z--) {
+                const tileId = map.data[z * plane + y * map.width + x];
+                if (this.sameAutotileKind(tileId, baseTileId)) return this.effectiveTileFlip(x, y, z);
+            }
+        }
+        return 0;
     }
 
     /**
@@ -285,7 +315,8 @@ class MapEditor {
             this.brushFlip = RRTileTransforms.apply(this.currentBrushFlip(), op);
             this._brushFlipFor = signature;
         }
-        // Redraw the hover preview where it stands.
+        // Redraw the hover preview (or active shape drag preview) where it stands.
+        this._lastShapePreview = null;
         const at = this.lastPreviewTile;
         if (at && at.x >= 0 && at.y >= 0) {
             this.lastPreviewTile = { x: -1, y: -1, quadrant: -1 };
@@ -320,19 +351,23 @@ class MapEditor {
         return { width, height, at: (x, y) => cells.get(x + ',' + y) };
     }
 
-    /** The ordinary tiles the palette brush holds, and its orientation: what a paint step lays down. */
+    /** The tiles the palette brush holds (ordinary ids and autotile kinds), and its orientation: what a paint step lays down. */
     flipBrush() {
         if (this.eraserMode || this.shadowPenMode || this.mapStamp) return null;
         const palette = this.tilesetPaletteViewer;
         const tiles = palette?.selectedTiles;
         if (!Array.isArray(tiles) || tiles.length === 0) return null;
         const ids = new Set();
+        const autotileKinds = new Set();
         for (const tile of tiles) {
             let id = 0;
             try { id = this.getBaseTileIdFromPalettePosition(tile.x, tile.y, tile.layer || palette.currentLayer); } catch (error) { id = 0; }
-            if (RRTileTransforms.canTransform(id)) ids.add(id);
+            if (RRTileTransforms.canTransform(id)) {
+                ids.add(id);
+                if (id >= 2048 && id < 8192) autotileKinds.add(Math.floor((id - 2048) / 48));
+            }
         }
-        return ids.size ? { ids, bits: this.currentBrushFlip() } : null;
+        return ids.size ? { ids, autotileKinds, bits: this.currentBrushFlip() } : null;
     }
 
     /**
@@ -376,18 +411,32 @@ class MapEditor {
             const now = [0, 1, 2, 3].map(z => data[z * plane + at] || 0);
             const wasBits = [0, 1, 2, 3].map(z => TT.read(beforeFlips, x, y, z));
             const cellBrush = painted.get(key) || null;
+            const matchesBrush = tileId => {
+                if (!cellBrush || !tileId) return false;
+                if (cellBrush.ids.has(tileId)) return true;
+                return tileId >= 2048 && tileId < 8192 && cellBrush.autotileKinds?.has(Math.floor((tileId - 2048) / 48));
+            };
             let brushLayer = -1;
             if (cellBrush) {
                 const pinned = Number.isInteger(this.layerMode) ? this.layerMode : -1;
-                if (pinned >= 0 && cellBrush.ids.has(now[pinned])) brushLayer = pinned;
-                else for (let z = 3; z >= 0; z--) if (cellBrush.ids.has(now[z])) { brushLayer = z; break; }
+                if (pinned >= 0 && matchesBrush(now[pinned])) brushLayer = pinned;
+                else {
+                    // Prefer the highest layer whose tile actually changed to a brush tile (handles sliding under ☆ overhangs).
+                    for (let z = 3; z >= 0; z--) if (now[z] !== was[z] && matchesBrush(now[z])) { brushLayer = z; break; }
+                    if (brushLayer < 0) for (let z = 3; z >= 0; z--) if (matchesBrush(now[z])) { brushLayer = z; break; }
+                }
             }
             const taken = [false, false, false, false];
             for (let z = 0; z < 4; z++) {
                 let bits = 0;
                 if (!TT.canTransform(now[z])) bits = 0;
                 else if (z === brushLayer) bits = cellBrush.bits;
-                else if (now[z] === was[z]) bits = wasBits[z];
+                else if (z >= 1 && z <= 2 && brushLayer === 3 && was[3] && was[z + 1] === now[z] && now[3] !== was[3] && !taken[z + 1] && (was[z] !== now[z] || wasBits[z + 1] !== wasBits[z])) {
+                    // Shifted down one layer by shiftLayersDown: carry the tile's orientation with it even when stacked over the same tile id.
+                    bits = wasBits[z + 1];
+                    taken[z + 1] = true;
+                }
+                else if (now[z] === was[z] || (now[z] >= 2048 && was[z] >= 2048 && this.sameAutotileKind(now[z], was[z]))) bits = wasBits[z];
                 else {
                     // The same tile, turned, on another layer of this cell before the stroke and not there now: it moved.
                     for (let from = 0; from < 4; from++) {
@@ -568,7 +617,7 @@ class MapEditor {
                     const index = layer * layerSize + y * map.width + x;
                     const tileId = map.data[index];
                     // A5 is not an autotile and B-G are pictures; only the
-                    // shape-bearing bands are rebuilt.
+                    // shape-bearing bands are rebuilt (orientation-aware for turned autotiles).
                     if (!(tileId >= 2048 && tileId < 8192)) continue;
                     const baseTileId = 2048 + Math.floor((tileId - 2048) / 48) * 48;
                     const result = this.calculateAutotileShape(baseTileId, x, y, null, layer);
@@ -591,6 +640,7 @@ class MapEditor {
         }
         this.hideTilePreview();
         this.clearPreview();
+        this.syncSnapUI();
     }
 
     activateMapStamp(stamp) {
@@ -602,6 +652,7 @@ class MapEditor {
         this.mapStamp = stamp;
         this._mapStampPreviewTexture = this.createMapStampPreviewTexture(stamp);
         this.setTool('pencil', { preserveMapStamp: true });
+        this.syncSnapUI();
 
         if (typeof document !== 'undefined') {
             document.querySelectorAll('.tool-draw-mode').forEach(button => {
@@ -844,13 +895,31 @@ class MapEditor {
     }
 
     /**
-     * The id a Shift-paint stamps for a palette tile: the exact piece a pick
-     * remembered when it is of the same kind, else the kind's base shape.
+     * The standalone 1x1 shape of an autotile kind (matching its palette icon's self-contained piece):
+     * 15 for 16-shape walls (A3 / A4 wall rows), 3 for A1 waterfalls, 46 for 48-shape floor/mountain/roof bands.
+     */
+    isolatedAutotileId(baseTileId) {
+        if (!(baseTileId >= 2048 && baseTileId < 8192)) return baseTileId;
+        const base = 2048 + Math.floor((baseTileId - 2048) / 48) * 48;
+        if (this.isWallAutotile(base)) return base + 15;
+        if (base < 2816) {
+            const kind = Math.floor((base - 2048) / 48);
+            if (kind >= 4 && kind % 2 === 1) return base + 3;
+        }
+        return base + 46;
+    }
+
+    /**
+     * The id a Shift-paint or turned-autotile stamp lays for a palette tile: the exact piece a right-click
+     * pick remembered when it is of the same kind, else the isolated 1x1 piece when turned, else the base shape.
      */
     exactAutotileId(paletteTile, baseTileId) {
         const exact = paletteTile && paletteTile.tileId;
-        if (!Number.isInteger(exact) || exact < 2048 || exact >= 8192) return baseTileId;
-        return Math.floor((exact - 2048) / 48) === Math.floor((baseTileId - 2048) / 48) ? exact : baseTileId;
+        if (Number.isInteger(exact) && exact >= 2048 && exact < 8192
+            && Math.floor((exact - 2048) / 48) === Math.floor((baseTileId - 2048) / 48)) {
+            return exact;
+        }
+        return (this.currentBrushFlip && this.currentBrushFlip()) ? this.isolatedAutotileId(baseTileId) : baseTileId;
     }
 
     paintMapStamp(x, y) {
@@ -929,6 +998,230 @@ class MapEditor {
         this.tilemapManager.container.sortableChildren = true;
     }
 
+    /** Sub-grid placement snap mode: 'grid' (stock MZ), 'half', 'quarter', or 'pixel'. */
+    setSnapMode(mode) {
+        const helper = globalThis.RRSubgridTiles;
+        const normalized = helper ? helper.normalizeSnapMode(mode) : 'grid';
+        const allowed = this.tilemapManager?.subgridTilesOn?.() === true;
+        this.snapMode = allowed ? normalized : 'grid';
+        this.syncSnapUI();
+        this.hideTilePreview();
+    }
+
+    /**
+     * Whether the palette snap bar should appear and whether off-grid increments apply to the
+     * current tab, tile pick and drawing tool. Keeps the UI truthful to usesSubgridBrush().
+     */
+    subgridContextStatus() {
+        const featureOn = this.tilemapManager?.subgridTilesOn?.() === true;
+        const layer = this.tilesetPaletteViewer?.currentLayer || 'A';
+        const onTileTab = !['R', 'O', 'M', 'T', 'P', 'S'].includes(layer);
+        if (!featureOn || !onTileTab) {
+            return { featureOn, onTileTab, applicable: false, reasonKey: null };
+        }
+        if (this.shadowPenMode) {
+            return { featureOn, onTileTab, applicable: false, reasonKey: 'toolbar.snap.hint.shadowPen' };
+        }
+        if (this.mapStamp) {
+            return { featureOn, onTileTab, applicable: false, reasonKey: 'toolbar.snap.hint.mapStamp' };
+        }
+        if (['rectangle', 'circle', 'fill'].includes(this.currentTool)) {
+            return { featureOn, onTileTab, applicable: false, reasonKey: 'toolbar.snap.hint.shapeTool' };
+        }
+        if (this.eraserMode) {
+            return { featureOn, onTileTab, applicable: true, reasonKey: null };
+        }
+        if (['F', 'G'].includes(layer)) {
+            return { featureOn, onTileTab, applicable: false, reasonKey: 'toolbar.snap.hint.sheetsOnly' };
+        }
+        const picked = this._realSelection || this.tilesetPaletteViewer?.selectedTiles;
+        if (Array.isArray(picked) && picked.length > 0 && globalThis.RRSubgridTiles && this.subgridBrushTiles() === null) {
+            return { featureOn, onTileTab, applicable: false, reasonKey: 'toolbar.snap.hint.autotiles' };
+        }
+        return { featureOn, onTileTab, applicable: true, reasonKey: null };
+    }
+
+    /** Sync the palette snap controls and proxy select with the current snap mode and brush context. */
+    syncSnapUI() {
+        if (typeof document === 'undefined') return;
+        const status = this.subgridContextStatus();
+        const sel = document.getElementById('map-snap-mode');
+        if (sel) {
+            sel.value = this.snapMode;
+            sel.disabled = !status.featureOn;
+        }
+        const row = document.getElementById('rr-palette-snap-row');
+        const hint = document.getElementById('rr-palette-snap-hint');
+        if (!row) return;
+        const show = status.featureOn && status.onTileTab;
+        row.style.display = show ? '' : 'none';
+        row.dataset.snapApplicable = status.applicable ? 'true' : 'false';
+        const effectiveActive = status.applicable ? this.snapMode : 'grid';
+        row.dataset.snapMode = effectiveActive;
+        const bar = document.getElementById('rr-palette-controls-bar');
+        if (bar) {
+            bar.dataset.snapMode = show ? effectiveActive : 'grid';
+            bar.dataset.snapApplicable = show && status.applicable ? 'true' : 'false';
+        }
+        const t = (key, fallback) => (typeof window !== 'undefined' && window.I18n) ? window.I18n.t(key) : fallback;
+        const reasonText = status.reasonKey ? t(status.reasonKey, '') : '';
+        row.title = status.applicable
+            ? t('toolbar.snap.tooltip', 'Tile placement snap (applies to A5 and B–E tiles with Pencil or Eraser)')
+            : reasonText;
+        row.querySelectorAll?.('.rr-palette-snap-btn').forEach(btn => {
+            const mode = btn.dataset.snap;
+            const disabled = !status.featureOn || (!status.applicable && mode !== 'grid');
+            const active = mode === effectiveActive;
+            btn.disabled = disabled;
+            btn.classList.toggle('is-active', active);
+            btn.setAttribute('aria-checked', active ? 'true' : 'false');
+        });
+        if (hint) {
+            if (show && !status.applicable && reasonText) {
+                hint.textContent = reasonText;
+                hint.style.display = '';
+            } else {
+                hint.textContent = '';
+                hint.style.display = 'none';
+            }
+        }
+    }
+
+    isSubgridActive() {
+        if (this.snapMode === 'grid' || !globalThis.RRSubgridTiles) return false;
+        return this.tilemapManager?.subgridTilesOn?.() === true;
+    }
+
+    /** The feature was switched, or another map or project opened: the toolbar's choice and the map follow. */
+    syncSubgridFeature() {
+        this.setSnapMode(this.snapMode);
+        this.tilemapManager?.renderTileDecals?.();
+    }
+
+    /**
+     * Whether the snap setting is what the pointer does now: the pencil with ordinary tiles, or the
+     * eraser. A copied area, the shadow pen, the shape tools, regions, 3D objects and autotiles
+     * (which join by cell) work on the grid whatever the setting.
+     */
+    usesSubgridBrush() {
+        if (!this.isSubgridActive() || this.shadowPenMode || this.mapStamp) return false;
+        if (['R', 'O', 'M', 'T', 'P', 'S'].includes(this.tilesetPaletteViewer?.currentLayer)) return false;
+        if (this.eraserMode) return !['rectangle', 'circle', 'fill'].includes(this.currentTool);
+        return this.currentTool === 'pencil' && this.subgridBrushTiles() !== null;
+    }
+
+    /**
+     * The palette pick as `{ tileId, offsetX, offsetY }`, laid out turned as the grid's pencil lays it, or
+     * null when it holds nothing or a tile that only stands on the grid. At `cell`, random mode's one tile.
+     */
+    subgridBrushTiles(cell = null) {
+        const palette = this.tilesetPaletteViewer;
+        const picked = this._realSelection || palette?.selectedTiles;
+        if (!Array.isArray(picked) || picked.length === 0) return null;
+        const tiles = cell && this.paintsAtRandom(picked) ? [this.randomTileAt(picked, cell.x, cell.y)] : picked;
+        const minX = Math.min(...tiles.map(t => t.x)), minY = Math.min(...tiles.map(t => t.y));
+        const out = [];
+        for (const tile of tiles) {
+            const tileId = this.getBaseTileIdFromPalettePosition(tile.x, tile.y, tile.layer || palette.currentLayer);
+            if (!tileId) continue;
+            if (!globalThis.RRSubgridTiles.isPlaceable(tileId)) return null;
+            const offset = this.brushOffset(tile, tiles, minX, minY);
+            out.push({ tileId, offsetX: offset.x, offsetY: offset.y });
+        }
+        return out.length ? out : null;
+    }
+
+    /** What a press at `pos` would lay: the pick's tiles and the snapped pixel of the block's corner. */
+    subgridPlacementAt(pos) {
+        const helper = globalThis.RRSubgridTiles, size = this.tilemapManager.TILE_WIDTH || 48;
+        const tiles = this.subgridBrushTiles({ x: Math.floor(pos.x / size), y: Math.floor(pos.y / size) });
+        return tiles && { tiles, size, x: helper.snapCoord(pos.x, this.snapMode, size), y: helper.snapCoord(pos.y, this.snapMode, size) };
+    }
+
+    recordDecalsState(beforeSnapshot) {
+        const map = this.tilemapManager && this.tilemapManager.currentMap;
+        if (!map) return;
+        this.undoStack.push({ kind: 'decals', mapId: map.id, data: beforeSnapshot });
+        this.redoStack = [];
+        this.trimMapHistory(this.undoStack);
+        this.notifyUndoStateChange();
+    }
+
+    paintSubgridAt(pos) {
+        const helper = globalThis.RRSubgridTiles;
+        const map = this.tilemapManager?.currentMap;
+        if (!helper || !map || !pos) return false;
+        const placement = this.subgridPlacementAt(pos);
+        if (!placement) return false;
+        const tileset = this.tilemapManager.currentTileset;
+        const before = helper.cloneList(map);
+        const added = helper.addStamp(map, placement.tiles, placement.x, placement.y, placement.size, {
+            flip: this.currentBrushFlip(),
+            layerFor: tileId => {
+                if (this.layerMode === 2 || this.layerMode === 3) return 1;
+                if (this.layerMode === 0 || this.layerMode === 1) return 0;
+                return helper.isStarTile(tileset, tileId) ? 1 : 0;
+            }
+        });
+        if (added.length === 0) return false;
+        this.recordDecalsState(before);
+        this.tilemapManager.renderTileDecals?.();
+        this.notifyMapEdited();
+        return true;
+    }
+
+    eraseSubgridAt(pos) {
+        const helper = globalThis.RRSubgridTiles;
+        const map = this.tilemapManager?.currentMap;
+        if (!helper || !map || !pos) return false;
+        const tileSize = this.tilemapManager.TILE_WIDTH || 48;
+        const before = helper.cloneList(map);
+        const removed = helper.removeAt(map, pos.x, pos.y, tileSize);
+        if (!removed) return false;
+        this.recordDecalsState(before);
+        this.tilemapManager.renderTileDecals?.();
+        this.notifyMapEdited();
+        return true;
+    }
+
+    /** The hover preview off the grid: the tiles where a press lays them, or the tile the eraser takes. */
+    updateSubgridPreview(tileX, tileY) {
+        const container = this.tilePreviewContainer, tilemap = this.tilemapManager;
+        const map = tilemap.currentMap, pos = this.lastMousePos, last = this.lastPreviewTile;
+        const size = tilemap.TILE_WIDTH || 48;
+        let tiles = [], at = '';
+        if (map && pos && tileX >= 0 && tileY >= 0 && tileX < map.width && tileY < map.height) {
+            if (this.eraserMode) {
+                const hit = globalThis.RRSubgridTiles.hitTest(map, pos.x, pos.y, size);
+                if (hit) tiles = [hit.decal];
+            } else {
+                const placement = this.subgridPlacementAt(pos), flip = this.currentBrushFlip();
+                if (placement) tiles = placement.tiles.map(t => ({ tileId: t.tileId, flip,
+                    x: placement.x + t.offsetX * size, y: placement.y + t.offsetY * size }));
+            }
+            at = tiles.map(t => `${t.tileId}:${t.x},${t.y}:${t.flip || 0}`).join(' ');
+        }
+        if (last.subgrid === at && last.x === tileX && last.y === tileY) return;
+        this.lastPreviewTile = { x: tileX, y: tileY, quadrant: -1, subgrid: at };
+        for (const child of container.removeChildren()) child.destroy({ children: true });
+        container.visible = tiles.length > 0;
+        tilemap.requestRender?.();
+        if (!tiles.length) return;
+        if (!this.eraserMode) {
+            for (const tile of tiles) {
+                const sprite = tilemap.decalSprite(tile);
+                if (!sprite) continue;
+                sprite.alpha = 0.7;
+                container.addChild(sprite);
+            }
+        }
+        const left = Math.min(...tiles.map(t => t.x)), top = Math.min(...tiles.map(t => t.y));
+        const outline = new PIXI.Graphics();
+        outline.rect(left, top, Math.max(...tiles.map(t => t.x)) - left + size, Math.max(...tiles.map(t => t.y)) - top + size);
+        outline.stroke({ width: 2, color: 0xffffff, alpha: 0.8 });
+        container.addChild(outline);
+    }
+
     setTool(tool, options = {}) {
         if (!options.preserveMapStamp && this.mapStamp) this.clearMapStamp();
         // Save current tool as previous before switching
@@ -936,6 +1229,7 @@ class MapEditor {
             this.previousTool = this.currentTool;
         }
         this.currentTool = tool;
+        this.syncSnapUI();
     }
 
     setEraserMode(enabled) {
@@ -957,6 +1251,7 @@ class MapEditor {
         if (enabled && this.shadowPenMode) {
             this.setShadowPenMode(false);
         }
+        this.syncSnapUI();
     }
 
     setShadowPenMode(enabled) {
@@ -1030,6 +1325,7 @@ class MapEditor {
                 this.tilesetPaletteViewer.setEnabled(true);
             }
         }
+        this.syncSnapUI();
     }
 
     setLayerMode(mode) {
@@ -1197,6 +1493,7 @@ class MapEditor {
         if (!map) return false;
         // A props snapshot is the map's own list, any map: it is checked by its map id.
         if (snapshot && snapshot.kind === 'props') return snapshot.mapId === map.id;
+        if (snapshot && snapshot.kind === 'decals') return snapshot.mapId === map.id;
         // Grouping strokes share this stack so one Ctrl+Z steps back through
         // the work in the order it was done. Their payload is per layer and
         // sparse, so it is checked by the length of whatever planes it holds.
@@ -1327,6 +1624,21 @@ class MapEditor {
             return;
         }
 
+        if (this.undoStack[this.undoStack.length - 1]?.kind === 'decals') {
+            const entry = this.undoStack.pop();
+            const map = this.tilemapManager?.currentMap;
+            const helper = globalThis.RRSubgridTiles;
+            if (map && helper) {
+                this.redoStack.push({ kind: 'decals', mapId: entry.mapId, data: helper.cloneList(map) });
+                this.trimMapHistory(this.redoStack);
+                helper.write(map, entry.data);
+                this.tilemapManager.renderTileDecals?.();
+            }
+            this.notifyUndoStateChange();
+            this.notifyMapEdited();
+            return;
+        }
+
         if (this.undoStack[this.undoStack.length - 1]?.kind === 'props') {
             const entry = this.undoStack.pop();
             const manager = this.propsManager();
@@ -1382,6 +1694,21 @@ class MapEditor {
             if (stepper?.stepMapResize) stepper.stepMapResize(this.redoStack.pop(), 'redo', this);
             return;
         }
+        if (this.redoStack[this.redoStack.length - 1]?.kind === 'decals') {
+            const entry = this.redoStack.pop();
+            const map = this.tilemapManager?.currentMap;
+            const helper = globalThis.RRSubgridTiles;
+            if (map && helper) {
+                this.undoStack.push({ kind: 'decals', mapId: entry.mapId, data: helper.cloneList(map) });
+                this.trimMapHistory(this.undoStack);
+                helper.write(map, entry.data);
+                this.tilemapManager.renderTileDecals?.();
+            }
+            this.notifyUndoStateChange();
+            this.notifyMapEdited();
+            return;
+        }
+
         if (this.redoStack[this.redoStack.length - 1]?.kind === 'props') {
             const entry = this.redoStack.pop();
             const manager = this.propsManager();
@@ -1588,6 +1915,14 @@ class MapEditor {
                 tileX < 0 || tileY < 0 ||
                 tileX >= this.tilemapManager.currentMap.width ||
                 tileY >= this.tilemapManager.currentMap.height) {
+                return;
+            }
+
+            if (this.usesSubgridBrush()) {
+                if (this.eraserMode) this.eraseSubgridAt(pos);
+                else this.paintSubgridAt(pos);
+                this.updateTilePreview(tileX, tileY);
+                event.stopPropagation();
                 return;
             }
 
@@ -2056,7 +2391,7 @@ class MapEditor {
                     const index = layer * layerSize + targetY * width + targetX;
                     const tileId = data[index];
                     if (tileId >= 2048 && tileId < 8192) {
-                        // This is an autotile, recalculate its shape
+                        // This is an autotile, recalculate its shape (orientation-aware for turned autotiles)
                         const baseTileId = Math.floor((tileId - 2048) / 48) * 48 + 2048;
                         const result = this.calculateAutotileShape(baseTileId, targetX, targetY, null, layer);
                         if (result.tileId !== tileId) {
@@ -2457,7 +2792,7 @@ class MapEditor {
                     const index = layer * layerSize + targetY * width + targetX;
                     const tileId = data[index];
                     if (tileId >= 2048 && tileId < 8192) {
-                        // This is an autotile, recalculate its shape
+                        // This is an autotile, recalculate its shape (orientation-aware for turned autotiles)
                         const baseTileId = Math.floor((tileId - 2048) / 48) * 48 + 2048;
                         const result = this.calculateAutotileShape(baseTileId, targetX, targetY, null, layer);
                         if (result.tileId !== tileId) {
@@ -2659,7 +2994,7 @@ class MapEditor {
                     const index = layer * layerSize + targetY * width + targetX;
                     const tileId = data[index];
                     if (tileId >= 2048 && tileId < 8192) {
-                        // This is an autotile, recalculate its shape
+                        // This is an autotile, recalculate its shape (orientation-aware for turned autotiles)
                         const baseTileId = Math.floor((tileId - 2048) / 48) * 48 + 2048;
                         const result = this.calculateAutotileShape(baseTileId, targetX, targetY, null, layer);
                         if (result.tileId !== tileId) {
@@ -2922,6 +3257,17 @@ class MapEditor {
         // during the flood pass each cell's shape was computed while its
         // yet-unfilled neighbors still held the old tile, so interiors come
         // out as isolated/edge variants until every cell is in place.
+        const prevPending = this._pendingFlipCells;
+        const fillFlip = this.currentBrushFlip();
+        if (fillFlip && reshapeSeeds.size > 0) {
+            const fillCells = new Set();
+            for (const seed of reshapeSeeds) {
+                const lastComma = seed.lastIndexOf(',');
+                fillCells.add(seed.slice(0, lastComma));
+            }
+            this._pendingFlipCells = { cells: fillCells, flip: fillFlip };
+        }
+        try {
         const reshaped = new Set();
         for (const seed of reshapeSeeds) {
             const [seedX, seedY, layer] = seed.split(',').map(Number);
@@ -2945,6 +3291,9 @@ class MapEditor {
                     }
                 }
             }
+        }
+        } finally {
+            this._pendingFlipCells = prevPending;
         }
 
         // Walls filled in — or filled over — cast on the cell east of them.
@@ -2974,13 +3323,15 @@ class MapEditor {
             this._lastShapePreview.tool === this.currentTool &&
             this._lastShapePreview.sx === start.x && this._lastShapePreview.sy === start.y &&
             this._lastShapePreview.cx === current.x && this._lastShapePreview.cy === current.y &&
-            this._lastShapePreview.fromCenter === !!this.circleFromCenter) {
+            this._lastShapePreview.fromCenter === !!this.circleFromCenter &&
+            this._lastShapePreview.flip === this.currentBrushFlip()) {
             return;
         }
         this._lastShapePreview = {
             tool: this.currentTool,
             sx: start.x, sy: start.y, cx: current.x, cy: current.y,
-            fromCenter: !!this.circleFromCenter
+            fromCenter: !!this.circleFromCenter,
+            flip: this.currentBrushFlip()
         };
 
         // Clear previous preview
@@ -3204,6 +3555,8 @@ class MapEditor {
         this.previewGraphics.rect(mapX * tileWidth, mapY * tileHeight, tileWidth, tileHeight);
         this.previewGraphics.fill({ color: 0xffffff, alpha: 0.3 }); // White semi-transparent background
 
+        const flip = this.currentBrushFlip();
+
         // For autotiles with preview pattern, calculate proper shape based on neighbors in pattern
         if (previewPattern && ['A1', 'A2', 'A3', 'A4'].includes(tileLayer)) {
             // Get the base tile ID
@@ -3214,11 +3567,24 @@ class MapEditor {
             // and the real map (isSameKindTile falls through to the map
             // for cells outside the pattern).
             const placeLayer = this.getAutotilePlacementLayer(baseTileId, mapX, mapY);
-            const shapeResult = this.calculateAutotileShape(baseTileId, mapX, mapY, previewPattern, placeLayer);
-            const tileId = shapeResult.tileId;
+            const tileId = this.preserveAutotileShape
+                ? this.exactAutotileId(paletteTile, baseTileId)
+                : this.calculateAutotileShape(baseTileId, mapX, mapY, previewPattern, placeLayer, flip).tileId;
 
-            // Render the autotile preview using the same 4-subtile approach as TilemapManager
-            this.renderAutotilePreview(tileId, mapX, mapY, tilesetTexture);
+            // Render the autotile preview using the same 4-subtile approach as TilemapManager, with active flip/rotation
+            if (flip && typeof RRTileTransforms !== 'undefined') {
+                const auto = new PIXI.Container();
+                auto.x = mapX * tileWidth + tileWidth / 2;
+                auto.y = mapY * tileHeight + tileHeight / 2;
+                auto.pivot.set(tileWidth / 2, tileHeight / 2);
+                const { mirror, quarters } = RRTileTransforms.asMirrorAndTurns(flip);
+                auto.scale.x = mirror ? -1 : 1;
+                auto.rotation = quarters * Math.PI / 2;
+                this.renderAutotilePreviewToContainer(tileId, auto, tilesetTexture);
+                this.previewLayer.addChild(auto);
+            } else {
+                this.renderAutotilePreview(tileId, mapX, mapY, tilesetTexture);
+            }
         } else {
             // Use getTileTextureFromPalette for A1 or non-autotiles or when no pattern provided
             const texture = this.getTileTextureFromPalette(paletteTile.x, paletteTile.y, tileLayer, tilesetTexture);
@@ -3228,6 +3594,14 @@ class MapEditor {
             sprite.x = mapX * tileWidth;
             sprite.y = mapY * tileHeight;
             sprite.alpha = 0.7; // Semi-transparent for preview
+            if (flip && typeof RRTileTransforms !== 'undefined') {
+                const { mirror, quarters } = RRTileTransforms.asMirrorAndTurns(flip);
+                sprite.anchor.set(0.5, 0.5);
+                sprite.x += tileWidth / 2;
+                sprite.y += tileHeight / 2;
+                if (mirror) sprite.scale.x = -sprite.scale.x;
+                sprite.rotation = quarters * Math.PI / 2;
+            }
 
             this.previewLayer.addChild(sprite);
         }
@@ -3484,6 +3858,11 @@ class MapEditor {
             return;
         }
 
+        if (this.usesSubgridBrush()) {
+            this.updateSubgridPreview(tileX, tileY);
+            return;
+        }
+
         // Handle shadow pen preview - need to check quadrant too
         if (this.shadowPenMode && this.lastMousePos) {
             // Calculate which quadrant of the tile the mouse is in
@@ -3664,14 +4043,17 @@ class MapEditor {
         const hoverFlip = this.currentBrushFlip();
 
         // Create preview for each selected tile
+        let maxOffsetX = 0, maxOffsetY = 0;
         for (const tile of selectedTiles) {
             const { x: offsetX, y: offsetY } = this.brushOffset(tile, selectedTiles, minX, minY);
+            if (offsetX > maxOffsetX) maxOffsetX = offsetX;
+            if (offsetY > maxOffsetY) maxOffsetY = offsetY;
 
             const container = new PIXI.Container();
             container.x = (tileX + offsetX) * this.tilemapManager.TILE_WIDTH;
             container.y = (tileY + offsetY) * this.tilemapManager.TILE_HEIGHT;
-            // An ordinary tile shows as the brush will lay it: mirrored first, then turned, about its middle.
-            if (hoverFlip && !['A1', 'A2', 'A3', 'A4'].includes(tile.layer || this.tilesetPaletteViewer.currentLayer)) {
+            // Every tile (ordinary or autotile) previews as the brush will lay it: mirrored first, then turned, about its middle.
+            if (hoverFlip && typeof RRTileTransforms !== 'undefined') {
                 const { mirror, quarters } = RRTileTransforms.asMirrorAndTurns(hoverFlip);
                 const halfW = this.tilemapManager.TILE_WIDTH / 2, halfH = this.tilemapManager.TILE_HEIGHT / 2;
                 container.pivot.set(halfW, halfH);
@@ -3711,7 +4093,7 @@ class MapEditor {
                     const previewTileId = this.preserveAutotileShape &&
                         ['A1', 'A2', 'A3', 'A4'].includes(layerToUse)
                         ? this.exactAutotileId(tile, baseTileId)
-                        : this.calculateAutotileShape(baseTileId, px, py, hoverPattern, placeLayer).tileId;
+                        : this.calculateAutotileShape(baseTileId, px, py, hoverPattern, placeLayer, hoverFlip).tileId;
                     const auto = new PIXI.Container();
                     auto.alpha = 0.7;
                     this.renderAutotilePreviewToContainer(previewTileId, auto, tilesetTexture);
@@ -3729,9 +4111,9 @@ class MapEditor {
             this.tilePreviewContainer.addChild(container);
         }
 
-        // Draw a single white border around the entire selection
-        const selectionWidth = (maxX - minX + 1) * this.tilemapManager.TILE_WIDTH;
-        const selectionHeight = (maxY - minY + 1) * this.tilemapManager.TILE_HEIGHT;
+        // Draw a single white border around the entire selection (using the rotated footprint dimensions)
+        const selectionWidth = (maxOffsetX + 1) * this.tilemapManager.TILE_WIDTH;
+        const selectionHeight = (maxOffsetY + 1) * this.tilemapManager.TILE_HEIGHT;
         const outlineGraphics = new PIXI.Graphics();
         outlineGraphics.rect(
             tileX * this.tilemapManager.TILE_WIDTH,
@@ -4519,17 +4901,26 @@ class MapEditor {
         return false;
     }
 
-    calculateWallAutotileShape(baseTileId, x, y, previewPattern = null) {
+    calculateWallAutotileShape(baseTileId, x, y, previewPattern = null, explicitFlip = undefined) {
         if (!this.tilemapManager.currentMap) return { tileId: baseTileId, shape: 0 };
 
-        const { width, height } = this.tilemapManager.currentMap;
+        const flip = explicitFlip !== undefined ? explicitFlip : (this.effectiveAutotileFlipAt ? this.effectiveAutotileFlipAt(x, y, baseTileId, null, previewPattern) : 0);
+        const neighbor = (dx, dy, allowRoof = false) => {
+            let sdx = dx, sdy = dy;
+            if (flip) {
+                if (flip & 4) { const t = sdx; sdx = sdy; sdy = t; }
+                if (flip & 1) sdx = -sdx;
+                if (flip & 2) sdy = -sdy;
+            }
+            return this.isSameKindTile(baseTileId, x + sdx, y + sdy, previewPattern, null, allowRoof, flip);
+        };
 
-        // Check 4 cardinal neighbors. Horizontal checks allow the A4
+        // Check 4 cardinal neighbors in the tile's own orientation. Horizontal checks allow the A4
         // wall-beside-roof connection; vertical ones keep the eave edge.
-        const top = this.isSameKindTile(baseTileId, x, y - 1, previewPattern);
-        const right = this.isSameKindTile(baseTileId, x + 1, y, previewPattern, null, true);
-        const bottom = this.isSameKindTile(baseTileId, x, y + 1, previewPattern);
-        const left = this.isSameKindTile(baseTileId, x - 1, y, previewPattern, null, true);
+        const top = neighbor(0, -1, false);
+        const right = neighbor(1, 0, true);
+        const bottom = neighbor(0, 1, false);
+        const left = neighbor(-1, 0, true);
 
         // RPG Maker MZ wall tile shape calculation
         // Based on actual data from Map001.json:
@@ -4546,8 +4937,8 @@ class MapEditor {
         return { tileId: baseTileId + shape, shape: shape };
     }
 
-    // Calculate autotile shape based on surrounding tiles (RPG Maker MZ algorithm)
-    calculateAutotileShape(baseTileId, x, y, previewPattern = null, currentLayer = null) {
+    // Calculate autotile shape based on surrounding tiles (RPG Maker MZ algorithm, orientation-aware for turned autotiles)
+    calculateAutotileShape(baseTileId, x, y, previewPattern = null, currentLayer = null, explicitFlip = undefined) {
         if (!this.tilemapManager.currentMap) return { tileId: baseTileId, shape: 0 };
 
         // Validate baseTileId is an autotile
@@ -4555,13 +4946,15 @@ class MapEditor {
             return { tileId: baseTileId, shape: 0 };
         }
 
+        const flip = explicitFlip !== undefined ? explicitFlip : this.effectiveAutotileFlipAt(x, y, baseTileId, currentLayer, previewPattern);
+
         // A3 and A4 walls use a simpler 16-shape system (no diagonals)
         // A4 roofs use the 48-shape system
         const isA3 = baseTileId >= 4352 && baseTileId < 5888;
         const isA4 = baseTileId >= 5888 && baseTileId < 8192;
 
         if (isA3) {
-            return this.calculateWallAutotileShape(baseTileId, x, y, previewPattern);
+            return this.calculateWallAutotileShape(baseTileId, x, y, previewPattern, flip);
         }
 
         if (isA4) {
@@ -4572,13 +4965,21 @@ class MapEditor {
             const isA4Wall = colInA4 % 2 === 1; // Odd rows are walls
 
             if (isA4Wall) {
-                return this.calculateWallAutotileShape(baseTileId, x, y, previewPattern);
+                return this.calculateWallAutotileShape(baseTileId, x, y, previewPattern, flip);
             }
             // A4 roofs continue to floor autotile calculation below with special handling
         }
 
-        const { width, height, data } = this.tilemapManager.currentMap;
-        const layerSize = width * height;
+        // Map source-tile neighbor direction (dx, dy) into map-screen direction under T = V . H . D
+        const neighbor = (dx, dy) => {
+            let sdx = dx, sdy = dy;
+            if (flip) {
+                if (flip & 4) { const t = sdx; sdx = sdy; sdy = t; }
+                if (flip & 1) sdx = -sdx;
+                if (flip & 2) sdy = -sdy;
+            }
+            return this.isSameKindTile(baseTileId, x + sdx, y + sdy, previewPattern, currentLayer, false, flip);
+        };
 
         // Get the autotile kind from the base tile ID
         const kind = Math.floor((baseTileId - 2048) / 48);
@@ -4590,8 +4991,8 @@ class MapEditor {
 
         // Waterfalls have special shape calculation: only 4 shapes based on left/right
         if (isWaterfall) {
-            const left = this.isSameKindTile(baseTileId, x - 1, y, previewPattern, currentLayer);
-            const right = this.isSameKindTile(baseTileId, x + 1, y, previewPattern, currentLayer);
+            const left = neighbor(-1, 0);
+            const right = neighbor(1, 0);
             // Shape = bitmask of OPEN sides: +1 left edge, +2 right edge
             // (corpus-verified: MZ stores 1 when only the right neighbor
             // exists, 2 when only the left — the old mapping was inverted)
@@ -4599,11 +5000,11 @@ class MapEditor {
             return { tileId: baseTileId + shape, shape: shape };
         }
 
-        // Check neighbors for shape calculation (only check the SAME layer)
-        const top = this.isSameKindTile(baseTileId, x, y - 1, previewPattern, currentLayer);
-        const right = this.isSameKindTile(baseTileId, x + 1, y, previewPattern, currentLayer);
-        const bottom = this.isSameKindTile(baseTileId, x, y + 1, previewPattern, currentLayer);
-        const left = this.isSameKindTile(baseTileId, x - 1, y, previewPattern, currentLayer);
+        // Check neighbors for shape calculation (only check the SAME layer, in this tile's orientation)
+        const top = neighbor(0, -1);
+        const right = neighbor(1, 0);
+        const bottom = neighbor(0, 1);
+        const left = neighbor(-1, 0);
 
         // Create a simple bit pattern for the 4 cardinal directions
         let pattern = 0;
@@ -4617,10 +5018,10 @@ class MapEditor {
 
         if (pattern === 0b1111) {
             // All 4 cardinal sides have neighbors - check diagonals for inner corners
-            const topLeft = this.isSameKindTile(baseTileId, x - 1, y - 1, previewPattern, currentLayer);
-            const topRight = this.isSameKindTile(baseTileId, x + 1, y - 1, previewPattern, currentLayer);
-            const bottomLeft = this.isSameKindTile(baseTileId, x - 1, y + 1, previewPattern, currentLayer);
-            const bottomRight = this.isSameKindTile(baseTileId, x + 1, y + 1, previewPattern, currentLayer);
+            const topLeft = neighbor(-1, -1);
+            const topRight = neighbor(1, -1);
+            const bottomLeft = neighbor(-1, 1);
+            const bottomRight = neighbor(1, 1);
 
             // Shape is a bitmask of missing diagonals
             shape = 0;
@@ -4657,29 +5058,29 @@ class MapEditor {
             // For 3-neighbor edges, check diagonals for inner corners
             if (pattern === 0b1110) {
                 // Top edge (has R+B+L, missing T)
-                const bottomLeft = this.isSameKindTile(baseTileId, x - 1, y + 1, previewPattern, currentLayer);
-                const bottomRight = this.isSameKindTile(baseTileId, x + 1, y + 1, previewPattern, currentLayer);
+                const bottomLeft = neighbor(-1, 1);
+                const bottomRight = neighbor(1, 1);
                 shape = 20;
                 if (!bottomRight) shape += 1;  // Missing bottom-right diagonal → +1
                 if (!bottomLeft) shape += 2;   // Missing bottom-left diagonal → +2
             } else if (pattern === 0b0111) {
                 // Left edge (has T+R+B, missing L)
-                const topRight = this.isSameKindTile(baseTileId, x + 1, y - 1, previewPattern, currentLayer);
-                const bottomRight = this.isSameKindTile(baseTileId, x + 1, y + 1, previewPattern, currentLayer);
+                const topRight = neighbor(1, -1);
+                const bottomRight = neighbor(1, 1);
                 shape = 16;
                 if (!topRight) shape += 1;     // Missing top-right diagonal → +1
                 if (!bottomRight) shape += 2;  // Missing bottom-right diagonal → +2
             } else if (pattern === 0b1101) {
                 // Right edge (has T+B+L, missing R)
-                const topLeft = this.isSameKindTile(baseTileId, x - 1, y - 1, previewPattern, currentLayer);
-                const bottomLeft = this.isSameKindTile(baseTileId, x - 1, y + 1, previewPattern, currentLayer);
+                const topLeft = neighbor(-1, -1);
+                const bottomLeft = neighbor(-1, 1);
                 shape = 24;
                 if (!bottomLeft) shape += 1;   // Missing bottom-left diagonal → +1
                 if (!topLeft) shape += 2;      // Missing top-left diagonal → +2
             } else if (pattern === 0b1011) {
                 // Bottom edge (has T+R+L, missing B)
-                const topLeft = this.isSameKindTile(baseTileId, x - 1, y - 1, previewPattern, currentLayer);
-                const topRight = this.isSameKindTile(baseTileId, x + 1, y - 1, previewPattern, currentLayer);
+                const topLeft = neighbor(-1, -1);
+                const topRight = neighbor(1, -1);
                 shape = 28;
                 if (!topLeft) shape += 1;      // Missing top-left diagonal
                 if (!topRight) shape += 2;     // Missing top-right diagonal
@@ -4687,19 +5088,19 @@ class MapEditor {
             // For 2-neighbor corners, check diagonal to determine inner vs outer corner
             else if (pattern === 0b0110) {
                 // Has right + bottom (top-left corner)
-                const diagonal = this.isSameKindTile(baseTileId, x + 1, y + 1, previewPattern, currentLayer);
+                const diagonal = neighbor(1, 1);
                 shape = diagonal ? 34 : 35;  // Outer : Inner (inner when diagonal missing)
             } else if (pattern === 0b1100) {
                 // Has bottom + left (top-right corner)
-                const diagonal = this.isSameKindTile(baseTileId, x - 1, y + 1, previewPattern, currentLayer);
+                const diagonal = neighbor(-1, 1);
                 shape = diagonal ? 36 : 37;  // Outer : Inner
             } else if (pattern === 0b0011) {
                 // Has top + right (bottom-left corner)
-                const diagonal = this.isSameKindTile(baseTileId, x + 1, y - 1, previewPattern, currentLayer);
+                const diagonal = neighbor(1, -1);
                 shape = diagonal ? 40 : 41;  // Outer : Inner
             } else if (pattern === 0b1001) {
                 // Has top + left (bottom-right corner)
-                const diagonal = this.isSameKindTile(baseTileId, x - 1, y - 1, previewPattern, currentLayer);
+                const diagonal = neighbor(-1, -1);
                 shape = diagonal ? 38 : 39;  // Outer : Inner
             } else {
                 shape = shapeMap[pattern];
@@ -4711,7 +5112,7 @@ class MapEditor {
 
     // Check if a tile at position (x,y) is the same autotile kind as baseTileId
     // checkLayer: if provided, only check this specific layer (0-3). If null, check the specific layer being edited.
-    isSameKindTile(baseTileId, x, y, previewPattern = null, checkLayer = null, allowRoofMatch = false) {
+    isSameKindTile(baseTileId, x, y, previewPattern = null, checkLayer = null, allowRoofMatch = false, expectedFlip = 0) {
         if (!this.tilemapManager.currentMap) return false;
 
         const { width, height, data } = this.tilemapManager.currentMap;
@@ -4719,12 +5120,12 @@ class MapEditor {
         // DEBUG: Check if position is in bounds
         const inBounds = x >= 0 && x < width && y >= 0 && y < height;
 
-        // Cells covered by the preview pattern count as same-kind; cells
+        // Cells covered by the preview pattern count as same-kind when matching the preview's own orientation; cells
         // OUTSIDE it fall through to the real-map check below so previews
         // connect to existing tiles exactly like the actual placement will
         // (pattern-only checks made every 1x1 preview look "isolated").
         if (previewPattern && previewPattern.has(`${x},${y}`)) {
-            return true;
+            return expectedFlip === this.currentBrushFlip();
         }
 
         // Off the map edge, floors and walls part company.
@@ -4790,7 +5191,9 @@ class MapEditor {
             }
 
             // Check if it's an autotile in the valid range (A1-A4: 2048-8191)
+            // Autotiles cluster with neighbors that share the same orientation (unrotated with unrotated, turned with same turn).
             if (tileId >= 2048 && tileId < 8192) {
+                if ((this.effectiveTileFlip ? this.effectiveTileFlip(x, y, layer) : 0) !== expectedFlip) continue;
                 // Determine which autotile layer this tile belongs to
                 let tileStart, tileKind;
                 if (tileId < 2816) {
@@ -5004,7 +5407,7 @@ class MapEditor {
                 const index = layer * layerSize + neighbor.y * width + neighbor.x;
                 const tileId = data[index];
 
-                // If it's an autotile (A1-A4), recalculate its shape
+                // If it's an autotile (A1-A4), recalculate its shape (orientation-aware for turned autotiles)
                 if (tileId >= 2048 && tileId < 8192) {
                     const baseTileId = Math.floor((tileId - 2048) / 48) * 48 + 2048;
 
@@ -5123,9 +5526,14 @@ class MapEditor {
             if (ownState) this.activeEditState = { beforeData: map.data.slice(), beforeFlips: map.rrTileFlips ? Object.assign({}, map.rrTileFlips) : null, flipOnly: true };
             const stepBefore = name === 'fillArea' && brush ? map.data.slice() : null;
             let footprint = brush ? footprints[name](this, args) : null;
+            const prevPending = this._pendingFlipCells;
+            if (brush && brush.bits && Array.isArray(footprint) && footprint.length > 0) {
+                this._pendingFlipCells = { cells: new Set(footprint), flip: brush.bits };
+            }
             try {
                 return original.apply(this, args);
             } finally {
+                this._pendingFlipCells = prevPending;
                 const now = this.tilemapManager?.currentMap;
                 if (now === map && this.activeEditState) {
                     if (stepBefore && stepBefore.length === map.data.length) {

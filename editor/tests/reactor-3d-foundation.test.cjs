@@ -156,7 +156,9 @@ test('the 3D canvas sits under the game canvas and takes no input', () => {
     // two canvases cannot drift apart when the window scales.
     const resizeAt = moduleSource.indexOf('Reactor3D.Viewport.prototype.resize');
     const resize = moduleSource.slice(resizeAt, moduleSource.indexOf('\n};', resizeAt));
-    assert.match(resize, /Graphics\._centerElement/,
+    assert.match(resize, /Reactor3D\.centerCanvas\(this\._canvas\)/);
+    const centreAt = moduleSource.indexOf('Reactor3D.centerCanvas = function');
+    assert.match(moduleSource.slice(centreAt, moduleSource.indexOf('\n};', centreAt)), /Graphics\._centerElement/,
         'reusing the engine centring so the canvases cannot drift apart');
     assert.match(resize, /Graphics\.width/);
 });
@@ -296,7 +298,9 @@ test('the 3D subsystem is the core and the extensions the core names', () => {
     // 75 since 2026-12-23: reactor_enemy_foresight.js (enemies that try out the next turns) is its own concern.
     // 76 since 2026-12-23: reactor_hit_animations.js (animations by the result of a hit) is its own concern.
     // 77 since 2026-12-23: reactor_hit_frames.js (the frames of an animation a hit lands on) is its own concern.
-    assert.ok(roots.length <= 77, `runtime js/ root has grown to ${roots.length} files`);
+    // 78 since 2026-12-26: reactor_3d_webgpu.js (WebGPU NodeMaterial and renderer parity extension) is its own concern.
+    // 79 since 2026-12-30: reactor_3d_particles.js (fireflies and smoke placed on a 3D map) is its own 3D extension.
+    assert.ok(roots.length <= 79, `runtime js/ root has grown to ${roots.length} files`);
 });
 
 test('the game boots every extension straight after the core, before anything reads them', () => {

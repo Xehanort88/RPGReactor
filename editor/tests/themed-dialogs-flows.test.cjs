@@ -946,7 +946,7 @@ test('Find Event tells when nothing matches, and selects what does without a wor
     assert.deepEqual(manager.selected, ['Rhea Voss']);
 });
 
-test('Paste Event with nothing copied, or onto a taken tile, tells and pastes nothing', async () => {
+test('Paste Event with nothing copied tells and pastes nothing; onto a tile with an event it pastes', async () => {
     const RRDialog = dialog();
     const manager = eventManager(RRDialog);
     await manager.pasteEvent(4, 4);
@@ -955,9 +955,9 @@ test('Paste Event with nothing copied, or onto a taken tile, tells and pastes no
 
     manager.copyEvent(manager.currentMap.events[1]);
     await manager.pasteEvent(1, 1);
-    assert.deepEqual(RRDialog.asked.at(-1), { type: 'alert', message: 'There is already an event at this position.', options: { title: 'eventCtx.pasteEvent', kind: 'warning' } });
-    assert.equal(manager.currentMap.events.filter(Boolean).length, 1);
-    assert.equal(manager.undoStack.length, 0, 'a refused paste leaves no undo step');
+    assert.equal(RRDialog.asked.length, 1);
+    assert.deepEqual(manager.currentMap.events.filter(Boolean).map(event => [event.id, event.x, event.y]), [[1, 1, 1], [2, 1, 1]]);
+    assert.equal(manager.undoStack.length, 1);
 });
 
 test('Set Starting Position saves the place and says where it is', async () => {
@@ -1101,7 +1101,7 @@ test('the new titles, buttons and sentences are translated in every language, wi
     assert.deepEqual(problems, []);
     // "Close anyway?" asks about closing the window: it once read "Near?" where the word for close was taken as nearby.
     const close = 'A build is in progress. Close anyway?';
-    assert.equal(tables.text.pl[close], 'Trwa build. Zamknąć mimo to?');
+    assert.equal(tables.text.pl[close], 'Trwa kompilacja. Zamknąć mimo to?');
     for (const [locale, wrong] of [['pl', /Blisko/], ['ru', /близко/], ['de', /Nah dran/], ['ar', /قريب/], ['tr', /yakın/]]) {
         assert.doesNotMatch(tables.text[locale][close], wrong, `${locale}: ${tables.text[locale][close]}`);
     }

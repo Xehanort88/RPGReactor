@@ -9,7 +9,7 @@ const hash = a => crypto.createHash('sha256').update(new Uint8Array(a.buffer,a.b
 
 test('aquatic type selectors persist, reject unknown values, retain custom controls and randomize deterministically', () => {
     for(const [key,def] of Object.entries(Forms.MARINE_TYPES))for(const [type]of def.choices){
-        const r=variant(def.kind,key,type);assert.equal(r[key],type);assert.deepEqual(Q.Model.normalize(JSON.parse(JSON.stringify(r))),r);
+        const r=variant(def.kind,key,type);assert.equal(r[key],type);assert.deepEqual(Q.Model.normalize(JSON.parse(JSON.stringify(r))),{...r,shading:'standard'});
         const custom=Q.Model.normalize({...r,colors:{...r.colors,coat:'#123456'},jawOpen:.8,toothSize:1.4});assert.equal(custom.colors.coat,'#123456');assert.equal(custom.jawOpen,.8);
         assert.equal(Q.Creature.normalizeRecipe({...r,[key]:'unknown'})[key],def.choices[0][0]);
     }
@@ -104,7 +104,7 @@ function bodySupport(body,x,z) {
 
 test('predator sharks have visible anterior teeth in both jaws and closed shared lip boundaries', () => {
     for(const type of ['greatWhite','tiger','bull','hammerhead','mako','thresher'])for(const quality of ['preview','save']){
-        const r=variant('shark','sharkType',type),b=Q.Model.build(null,r,{}, {quality}),L=r.size*2.4,teeth=b.parts.find(p=>p.name==='Teeth');
+        const r=variant('shark','sharkType',type),b=Q.Model.build(null,r,{}, {quality,whole:true}),L=r.size*2.4,teeth=b.parts.find(p=>p.name==='Teeth');
         const head=b.bones.findIndex(b=>b.name==='Head'),jaw=b.bones.findIndex(b=>b.name==='Jaw'),front={upper:0,lower:0};
         for(let i=0;i<teeth.positions.length/3;i++)if(Math.abs(teeth.positions[i*3])<L*.012&&teeth.positions[i*3+2]>L*.43){
             let h=0,j=0;for(let k=0;k<4;k++){if(teeth.joints[i*4+k]===head)h+=teeth.weights[i*4+k];if(teeth.joints[i*4+k]===jaw)j+=teeth.weights[i*4+k];}if(h>.9)front.upper++;if(j>.9)front.lower++;

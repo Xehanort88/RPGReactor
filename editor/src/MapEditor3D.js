@@ -136,6 +136,9 @@ class MapEditor3D {
         // A shallow pitch is the point of the view: from overhead a standing
         // facade is edge-on and the map looks exactly like the 2D one.
         this.view = { yaw: 0, pitch: 34, distance: 24, target: { x: 0, y: 0, z: 0 } };
+        // Camera view mode: 'overview' (orbit), 'inside' (close interior orbit), or 'walk' (first-person on the ground).
+        this.viewMode = 'overview';
+        this._walkFootY = 0;
         // Up to which storey the view shows the map (0: all of it): see setStoreyCut.
         this.storeyCut = 0;
         this.pointer = null;
@@ -236,11 +239,115 @@ class MapEditor3D {
      * (Reactor3D.EXTENSIONS), so the list past the core is known only once
      * the core is in.
      */
+    /** Whether the 3D map editor should try WebGPU first (File > Options > 3D Renderer, on by default). */
+    wantsWebGPU() {
+        if (this._webgpuOomFallback) return false;
+        try {
+            if (typeof location !== 'undefined' && /[?&](r3d=webgl|webgpu=0)\b/i.test(String(location.search || ''))) return false;
+            if (typeof localStorage !== 'undefined' && localStorage.getItem('rr.editorRenderer3d') === 'webgl') return false;
+        } catch (e) { /* ignore */ }
+        return typeof navigator !== 'undefined' && !!navigator.gpu;
+    }
+
+    /**
+     * Pre-initialize a hardware WebGPU renderer for the 3D map viewport while still async.
+     * On any failure or unavailable adapter, leaves `_pendingWebGPU = null` so `createCanvas()`
+     * seamlessly falls back to WebGL2.
+     */
+    async prepareWebGPU() {
+        this._pendingWebGPU = null;
+        if (!this.wantsWebGPU() || typeof THREE === 'undefined' || typeof THREE.WebGPURenderer !== 'function' || !THREE.TSL) {
+            return false;
+        }
+        const WGPU = typeof Reactor3D !== 'undefined' ? Reactor3D.WebGPU : null;
+        if (!WGPU || typeof WGPU.probeAdapter !== 'function') return false;
+        const adapter = await WGPU.probeAdapter();
+        if (!adapter) return false;
+        let canvas = null, renderer = null;
+        try {
+            canvas = document.createElement('canvas');
+            canvas.id = 'map-3d-canvas';
+            canvas.style.cssText = 'position: absolute; inset: 0; width: 100%; height: 100%; display: block; z-index: 5;';
+            const isWin = typeof navigator !== 'undefined' && /Windows/i.test(navigator.userAgent || '');
+            renderer = new THREE.WebGPURenderer({
+                canvas,
+                antialias: false,
+                ...(isWin ? {} : { powerPreference: 'high-performance' })
+            });
+            await renderer.init();
+            if (!(renderer.backend && renderer.backend.isWebGPUBackend)) {
+                throw new Error('Three WebGPURenderer fell back to WebGL backend');
+            }
+            const device = renderer.backend.device || null;
+            WGPU.watchDevice(renderer, device, () => this.recoverDevice(renderer));
+            WGPU._deviceLost = false;
+            this._pendingWebGPU = { canvas, renderer, device };
+            return true;
+        } catch (error) {
+            WGPU.retire(renderer);
+            this._pendingWebGPU = null;
+            console.info('RPG Reactor Editor 3D: falling back to WebGL2 (' + (error && error.message ? error.message : error) + ')');
+            return false;
+        }
+    }
+
+    /**
+     * The view's WebGPU device was lost (a driver reset, sometimes sleep, or VRAM exhaustion):
+     * - On first OOM, Tier 1 (`WGPU.enterLowVramMode`) already shed optional VRAM caches and retries WebGPU once.
+     * - On a second OOM (already in Low-VRAM mode), Tier 2 switches the 3D viewport to WebGL2 for this session
+     *   so the editor stays responsive instead of retrying a doomed WebGPU allocation loop.
+     */
+    async recoverDevice(renderer) {
+        const WGPU = Reactor3D.WebGPU;
+        const mine = () => this.enabled && this.renderer === renderer;
+        if (!mine()) return false;
+        const isOom = !!renderer?.__rrOom;
+        const fallbackToWebGL = isOom && (WGPU._oomCount > 1 || this._webgpuOomFallback);
+        if (fallbackToWebGL) {
+            this._webgpuOomFallback = true;
+            WGPU._deviceLost = false;
+            console.warn('RPG Reactor Editor 3D: WebGPU still out of GPU memory in Low-VRAM mode — switching 3D view to WebGL2 for this session.');
+        }
+        // The 2D map's WebGL context went with the same crash: switching over draws it once, so it has to be back first.
+        const flat = () => !!this.projectController?.app?.renderer?.gl?.isContextLost?.();
+        if (!fallbackToWebGL) {
+            const back = await WGPU.nextDevice(() => !flat(), mine);
+            if (!back || !mine()) return false;
+        } else if (flat()) {
+            const waitEnd = Date.now() + 5000;
+            while (flat() && mine() && Date.now() < waitEnd) {
+                await new Promise(resolve => setTimeout(resolve, 100));
+            }
+            if (!mine()) return false;
+        }
+        await this.setEnabled(false);
+        // `teardown` gives the 2D map its size and picture back a moment later: switched on again before that, the 2D
+        // map was black from then on.
+        const generation = this._lifecycleGeneration;
+        await new Promise(resolve => setTimeout(resolve, 100));
+        if (generation !== this._lifecycleGeneration) return false;
+        const on = await this.setEnabled(true);
+        if (isOom && on && !this._isWebGPU) {
+            // Low-VRAM WebGPU init failed and createCanvas() fell back to WebGL2 cleanly; keep WebGL2 for this session.
+            this._webgpuOomFallback = true;
+            WGPU._deviceLost = false;
+        }
+        // Pictures let go of once sent are made again for the models kept across it.
+        if (on) { WGPU._recoveries++; Reactor3D.LayeredParts?.restored?.(); this.requestRender?.(); }
+        return on;
+    }
+
     missingRuntimeScripts() {
         const w = typeof window === 'undefined' ? {} : window;
         const files = [];
         if (!w.pako) files.push('libs/pako.min.js');
-        if (!w.THREE) files.push('libs/three.js');
+        if (!w.THREE) {
+            const useWebGPUBundle = this.wantsWebGPU() && (!this.fs || !this.path || (() => {
+                const rp = this.projectController?.projectManager?.getRuntimePath?.();
+                return !rp || this.fs.existsSync(this.path.join(rp, 'libs', 'three_webgpu.js'));
+            })());
+            files.push(useWebGPUBundle ? 'libs/three_webgpu.js' : 'libs/three.js');
+        }
         if (!w.Reactor3D) {
             files.push('reactor_3d.js');
             return files;
@@ -416,6 +523,14 @@ class MapEditor3D {
             this.enabled = true;
             this.projectController?.modelPropsManager?.preview2D?.suspend();
             this._stage('canvas');
+            await this.prepareWebGPU();
+            if (!this.activationIsCurrent(generation)) {
+                if (this._pendingWebGPU) Reactor3D.WebGPU.retire(this._pendingWebGPU.renderer);
+                this._pendingWebGPU = null;
+                this._clearStage();
+                this.teardown();
+                return false;
+            }
             if (!this.createCanvas()) throw new Error('The 3D map container could not be found.');
             if (!this.activationIsCurrent(generation)) {
                 this._clearStage();
@@ -754,7 +869,10 @@ class MapEditor3D {
         const sharedPixiRenderer = this._sharedPixiRenderer;
         if (this.renderer) {
             const renderer = this.renderer;
+            const wasWebGPU = !!this._isWebGPU;
             this.renderer = null;
+            this._isWebGPU = false;
+            this._pendingWebGPU = null;
             // While the renderer can still free them: a renderer's own dispose leaves every
             // graphics-card copy it was not told about, and on the context shared with the 2D
             // view nothing else ever frees those.
@@ -763,12 +881,13 @@ class MapEditor3D {
             }
             const release = typeof RRModelRelease !== 'undefined' ? RRModelRelease : null;
             // Its own context goes back to the browser; the shared one is the 2D view's.
-            if (release && this._ownCanvas) release.dropRenderer(renderer);
+            if (release && this._ownCanvas && !wasWebGPU) release.dropRenderer(renderer);
             else {
                 release?.untrack(renderer);
                 // The view's own colour and depth target first: on a context shared with the 2D view the renderer's
                 // dispose frees no render targets, and each 3D off and on left a canvas-sized one behind.
                 try { this._mainTarget?.dispose(); } catch (_) {}
+                renderer.__rrRetired = true;
                 try { renderer.dispose(); } catch (_) {}
             }
             // Either way it is not the next renderer's to draw into.
@@ -883,6 +1002,43 @@ class MapEditor3D {
         if (this.renderer && this.canvas) return true;
 
         const app = this.projectController?.app;
+        if (this._pendingWebGPU && this._pendingWebGPU.renderer && this._pendingWebGPU.canvas) {
+            const pre = this._pendingWebGPU;
+            this._pendingWebGPU = null;
+            this._contextStrategy = 'webgpu';
+            this._isWebGPU = true;
+            this._pixiWasRunning = app?.ticker?.started === true;
+            app?.stop?.();
+            this._released2D = MapEditor3D.release2DGraphics(app?.renderer);
+            this.canvas = pre.canvas;
+            container.appendChild(this.canvas);
+            this._ownCanvas = true;
+            this.inputSurface = document.createElement('div');
+            this.inputSurface.id = 'map-3d-input';
+            this.inputSurface.style.cssText = MapEditor3D.INPUT_SURFACE_CSS;
+            container.appendChild(this.inputSurface);
+            this.createHint(container);
+            this.renderer = pre.renderer;
+            if (typeof Reactor3D !== 'undefined' && Reactor3D.WebGPU) {
+                Reactor3D._activeBackend = 'webgpu';
+                Reactor3D.WebGPU.installGuards();
+                if (typeof Reactor3D.WebGPU.configureRenderer === 'function') {
+                    Reactor3D.WebGPU.configureRenderer(this.renderer);
+                }
+                const ai = Reactor3D.WebGPU._adapterInfo || {};
+                const label = [ai.vendor, ai.architecture, ai.description].filter(Boolean).join(' ') || 'hardware GPU';
+                console.info('RPG Reactor Editor 3D backend: WebGPU (' + label + ')');
+            }
+            this.reportGpuTier();
+            const lowVram = typeof Reactor3D !== 'undefined' && !!Reactor3D.WebGPU?._lowVram;
+            this.renderer.setPixelRatio((lowVram || this._isWeakGpu()) ? 1 : Math.min(2, window.devicePixelRatio || 1));
+            this.camera = Reactor3D.createCamera({ fov: 40 });
+            this.resize();
+            this.attachInput();
+            return true;
+        }
+        this._isWebGPU = false;
+        if (typeof Reactor3D !== 'undefined') Reactor3D._activeBackend = 'webgl';
         this._contextStrategy = this._pickContextStrategy();
         if (this._contextStrategy === 'separate') {
             // A dedicated canvas and context: the escape hatch for drivers
@@ -909,7 +1065,8 @@ class MapEditor3D {
             });
             if (typeof RRModelRelease !== 'undefined') RRModelRelease.track(this.renderer, 'map-3d');
             this.reportGpuTier();
-            this.renderer.setPixelRatio(this._isWeakGpu() ? 1 : Math.min(2, window.devicePixelRatio || 1));
+            const lowVram = typeof Reactor3D !== 'undefined' && !!Reactor3D.WebGPU?._lowVram;
+            this.renderer.setPixelRatio((lowVram || this._isWeakGpu()) ? 1 : Math.min(2, window.devicePixelRatio || 1));
             if (THREE.SRGBColorSpace) this.renderer.outputColorSpace = THREE.SRGBColorSpace;
             this.camera = Reactor3D.createCamera({ fov: 40 });
             this.resize();
@@ -997,8 +1154,16 @@ class MapEditor3D {
     reportGpuTier() {
         try {
             if (typeof Reactor3D === 'undefined' || !Reactor3D.classifyGpu) return;
-            const gl = this.renderer?.getContext?.();
-            const description = Reactor3D.rendererDescription(gl);
+            // Pieces of the material Invisible are drawn here, as glass, so they can be picked.
+            Reactor3D.SHOW_UNSEEN = true;
+            let description = '';
+            if (this._isWebGPU && Reactor3D.WebGPU && Reactor3D.WebGPU._adapterInfo) {
+                const ai = Reactor3D.WebGPU._adapterInfo;
+                description = [ai.vendor, ai.architecture, ai.description].filter(Boolean).join(' ');
+            } else {
+                const gl = this.renderer?.getContext?.();
+                description = Reactor3D.rendererDescription(gl);
+            }
             const tier = Reactor3D.classifyGpu(description);
             if (tier === 'unknown') return;
             Reactor3D.gpuTierOverride = tier;
@@ -1175,21 +1340,31 @@ class MapEditor3D {
 
         this.attachSidecar(mapData);
         // Another map shows every storey again.
-        if (this._storeyCutMap !== mapData.id) { this._storeyCutMap = mapData.id; this.storeyCut = 0; this._storeyCutKey = null; }
+        if (this._storeyCutMap !== mapData.id) {
+            this._storeyCutMap = mapData.id;
+            this.storeyCut = 0;
+            this._storeyCutKey = null;
+            this.viewMode = 'overview';
+            this._overviewView = null;
+            this._walkFootY = 0;
+        }
         this.syncStoreyCutControl();
+        this.syncViewModeControl();
         this.loadClassification();
         // On a map switch, stream uncached rock chunks asynchronously on workers instead of blocking first frame;
         // on same-map edits, unchanged chunks hit cache and only edited chunks mesh before swapping.
         const rockSlot = isMapSwitch ? this._getRockCache(mapData) : null;
         let bitmaps, parallaxes, materials, rockChunkCache, charSheets;
         try {
-            // Images, character sheets, materials, and rock meshes are independent: load in parallel.
+            // Images, character sheets, materials, rock columns, and rock meshes are independent: load in parallel.
+            // Measuring rock columns off-thread prevents a multi-second main-thread freeze on rock-heavy cave maps.
             [bitmaps, parallaxes, materials, rockChunkCache, charSheets] = await Promise.all([
                 this.loadSheets(tileset),
                 this.loadParallaxes(mapData),
                 this.loadMaterials(mapData),
                 isMapSwitch ? Promise.resolve(rockSlot.cache) : this.prepareRockChunks(mapData),
-                this.loadCharacterSheets(mapData)
+                this.loadCharacterSheets(mapData),
+                typeof Reactor3D !== 'undefined' && Reactor3D.prepareRockColumns ? Reactor3D.prepareRockColumns(mapData) : null
             ]);
         } catch (error) {
             if (request === this._rebuildGeneration) this._switchingMap = false;
@@ -1225,6 +1400,8 @@ class MapEditor3D {
             rockFocus: { x: mapData.width / 2, z: mapData.height / 2 },
             onRockChunkReady: isMapSwitch ? (remaining => {
                 if (!this.rebuildIsCurrent(request, renderer)) return;
+                if (this.mapScene?._piecesGroup) this.mapScene._piecesGroup.__rrBundleDirty = true;
+                if (this.mapScene?.scene) this.mapScene.scene().__rrBundleDirty = true;
                 if (remaining === 0 && rockSlot) this._trimRockCaches(rockSlot.maps, mapData.id, rockChunkCache);
                 this.requestRender();
             }) : null,
@@ -1243,6 +1420,7 @@ class MapEditor3D {
         try { globalThis.Reactor3D?.Openings?.drawEditor?.(this); } catch (error) { console.warn('Custom openings:', error); }
         // And the maps they lead to, seen through them (RRMapOpeningView).
         try { globalThis.RRMapOpeningView?.sync(this); } catch (error) { console.warn('Custom openings:', error); }
+        this.syncSolidRock();
         this.buildGrid(mapData);
         this.buildHoverCell();
         if (!await this.buildEvents(mapData, request, charSheets)) return false;
@@ -1620,6 +1798,7 @@ class MapEditor3D {
         if (!this.rebuildIsCurrent(request) || mapScene !== this.mapScene) return false;
 
         this.eventGroup = new THREE.Group();
+        this.eventGroup.name = 'editor-events';
         this.billboards = [];
         this.labels = [];
         this.pickables = [];
@@ -1743,6 +1922,9 @@ class MapEditor3D {
 
         const label = this.eventLabel(event);
         if (label) {
+            // Events on one tile: their names one above the other.
+            const below = (mapData.events || []).filter(other => other && other.id < event.id && other.x === event.x && other.y === event.y).length;
+            if (below && !event._rrDatabaseVehicle) label.geometry.translate(0, below * label.geometry.parameters.height * 1.1, 0);
             label.userData.event = event;
             mesh.userData.label = label;
             this.eventGroup.add(label);
@@ -1805,7 +1987,9 @@ class MapEditor3D {
             // Outer, next outer, inner; then inner, next outer, next inner: both face up (+y).
             index.push(a, a + 1, b, b, a + 1, b + 1);
         }
-        const [dx, dz] = direction === 4 ? [-1, 0] : direction === 6 ? [1, 0] : direction === 8 ? [0, -1] : [0, 1];
+        const slant = Math.SQRT1_2;
+        const [dx, dz] = [1, 3, 7, 9].includes(direction) ? [direction === 1 || direction === 7 ? -slant : slant, direction < 5 ? slant : -slant]
+            : direction === 4 ? [-1, 0] : direction === 6 ? [1, 0] : direction === 8 ? [0, -1] : [0, 1];
         const reach = dx ? rx : rz, half = MapEditor3D.RING_NOTCH * 0.6, tip = reach + MapEditor3D.RING_NOTCH, base = reach - band;
         const at = positions.length / 3;
         // The arrowhead: its tip outside the ring, its base across the band.
@@ -1832,7 +2016,7 @@ class MapEditor3D {
         ring.renderOrder = MapEditor3D.RING_ORDER;
         ring.userData.event = event;
         ring.userData.unitRing = true;
-        ring.userData.facing = Number(page?.image?.direction) || 2;
+        ring.userData.facing = Number(page?.image?.rrDir8 || page?.image?.direction) || 2;
         marker.userData.ring = ring;
         this.shapeUnitRing(ring, footprint[0] * reach, footprint[1] * reach);
         const [shiftX, , shiftZ] = MapEditor3D.eventBoxShift(footprint, origin);
@@ -2261,6 +2445,7 @@ class MapEditor3D {
             color: 0xffffff, transparent: true, opacity: 0.14, depthWrite: false, fog: false
         });
         this.grid = new THREE.LineSegments(geometry, material);
+        this.grid.name = 'editor-grid';
         this.grid.visible = this.gridVisible === true || !!mapData.rrWorkshop;
         this.grid.matrixAutoUpdate = false;
         this.grid.updateMatrix();
@@ -2290,6 +2475,7 @@ class MapEditor3D {
         edge.updateMatrix();
         edge.matrixAutoUpdate = false;
         this.plot = new THREE.Group();
+        this.plot.name = 'editor-plot';
         this.plot.add(ground, edge);
         this.plot.updateMatrix();
         this.plot.matrixAutoUpdate = false;
@@ -2391,6 +2577,7 @@ class MapEditor3D {
         this.hoverCell = new THREE.Line(geometry, new THREE.LineBasicMaterial({
             color: 0xfff2a0, transparent: true, opacity: 0.9, depthTest: false, fog: false
         }));
+        this.hoverCell.name = 'editor-hover';
         // Under the labels, over everything else.
         this.hoverCell.renderOrder = 998;
         this.hoverCell.visible = false;
@@ -2425,8 +2612,11 @@ class MapEditor3D {
     updateTerrainInPlace(region) {
         const mapData = this.currentMap();
         if (!mapData || !this.mapScene?.updateTerrain) return false;
+        // On solidRock maps the floor mesh is clipped to exact tunnel contours, so a tunnel edit rebuilds cleanly.
+        if (mapData.reactor3d && mapData.reactor3d.solidRock) return false;
         const changed = this.mapScene.updateTerrain(mapData, region || null);
         if (!changed) return false;
+        this._groundCutStamp = (this._groundCutStamp || 0) + 1;
         if (typeof RRMeshBvh !== 'undefined' && RRMeshBvh.refit) {
             for (const geometry of changed) RRMeshBvh.refit(geometry);
         }
@@ -2547,8 +2737,7 @@ class MapEditor3D {
         if (!mesh) return !sky;
         const image = mesh.material && mesh.material.map && mesh.material.map.image;
         if (!sky || !image || !mesh.userData.sky) return false;
-        mesh.userData.sky.driftX = (Number(sky.scrollX) || 0) / Math.max(1, image.width || 1);
-        mesh.userData.sky.driftY = (Number(sky.scrollY) || 0) / Math.max(1, image.height || 1);
+        Reactor3D.setSkyMotion(mesh, sky, image.width, image.height);
         this.requestRender();
         return true;
     }
@@ -2595,6 +2784,7 @@ class MapEditor3D {
         this.loadMaterials(mapData).then(materials => {
             if (this.mapScene !== scene || this._rebuildGeneration !== request) return;
             scene.updatePieces(mapData, name => materials[name] || null, region);
+            this.syncSolidRock();
             this._lastActiveAt = performance.now();
         }).catch(error => console.error('The pieces could not be laid down again.', error));
         return true;
@@ -2691,12 +2881,15 @@ class MapEditor3D {
         const at = this._selectPoint || (this._selectPoint = new THREE.Vector3());
         for (const light of lights) {
             if (light.attach) continue;
-            at.set(light.x + 0.5, Reactor3D.elevationAt(mapData, Math.round(light.x), Math.round(light.y)) + light.height, light.y + 1);
+            const groundY = Reactor3D.groundHeightAt
+                ? Reactor3D.groundHeightAt(mapData, light.x + 0.5, light.y + 1)
+                : Reactor3D.elevationAt(mapData, Math.round(light.x), Math.round(light.y));
+            at.set(light.x + 0.5, groundY + light.height, light.y + 1);
             const distance = at.distanceTo(eye);
             at.project(this.camera);
             if (at.z > 1) continue;
             const px = rect.left + (at.x + 1) / 2 * rect.width, py = rect.top + (1 - at.y) / 2 * rect.height;
-            if (Math.hypot(px - clientX, py - clientY) <= 14) take({ kind: 'light', distance });
+            if (Math.hypot(px - clientX, py - clientY) <= 16) take({ kind: 'light', distance, lightId: light.id });
         }
         return best;
     }
@@ -2705,7 +2898,7 @@ class MapEditor3D {
      * A Select click on something another group owns, found by selectHitAt:
      * water turns the bar to Terrain with the Look panel on that sheet, a
      * building to Build with the piece selected, a model to Models with that
-     * model selected. True when the bar turned.
+     * model selected, a light to Lighting with that light selected. True when the bar turned.
      */
     selectAcrossGroups(hit, clientX, clientY) {
         const bar = window.reactor?.buildHotbar;
@@ -2713,6 +2906,11 @@ class MapEditor3D {
         if (hit.kind === 'water' && bar.selectWater) return !!bar.selectWater(hit.water);
         if (hit.kind === 'piece' && bar.selectPiece) return !!bar.selectPiece(clientX, clientY);
         if (hit.kind === 'model' && bar.selectModel && this.propsManager()) { bar.selectModel(hit.propId); return true; }
+        if (hit.kind === 'light' && hit.lightId && window.reactor?.lightingManager) {
+            bar.pick('light');
+            window.reactor.lightingManager.select(hit.lightId);
+            return true;
+        }
         return false;
     }
 
@@ -2811,6 +3009,57 @@ class MapEditor3D {
         this._lastActiveAt = performance.now();
     }
 
+    /** What a tool's outline lies on: the ground and what is built on it, or, in solid rock, the ground alone (the rock over it has no top). */
+    shapedHeightAt(mapData, x, z) {
+        if (typeof Reactor3D === 'undefined' || !Reactor3D.groundHeightAt) return 0;
+        const cx = Math.max(0, Math.min(mapData.width - 1e-3, x)), cz = Math.max(0, Math.min(mapData.height - 1e-3, z));
+        if (mapData.reactor3d?.solidRock) return Reactor3D.elevationAt(mapData, Math.floor(cx), Math.floor(cz)) + Reactor3D.terrainHeightAt(mapData, cx, cz);
+        return Reactor3D.groundHeightAt(mapData, cx, cz, Infinity);
+    }
+
+    /**
+     * Solid rock as the editor shows it: a dark sheet over the ground of every cell nothing is dug through, so the
+     * tunnels lie open to the view from above. Built again after a rebuild and after every edit to the pieces.
+     */
+    syncSolidRock() {
+        if (this.solidRockSheet) {
+            this.solidRockSheet.parent?.remove(this.solidRockSheet);
+            this.solidRockSheet.geometry.dispose(); this.solidRockSheet.material.dispose();
+            this.solidRockSheet = null;
+        }
+        const mapData = this.currentMap(), solid = mapData?.reactor3d?.solidRock;
+        if (!solid || !this.mapScene || typeof Reactor3D === 'undefined') return;
+        const W = mapData.width, H = mapData.height;
+        const frame = Reactor3D.solidRockFrameFor ? Reactor3D.solidRockFrameFor(mapData) : null;
+        let geometry = new THREE.PlaneGeometry(W, H, Math.min(256, W), Math.min(256, H));
+        geometry.rotateX(-Math.PI / 2);
+        geometry.translate(W / 2, 0.05, H / 2);
+        const pos = geometry.attributes.position.array;
+        for (let i = 0; i < pos.length; i += 3) {
+            const px = pos[i], pz = pos[i + 2];
+            const cx = Math.max(0, Math.min(W - 1, Math.floor(px)));
+            const cz = Math.max(0, Math.min(H - 1, Math.floor(pz)));
+            pos[i + 1] = Reactor3D.elevationAt(mapData, cx, cz) + Reactor3D.terrainHeightAt(mapData, px, pz) + 0.05;
+        }
+        geometry.attributes.position.needsUpdate = true;
+        if (frame && frame.segs.length && Reactor3D.clipGeometryByField) {
+            const min = frame.min, max = frame.max;
+            // Clip along the exact curved rock wall contour (tucked 16 cm behind the wall) so no rectangular
+            // dark corners ever poke out onto the cave floor.
+            geometry = Reactor3D.clipGeometryByField(geometry, (x, y, z) => {
+                if (x < min[0] || x > max[0] || z < min[2] || z > max[2]) return -1000;
+                return Reactor3D.solidRockField(frame, x, y + 0.08, z);
+            }, -0.16, false);
+        }
+        if (!geometry.index || !geometry.index.count) { geometry.dispose(); return; }
+        const color = new THREE.Color(solid.tint || '#7d7468').multiplyScalar(0.28);
+        this.solidRockSheet = new THREE.Mesh(geometry, new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.86, fog: false, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 }));
+        this.solidRockSheet.renderOrder = 6;
+        this.solidRockSheet.userData.__reactorOverlay = true;
+        this.mapScene.scene().add(this.solidRockSheet);
+        this.requestRender?.();
+    }
+
     /**
      * The River tool's course: a line over the ground through the points
      * clicked (the last one following the pointer), a dot at each, and the
@@ -2819,8 +3068,7 @@ class MapEditor3D {
     showRiverGhost(points, width = 3) {
         if (!this.mapScene || !Array.isArray(points) || !points.length) { this.hideRiverGhost(); return; }
         const mapData = this.currentMap();
-        const height = (x, z) => mapData && typeof Reactor3D !== 'undefined' && Reactor3D.groundHeightAt
-            ? Reactor3D.groundHeightAt(mapData, Math.max(0, Math.min(mapData.width - 1e-3, x)), Math.max(0, Math.min(mapData.height - 1e-3, z)), Infinity) + 0.12 : 0.12;
+        const height = (x, z) => mapData ? this.shapedHeightAt(mapData, x, z) + 0.12 : 0.12;
         if (!this.riverGhost) {
             const group = new THREE.Group();
             const line = new THREE.Line(new THREE.BufferGeometry(), new THREE.LineBasicMaterial({ color: 0x4fb3ff, depthTest: false, transparent: true, fog: false }));
@@ -2831,18 +3079,23 @@ class MapEditor3D {
             this.mapScene.scene().add(group);
         }
         const ghost = this.riverGhost;
-        // The line, every half tile so it lies on the ground between the points.
+        // The line, every half tile so it lies on the ground (or at explicit 3D tunnel floor heights) between points.
         const along = [], band = [], index = [];
+        const has3d = points.some(p => p && Number.isFinite(Number(p[2])));
         for (let i = 0; i < points.length; i++) {
-            const [ax, az] = points[i], [bx, bz] = points[Math.min(points.length - 1, i + 1)];
+            const pa = points[i], pb = points[Math.min(points.length - 1, i + 1)];
+            const [ax, az] = pa, [bx, bz] = pb;
+            const ay = Number.isFinite(Number(pa[2])) ? Number(pa[2]) + 0.14 : height(ax, az);
+            const by = Number.isFinite(Number(pb[2])) ? Number(pb[2]) + 0.14 : height(bx, bz);
             const steps = i + 1 < points.length ? Math.max(1, Math.ceil(Math.hypot(bx - ax, bz - az) * 2)) : 1;
             for (let k = 0; k < steps; k++) {
                 const t = k / steps, x = ax + (bx - ax) * t, z = az + (bz - az) * t;
-                along.push(x, height(x, z), z);
+                const y = has3d ? ay + (by - ay) * t : height(x, z);
+                along.push(x, y, z);
                 if (i + 1 < points.length) {
                     const run = Math.hypot(bx - ax, bz - az) || 1, px = -(bz - az) / run * width / 2, pz = (bx - ax) / run * width / 2;
                     const base = band.length / 3;
-                    band.push(x + px, height(x + px, z + pz), z + pz, x - px, height(x - px, z - pz), z - pz);
+                    band.push(x + px, has3d ? y : height(x + px, z + pz), z + pz, x - px, has3d ? y : height(x - px, z - pz), z - pz);
                     if (k > 0 || i > 0) index.push(base - 2, base - 1, base, base - 1, base + 1, base);
                 }
             }
@@ -2851,7 +3104,11 @@ class MapEditor3D {
         ghost.line.geometry.computeBoundingSphere();
         ghost.band.geometry.setAttribute('position', new THREE.Float32BufferAttribute(band, 3));
         ghost.band.geometry.setIndex(index);
-        ghost.dots.geometry.setAttribute('position', new THREE.Float32BufferAttribute(points.flatMap(([x, z]) => [x, height(x, z) + 0.05, z]), 3));
+        ghost.dots.geometry.setAttribute('position', new THREE.Float32BufferAttribute(points.flatMap(p => {
+            const [x, z] = p;
+            const y = Number.isFinite(Number(p[2])) ? Number(p[2]) + 0.19 : height(x, z) + 0.05;
+            return [x, y, z];
+        }), 3));
         ghost.group.visible = true;
         this._lastActiveAt = performance.now();
     }
@@ -2891,18 +3148,31 @@ class MapEditor3D {
             ((clientX - rect.left) / rect.width) * 2 - 1,
             -((clientY - rect.top) / rect.height) * 2 + 1
         ), this.camera);
+        const manager = this.pieceManager();
+        const erase = !!options.erase || manager?.mode === 'erase';
         const hit = this.raycastMapMeshes();
         let point = hit ? hit.point : null;
+        let onBuildPlane = false;
+        // Building above ground (Z > 0, upper storeys, bridges): intersect the build plane directly whenever
+        // no mesh sits at or above that plane, so hover, click, and drag stay locked to the cursor with zero jump.
+        if (!erase && (manager?.level || 0) > 0) {
+            const refX = point ? Math.max(0, Math.min(mapData.width - 1, Math.floor(point.x))) : Math.floor(mapData.width / 2);
+            const refY = point ? Math.max(0, Math.min(mapData.height - 1, Math.floor(point.z))) : Math.floor(mapData.height / 2);
+            const refBase = Reactor3D.pieceBaseAt(mapData, refX, refY);
+            const buildY = refBase + manager.level;
+            if (!point || point.y < buildY - 0.15) {
+                const elevated = this._raycaster.ray.intersectPlane(new THREE.Plane(new THREE.Vector3(0, 1, 0), -buildY), new THREE.Vector3());
+                if (elevated) { point = elevated; onBuildPlane = true; }
+            }
+        }
         if (!point) {
             const ground = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
             point = this._raycaster.ray.intersectPlane(ground, new THREE.Vector3());
         }
         if (!point) return null;
-        const manager = this.pieceManager();
-        const erase = !!options.erase || manager?.mode === 'erase';
         // A door's leaf hangs in the middle of its cell: the cell under the hit is the door's, whichever face is struck.
-        const doorId = hit && hit.object?.userData?.rrDoor || 0;
-        const onPiece = !!(hit && hit.object?.userData?.pieces) && !doorId;
+        const doorId = !onBuildPlane && hit && hit.object?.userData?.rrDoor || 0;
+        const onPiece = !onBuildPlane && !!(hit && hit.object?.userData?.pieces) && !doorId;
         const normal = onPiece ? this.triangleNormal(hit.object, hit.triangle) : null;
         const top = !!(normal && normal.y > 0.5);
         const side = !!(normal && Math.abs(normal.y) <= 0.5);
@@ -2920,12 +3190,13 @@ class MapEditor3D {
         let z;
         // The level just under a top struck: a block's top (k + 1) is level k, and so is a rung's (k + 0.29).
         if (erase) z = top ? Math.max(0, Math.floor(rel - 0.02)) : Math.max(0, Math.floor(rel + 0.02));
+        else if (onBuildPlane) z = manager?.level || 0;
         else z = Math.max(manager?.level || 0, top ? Math.round(rel) : Math.max(0, Math.floor(rel + 0.02)));
         const max = RRMapElevation?.PIECE_MAX_LEVEL ?? 240;
         // The face pointed at, for a screen on a wall: which way it looks and whose cell it is.
         const sideName = side ? (Math.abs(normal.x) >= Math.abs(normal.z) ? (normal.x > 0 ? 'east' : 'west') : (normal.z > 0 ? 'south' : 'north')) : null;
         const faceCell = side ? { x: Math.max(0, Math.min(mapData.width - 1, Math.floor(point.x - normal.x * 0.5))), y: Math.max(0, Math.min(mapData.height - 1, Math.floor(point.z - normal.z * 0.5))) } : null;
-        const target = { x, y, z: Math.min(max, z), side: sideName, faceCell, height: Math.max(0, rel), top, point: { x: point.x, z: point.z } };
+        const target = { x, y, z: Math.min(max, z), side: sideName, faceCell, height: Math.max(0, rel), top, pointY: point.y, point: { x: point.x, z: point.z } };
         if (doorId) target.door = doorId;
         return target;
     }
@@ -3011,7 +3282,8 @@ class MapEditor3D {
         const at = Reactor3D.shapePlacer(piece, Reactor3D.pieceBaseAt(mapData, piece.x, piece.y));
         const corners = [];
         for (const u of [0, 1]) for (const y of [0, 1]) for (const v of [0, 1]) corners.push(at(u, y, v));
-        return { corners, size: piece.size || [1, 1, 1], angle: piece.angle || 0, tilt: piece.tilt || 0, roll: piece.roll || 0 };
+        const angle = (((piece.angle || 0) + (piece.rot || 0) * 90) % 360 + 360) % 360;
+        return { corners, size: piece.size || [1, 1, 1], angle, tilt: piece.tilt || 0, roll: piece.roll || 0 };
     }
 
     /** A handle drag applied to the selected shape as the pointer moves. */
@@ -3031,7 +3303,7 @@ class MapEditor3D {
         } else if (held.mode === 'turn') {
             const deg = RRShapeGizmo3D.turn(this.shapeGizmo, held, this.camera, this.canvas.getBoundingClientRect(), clientX, clientY);
             if (deg === null) return false;
-            patch = held.axis === 'yaw' ? { angle: (360 - deg) % 360 } : held.axis === 'pitch' ? { tilt: deg } : { roll: deg };
+            patch = held.axis === 'yaw' ? { angle: (360 - deg) % 360, rot: 0 } : held.axis === 'pitch' ? { tilt: deg } : { roll: deg };
         } else {
             const t = held.travel(clientX, clientY);
             const i = held.axis === 'u' ? 0 : held.axis === 'y' ? 1 : 2;
@@ -3134,13 +3406,13 @@ class MapEditor3D {
         const doorKey = door ? ':door:' + [door.x - target.x, door.y - target.y, door.rot, door.width, door.style].join(',') : '';
         // A building turned or grown while picked up has a new footprint: its slab is made again.
         const intoKey = carved ? ':into:' + JSON.stringify(carved.map(p => [p.kind, p.x - into.wall.x, p.y - into.wall.y, p.z - into.wall.z, p.height || 5, p.rot, p.size, p.offset])) : '';
-        const baseKey = intoKey + doorKey + (stamp ? (bounds ? 'move:' + manager.selectedGroup + ':' + stamp.size.join('x') : 'stamp:' + manager.structure + ':' + turn + ':' + (manager.stampScale || 1)) : (erase ? 'erase' : manager.kind) + ':' + (manager.kind === 'ladder' && manager.ladderRotFor ? manager.ladderRotFor(target) ?? manager.rot : manager.rot) + ':' + JSON.stringify([manager.sizeFor ? manager.sizeFor(manager.kind) : null, manager.params && manager.params[manager.kind], manager.kind === 'stair' ? [manager.stairSteps, manager.stairWidth] : manager.kind === 'ladder' ? [manager.ladderHeight, manager.ladderWidth] : manager.kind === 'rock' ? [manager.rockVary && manager.rockSeed, manager.rockCap, manager.rockTint] : null, manager.heightFor ? manager.heightFor(manager.kind) : 5, manager.kind === 'floor' ? manager.floorBrush : 1, manager.tints ? manager.tints[manager.kind] || '' : '', manager.pillarThick, manager.roofRise]));
+        const baseKey = intoKey + doorKey + (stamp ? (bounds ? 'move:' + manager.selectedGroup + ':' + stamp.size.join('x') : 'stamp:' + manager.structure + ':' + turn + ':' + (manager.stampScale || 1)) : (erase ? 'erase' : manager.kind) + ':' + (manager.kind === 'ladder' && manager.ladderRotFor ? manager.ladderRotFor(target) ?? manager.rot : manager.rot) + ':' + JSON.stringify([manager.sizeFor ? manager.sizeFor(manager.kind) : null, manager.params && manager.params[manager.kind], manager.kind === 'stair' ? [manager.stairSteps, manager.stairWidth] : manager.kind === 'ladder' ? [manager.ladderHeight, manager.ladderWidth] : manager.kind === 'rock' ? [manager.rockVary && manager.rockSeed, manager.rockCap, manager.rockTint] : null, manager.heightFor ? manager.heightFor(manager.kind) : 5, manager.kind === 'floor' ? [manager.floorShape || 'square', manager.floorShape === 'round' ? manager.floorDiameter : manager.floorBrush] : 1, manager.tints ? manager.tints[manager.kind] || '' : '', manager.pillarThick, manager.roofRise]));
         // What will be laid, as it will be drawn there: joined to what stands beside it and stood on its own cells' ground
         // (Reactor3D.previewPieces). A stair run shows whole, every step as wide as it will be laid; so do a ladder and a floor brush.
         const plainRun = !stamp && !erase && !carved && !door;
         const run = !plainRun ? null : Reactor3D.previewPieces(manager.kind === 'stair' && manager.stairRun ? manager.stairRun(Object.assign({ id: 0, material: '' }, manager.pieceFor({ x: 0, y: 0, z: 0 })))
             : manager.kind === 'ladder' && manager.ladderRun ? manager.ladderRun(Object.assign({ id: 0, material: '' }, manager.pieceFor({ x: 0, y: 0, z: 0 }), { rot: manager.ladderRotFor(target) ?? manager.rot }))
-            : manager.kind === 'floor' && manager.floorBrush > 1 && manager.brushCells
+            : manager.kind === 'floor' && manager.floorShape !== 'round' && manager.floorBrush > 1 && manager.brushCells
                 ? manager.brushCells({ x: 0, y: 0, z: 0 }).map(cell => Object.assign({ id: 0, material: '' }, manager.pieceFor(cell)))
                 : [Object.assign({ id: 0, material: '' }, manager.pieceFor({ x: 0, y: 0, z: 0 }))], mapData, { x: target.x, y: target.y, z: target.z || 0 });
         // (Made again when what it meets changes: another neighbor, other ground.)
@@ -3167,9 +3439,10 @@ class MapEditor3D {
         const base = Reactor3D.pieceBaseAt(mapData, target.x, target.y);
         if (carved) this.pieceGhost.position.set(into.wall.x, Reactor3D.pieceBaseAt(mapData, into.wall.x, into.wall.y) + into.wall.z, into.wall.y);
         else if (stamp) {
-            // A quarter turn swaps the footprint's sides.
-            const [W, H] = turn % 2 ? [stamp.size[1], stamp.size[0]] : stamp.size;
-            const x = Math.max(0, Math.min(mapData.width - W, target.x)), y = Math.max(0, Math.min(mapData.height - H, target.y));
+            // A quarter turn swaps the footprint's sides; scaled blueprints clamp by their scaled footprint.
+            const sc = bounds ? 1 : (manager.stampScale || 1);
+            const [W, H] = turn % 2 ? [stamp.size[1] * sc, stamp.size[0] * sc] : [stamp.size[0] * sc, stamp.size[1] * sc];
+            const x = Math.max(0, Math.min(Math.max(0, mapData.width - W), target.x)), y = Math.max(0, Math.min(Math.max(0, mapData.height - H), target.y));
             this.pieceGhost.position.set(x, base, y);
         } else {
             // A shape stands where the pointer is, to the quarter tile.
@@ -3236,8 +3509,14 @@ class MapEditor3D {
         if (!this.terrainRing) this.buildTerrainRing();
         if (!this.terrainRing) return;
         const terrain = this.terrainManager();
-        // The Path tool's ring is the road's own width.
-        const radius = terrain?.mode === 'path' && terrain.pathBrush ? terrain.pathBrush().radius : terrain?.radius || 3;
+        // Match the ring truthfully to each tool's actual footprint: Path, Tunnel, River, Bush, Pick, or brush radius.
+        const isFoliage = terrain?.isFoliageMode?.();
+        const radius = terrain?.mode === 'path' && terrain.pathBrush ? terrain.pathBrush().radius
+            : terrain?.mode === 'tunnel' ? terrain.tunnelWidth / 2
+            : terrain?.mode === 'river' ? (terrain.riverWidth || 3) / 2
+            : isFoliage && terrain.foliageAction === 'pick' ? 0.3
+            : terrain?.mode === 'bush' && terrain.foliageAction === 'paint' ? Math.max(0.35, (terrain.bushSize || 1.6) / 2)
+            : terrain?.radius || 3;
         const positions = this.terrainRing.geometry.attributes.position;
         const band = MapEditor3D.TERRAIN_RING, segments = band.segments;
         const cx = point.x + 0.5, cz = point.y + 0.5;
@@ -3245,7 +3524,7 @@ class MapEditor3D {
         const radii = [radius - band.bright, radius, radius, radius + band.dark];
         for (let i = 0; i <= segments; i++) {
             const angle = (i / segments) * Math.PI * 2, cos = Math.cos(angle), sin = Math.sin(angle);
-            const y = Reactor3D.groundHeightAt(mapData, cx + cos * radius, cz + sin * radius) + 0.06;
+            const y = this.shapedHeightAt(mapData, cx + cos * radius, cz + sin * radius) + 0.06;
             for (let k = 0; k < 4; k++) positions.setXYZ(i * 4 + k, cx + cos * radii[k], y, cz + sin * radii[k]);
         }
         positions.needsUpdate = true;
@@ -3444,7 +3723,7 @@ class MapEditor3D {
         RREventPreviewModels.templateFor(project, spec, this).then(template => {
             if (!template || !this.rebuildIsCurrent(request) || this.eventGroup !== group) return;
             const vehicle = typeof RRVehicles !== 'undefined' ? RRVehicles.vehicleOf(event) : null;
-            const direction = vehicle ? RRVehicles.dir8OfYaw(vehicle.yaw) : page?.image?.direction || 2;
+            const direction = vehicle ? RRVehicles.dir8OfYaw(vehicle.yaw) : page?.image?.rrDir8 || page?.image?.direction || 2;
             const object = RREventPreviewModels.instance(template, spec, direction);
             // Where the event's box stands: the ground under its tile, the terrain's rise and fall with it.
             const elevation = MapEditor3D.eventFeet(mapData, event);
@@ -4063,6 +4342,62 @@ class MapEditor3D {
     }
 
     /**
+     * Where the model in hand goes on the wall under the pointer: flat against it, facing out, its middle at the
+     * pointer's height. `{ x, y, z, yaw, normal, at, width }`, or null off a wall (or with nothing that hangs).
+     */
+    wallMountAt(clientX, clientY) {
+        const manager = this.propsManager(), mapData = this.currentMap();
+        if (!manager?.placing?.() || !manager.onWalls?.() || !mapData || !this.groundPointAt(clientX, clientY)) return null;
+        const hit = this.raycastMapMeshes();
+        const position = hit?.object?.geometry?.attributes?.position;
+        if (!position || !(hit.triangle >= 0)) return null;
+        const { index, drawRange } = hit.object.geometry, first = (drawRange?.start || 0) + hit.triangle * 3;
+        const corner = k => new THREE.Vector3().fromBufferAttribute(position, index ? index.getX(first + k) : first + k).applyMatrix4(hit.object.matrixWorld);
+        const a = corner(0), normal = corner(1).sub(a).cross(corner(2).sub(a)).normalize();
+        if (!(Math.abs(normal.y) < 0.5)) return null;
+        if (normal.dot(this._raycaster.ray.direction) > 0) normal.negate();
+        normal.y = 0;
+        normal.normalize();
+        const facing = Math.atan2(normal.x, normal.z);
+        // The model's own box as it stands turned to the front; known once the ghost is made.
+        const box = this.placementGhost?.userData.restBox, size = manager.fields.size;
+        const back = box ? -box.min.z : 0, middle = box ? (box.min.y + box.max.y) / 2 : size / 2, width = box ? box.max.x - box.min.x : size;
+        return this.wallMountFrom({ normal, facing, back, middle, width }, hit.point);
+    }
+
+    /** Where the model in hand hangs from the ceiling over the ground pointed at: `{ x, y, z }`, or null with no ceiling there. */
+    ceilingMountAt(point) {
+        const manager = this.propsManager();
+        if (!point || !manager?.placing?.() || !manager.onCeiling?.()) return null;
+        const box = this.placementGhost?.userData.restBox, z = manager.ceilingZ(point.x, point.y, box ? box.max.y - Math.min(0, box.min.y) : 0);
+        return z === null ? null : { x: point.x, y: point.y, z };
+    }
+
+    /** That place with the wall and the model known, for a point on the wall. */
+    wallMountFrom(wall, at) {
+        const round = v => Math.round(v * 100) / 100, manager = this.propsManager(), mapData = this.currentMap();
+        const x = round(at.x + wall.normal.x * wall.back - 0.5), y = round(at.z + wall.normal.z * wall.back - 0.5);
+        if (x < -0.5 || y < -0.5 || x > mapData.width - 0.5 || y > mapData.height - 0.5) return null;
+        const ground = Reactor3D.groundHeightAt ? Reactor3D.groundHeightAt(mapData, x + 0.5, y + 0.5) : Reactor3D.elevationAt(mapData, Math.round(x), Math.round(y));
+        const turn = wall.facing * 180 / Math.PI + (Number(manager.fields.yaw) || 0);
+        return Object.assign({}, wall, { x, y, z: Math.max(RRMapElevation.propLeast(mapData), round(at.y - wall.middle - ground)), yaw: Math.round((((turn % 360) + 360) % 360) * 10) / 10, at: at.clone() });
+    }
+
+    /** A drag along the wall lines up more of the same, edge to edge and level with the first; one undo step in all. */
+    extendWallRow(clientX, clientY) {
+        const last = this.pointer.propWall, manager = this.propsManager();
+        const now = last && this.wallMountAt(clientX, clientY);
+        if (!now || now.normal.dot(last.normal) < 0.98 || !(last.width > 0.05)) return;
+        const along = new THREE.Vector3(last.normal.z, 0, -last.normal.x);
+        const gap = now.at.clone().sub(last.at).dot(along), way = Math.sign(gap);
+        for (let left = Math.min(40, Math.floor(Math.abs(gap) / last.width)); left > 0; left--) {
+            const next = this.wallMountFrom(last, this.pointer.propWall.at.clone().addScaledVector(along, way * last.width));
+            if (!next || !manager.place(next.x, next.y, { z: next.z, yaw: next.yaw, direction: 2, record: false })) return;
+            this.pointer.propWall = next;
+        }
+    }
+
+    /**
      * A half-seen copy of the chosen model where a click would place it,
      * following the cursor over the ground. Built once per model and pose,
      * hidden when the cursor is over a prop or off the map.
@@ -4092,6 +4427,13 @@ class MapEditor3D {
                 });
                 ghost.userData.__reactorOverlay = true;
                 ghost.userData.placementGhost = true;
+                // As it stands facing the front, for hanging it on a wall (wallMountAt).
+                ghost.userData.standingYaw = ghost.rotation.y;
+                ghost.userData.restYaw = ghost.rotation.y - Reactor3D.dir8Yaw(manager.fields.direction);
+                ghost.rotation.y = ghost.userData.restYaw;
+                ghost.updateMatrixWorld(true);
+                ghost.userData.restBox = new THREE.Box3().setFromObject(ghost);
+                ghost.rotation.y = ghost.userData.standingYaw;
                 this.mapScene.scene().add(ghost);
                 this.placementGhost = ghost;
                 this.requestRender();
@@ -4099,9 +4441,27 @@ class MapEditor3D {
             }).catch(() => {});
         }
         this._ghostPoint = point;
+        const mount = this.wallMountAt(clientX, clientY);
+        if (this.placementGhost) this.placementGhost.rotation.y = mount ? this.placementGhost.userData.restYaw + mount.facing : this.placementGhost.userData.standingYaw;
+        if (mount && this.placementGhost) {
+            this.placementGhost.visible = true;
+            this.placeProp(this.placementGhost, { x: mount.x, y: mount.y, z: mount.z }, mapData);
+            return;
+        }
+        const hung = this.ceilingMountAt(point);
+        if (hung && this.placementGhost) {
+            this.placementGhost.visible = true;
+            this.placeProp(this.placementGhost, hung, mapData);
+            return;
+        }
+        const baseGround = Reactor3D.groundHeightAt
+            ? Reactor3D.groundHeightAt(mapData, point.x + 0.5, point.y + 0.5)
+            : Reactor3D.elevationAt(mapData, Math.round(point.x), Math.round(point.y));
+        const surfaceLift = Number.isFinite(point.hitY) && point.hitY > baseGround + 0.05 ? Math.round((point.hitY - baseGround) * 100) / 100 : 0;
+        const ghostZ = Math.round(((manager.fields.z || 0) + surfaceLift) * 100) / 100;
         if (this.placementGhost) {
             this.placementGhost.visible = true;
-            this.placeProp(this.placementGhost, { x: point.x, y: point.y, z: manager.fields.z || 0 }, mapData);
+            this.placeProp(this.placementGhost, { x: point.x, y: point.y, z: ghostZ }, mapData);
         }
     }
 
@@ -4603,7 +4963,7 @@ class MapEditor3D {
         if (!point) return null;
         const x = Math.max(0, Math.min(mapData.width - 1, point.x - 0.5));
         const y = Math.max(0, Math.min(mapData.height - 1, point.z - south));
-        return { x: Math.round(x * 100) / 100, y: Math.round(y * 100) / 100 };
+        return { x: Math.round(x * 100) / 100, y: Math.round(y * 100) / 100, hitY: hit ? Math.round(point.y * 1000) / 1000 : null };
     }
 
     /** Mark a prop as the selected one and put the pose rings on it. */
@@ -4927,7 +5287,9 @@ class MapEditor3D {
         const big = window.RRAssetFiles?.isBigCharacter
             ? window.RRAssetFiles.isBigCharacter(image.characterName)
             : /^[!$]*\$/.test(image.characterName) && !/\[8D\]/i.test(image.characterName);
-        const directionRow = { 2: 0, 4: 1, 6: 2, 8: 3 }[image.direction || 2] || 0;
+        const diagonal = window.RRAssetFiles?.diagonalCell?.(image);
+        const directionRow = diagonal ? diagonal.row : { 2: 0, 4: 1, 6: 2, 8: 3 }[image.direction || 2] || 0;
+        const block = diagonal ? diagonal.index : image.characterIndex || 0;
 
         let frameWidth, frameHeight, baseX, baseY;
         if (big) {
@@ -4938,8 +5300,8 @@ class MapEditor3D {
         } else {
             frameWidth = sheet.width / 12;
             frameHeight = sheet.height / 8;
-            baseX = ((image.characterIndex || 0) % 4) * 3 * frameWidth;
-            baseY = (Math.floor((image.characterIndex || 0) / 4) * 4 + directionRow) * frameHeight;
+            baseX = (block % 4) * 3 * frameWidth;
+            baseY = (Math.floor(block / 4) * 4 + directionRow) * frameHeight;
         }
 
         const canvas = document.createElement('canvas');
@@ -5026,8 +5388,9 @@ class MapEditor3D {
      * labels overlap into an unreadable band, and the sprites alone read fine.
      */
     updateLabelVisibility() {
-        const visible = this.view.distance <= this.LABEL_DISTANCE;
-        const scale = this.view.distance / this.LABEL_REFERENCE;
+        const refDist = this.isWalkView() ? 8 : this.view.distance;
+        const visible = refDist <= this.LABEL_DISTANCE;
+        const scale = refDist / this.LABEL_REFERENCE;
         for (const label of this.labels || []) {
             label.visible = visible;
             label.scale.setScalar(scale);
@@ -5064,17 +5427,32 @@ class MapEditor3D {
             -((clientY - rect.top) / rect.height) * 2 + 1
         );
         this._raycaster.setFromCamera(point, this.camera);
+        const precise = !!(arguments[3] && arguments[3].precise);
+        // When clicking (precise), ignore events occluded behind a nearer cave wall/floor.
+        const mapHit = precise && this.mapScene ? this.raycastMapMeshes() : null;
+        const maxDist = mapHit && Number.isFinite(mapHit.distance) ? mapHit.distance + 0.35 : Infinity;
         const hits = this._raycaster.intersectObjects(this.pickables, false);
-        let best = hits.length ? { object: hits[0].object, distance: hits[0].distance } : null;
+        let best = hits.length && hits[0].distance <= maxDist ? { object: hits[0].object, distance: hits[0].distance } : null;
         // A previewed model IS its event to the hand: clicking the machine
-        // selects the machine. Boxes, not triangles — cheap on heavy meshes.
+        // selects the machine. Coarse box filter first; on clicks, verify the
+        // ray actually hits the mesh (so hollow rings like the Stargate or
+        // walking inside a large pickBox never hijack clicks on empty ground).
         if (this.eventGroup) {
             const ray = this._raycaster.ray;
             const at = this._pickPoint || (this._pickPoint = new THREE.Vector3());
             for (const child of this.eventGroup.children) {
                 if (!child.userData.modelPreview || !child.userData.event || !child.userData.pickBox) continue;
-                if (!ray.intersectBox(child.userData.pickBox, at)) continue;
-                const distance = at.distanceTo(ray.origin);
+                const box = child.userData.pickBox;
+                const inside = box.containsPoint(ray.origin);
+                if (!inside && !ray.intersectBox(box, at)) continue;
+                let distance = inside ? Infinity : at.distanceTo(ray.origin);
+                if (precise || inside) {
+                    const meshHits = this._raycaster.intersectObject(child, true);
+                    const realHit = meshHits.find(h => h.distance > 0.05 && !(h.object.userData && h.object.userData.__reactorOverlay) && !this.cutAway?.(h));
+                    if (!realHit) continue;
+                    distance = realHit.distance;
+                }
+                if (distance > maxDist) continue;
                 if (!best || distance < best.distance) best = { object: child, distance };
             }
         }
@@ -5088,7 +5466,15 @@ class MapEditor3D {
                 if (event && (event.x !== at.x || event.y !== at.y)) return this.eventMarker(event);
             }
         }
-        return best ? best.object : null;
+        return best ? this.sharedMarker(best.object) : null;
+    }
+
+    /** Events in one place lie in one another: there the selected one answers, as on the 2D map. One on a floor above or below is its own. */
+    sharedMarker(mesh) {
+        const event = mesh.userData.event, selected = this.eventManager()?.selectedEvent;
+        if (!event || !selected || event._rrDatabaseVehicle || event.id === selected.id || event.x !== selected.x || event.y !== selected.y) return mesh;
+        const from = this.eventMarker(event), to = this.eventMarker(selected);
+        return from && to && Math.abs(from.userData.box.position.y - to.userData.box.position.y) < 0.5 ? to : mesh;
     }
 
     /**
@@ -5600,7 +5986,7 @@ class MapEditor3D {
         }
         this.billboards = [];
         this.labels = [];
-        for (const key of ['grid', 'hoverCell', 'pieceGhost', 'waterGhost']) {
+        for (const key of ['grid', 'hoverCell', 'pieceGhost', 'waterGhost', 'waterSelection']) {
             const mesh = this[key];
             if (!mesh) continue;
             mesh.geometry.dispose();
@@ -5626,6 +6012,10 @@ class MapEditor3D {
         if (this.shapeGizmo && typeof RRShapeGizmo3D !== 'undefined') { RRShapeGizmo3D.dispose(this.shapeGizmo); this.shapeGizmo = null; }
         if (this.eventArrows && typeof RRAxisArrows3D !== 'undefined') { RRAxisArrows3D.dispose(this.eventArrows); this.eventArrows = null; }
         this.hidePlacementGhost(true);
+        if (this._groundCutCache?.texture) {
+            this._groundCutCache.texture.dispose();
+            this._groundCutCache = null;
+        }
         if (this.mapScene) {
             // The maps past the border are not this scene's to destroy: they stand in the next one.
             globalThis.RRMapNeighborView?.hold(this);
@@ -5647,6 +6037,11 @@ class MapEditor3D {
         this.view.distance = Math.max(12, Math.max(mapData.width, mapData.height) * 0.9);
         // A workshop plot is seen whole, walls and floors included: far enough back for its width and its height.
         if (mapData.rrWorkshop) this.view.distance = Math.max(14, Math.hypot(mapData.width, mapData.height) * 1.3, (mapData.rrWorkshop.maxLevel + 1) * 1.6);
+        if (this.viewMode && this.viewMode !== 'overview') {
+            this.viewMode = 'overview';
+            this._overviewView = null;
+            this.syncViewModeControl?.();
+        }
         this.applyCamera();
     }
 
@@ -5661,6 +6056,9 @@ class MapEditor3D {
             pitch: this.view.pitch,
             distance: this.view.distance
         });
+        if (Reactor3D.fitCameraDepth) {
+            Reactor3D.fitCameraDepth(this.camera, this.view.distance, this.currentMap());
+        }
     }
 
     attachInput() {
@@ -5670,22 +6068,36 @@ class MapEditor3D {
             this._lastActiveAt = performance.now();
             // Building, the left button lays pieces: a right-drag turns the view instead of moving it
             // (a right-click still removes); Shift or the middle button moves it.
-            const turn = event.button === 2 && !event.shiftKey && !event.ctrlKey && !event.altKey && this.canEditPieces();
+            // In Walk mode, right-drag always looks around in place without panning away from the floor.
+            const walk = this.isWalkView();
+            // Right-drag orbits consistently across Build, Terrain, Foliage, Models, Lighting, and Media Surfaces
+            // (Shift+Right-Drag or middle-drag pans).
+            const rightOrbitTool = this.canEditPieces() || this.canEditTerrain() || this.canEditProps()
+                || !!window.reactor?.lightingManager?.active
+                || !!this.projectController?.mediaSurfacePreviewManager?.authoring;
+            const turn = event.button === 2 && !event.shiftKey && !event.ctrlKey && !event.altKey && rightOrbitTool;
             this.pointer = {
                 x: event.clientX,
                 y: event.clientY,
                 // Where the drag began, so a click can be told from an orbit.
                 startX: event.clientX,
                 startY: event.clientY,
+                maxTravel: 0,
+                button: event.button,
                 pan: (event.button !== 0 || event.shiftKey) && !turn,
                 look: (event.button === 0 && event.altKey) || (event.button === 2 && event.ctrlKey),
                 turn,
                 paint: false
             };
+            if (walk) {
+                this.pointer.pan = false;
+                this.pointer.look = false;
+                if (event.button === 2 && !event.shiftKey && !event.ctrlKey && !event.altKey) this.pointer.turn = true;
+            }
             input.setPointerCapture?.(event.pointerId);
             // Once per gesture: what is being looked at cannot change until
             // the camera moves, and the raycast is not free.
-            this.seatPivot();
+            if (!walk) this.seatPivot();
 
             // The pieces tool: a left click lays the chosen piece where the
             // pointer stands, and a drag lays one on every cell it crosses.
@@ -5715,7 +6127,8 @@ class MapEditor3D {
                     // release (a click) turns the bar to that sheet. A drag from here still draws the box.
                     const nearest = held ? null : this.selectHitAt(event.clientX, event.clientY);
                     const water = nearest?.kind === 'water' ? nearest : null;
-                    const propHit = held || water ? null : this.propAt(event.clientX, event.clientY, true);
+                    // Respect nearest occluded hit so clicking a wall/roof never grabs furniture behind it.
+                    const propHit = held || water ? null : (nearest?.kind === 'model' ? nearest.propId : null);
                     if (propHit && this.propsManager() && window.reactor?.buildHotbar?.selectModel) {
                         // A placed model: the bar turns to Models in Select, and the models
                         // tool (below, now holding the map) picks it up and carries a drag.
@@ -5735,7 +6148,7 @@ class MapEditor3D {
                             // here instead draws a box that selects everything inside it, so a
                             // building can be boxed even where its floor covers the ground.
                             manager.selectAt(water ? null : pick);
-                            const planeY = pick && Number.isFinite(pick.top) ? pick.top : 0;
+                            const planeY = pick && Number.isFinite(pick.pointY) ? pick.pointY : 0;
                             const ground = this.planePointAt(event.clientX, event.clientY, planeY);
                             if (ground) this.pointer.band = { start: ground, end: ground, planeY, started: false };
                             if (water) this.pointer.across = { from: 'build', hit: water };
@@ -5773,16 +6186,19 @@ class MapEditor3D {
                 // Look picks with a click: the press only notes it, so a drag from anywhere turns the view
                 // and the sheet in hand stays in hand; the release settles what was clicked (settleSelectClick).
                 if (mode === 'look') this.pointer.across = { from: 'terrain' };
+                const nonBrush = ['look', 'biome', 'sky', 'surround'].includes(mode);
                 const sheet = mode === 'drain' ? this.waterMeshAt(event.clientX, event.clientY) : null;
-                const point = sheet || mode === 'look' ? null : this.groundPointAt(event.clientX, event.clientY);
+                const point = sheet || nonBrush ? null : this.groundPointAt(event.clientX, event.clientY);
                 if (sheet) {
                     this.pointer.terrain = true;
                     this.terrainManager().drainRegion(sheet);
-                }
-                else if (point) {
-                    this.pointer.terrain = true;
-                    this.terrainManager().beginStroke(point);
-                    if (this.canvas) this.canvas.style.cursor = 'crosshair';
+                } else if (point) {
+                    // Only claim the drag when beginStroke actually starts a brush/tool action; otherwise
+                    // let left-drag orbit the camera freely (e.g. Biome, Sky, Beyond the Border, Pick).
+                    if (this.terrainManager().beginStroke(point)) {
+                        this.pointer.terrain = true;
+                        if (this.canvas) this.canvas.style.cursor = 'crosshair';
+                    }
                 }
             }
 
@@ -5810,7 +6226,8 @@ class MapEditor3D {
                     this.pointer.propUndo = this.holdPropsUndo(manager);
                     this.pointer.propRing = ring;
                 } else {
-                    const hitId = this.propAt(event.clientX, event.clientY, true);
+                    const isPlacing = manager.placing();
+                    const hitId = isPlacing ? null : this.propAt(event.clientX, event.clientY, true);
                     if (hitId && manager.tool === 'erase') {
                         manager.remove(hitId);
                         this.pointer.propPlaced = true;
@@ -5818,23 +6235,44 @@ class MapEditor3D {
                         manager.select(hitId, { fromThree: true });
                         this.selectProp(hitId);
                         const prop = manager.prop(hitId);
-                        const point = this.groundPointAt(event.clientX, event.clientY);
+                        const obj = this.propObject(hitId);
+                        const planeY = obj && Number.isFinite(obj.position?.y) ? obj.position.y : null;
+                        const planePt = planeY !== null ? this.planePointAt(event.clientX, event.clientY, planeY) : null;
+                        const point = planePt ? { x: planePt.x - 0.5, y: planePt.y - 0.5 } : this.groundPointAt(event.clientX, event.clientY);
                         this.pointer.propUndo = this.holdPropsUndo(manager);
-                        this.pointer.propDrag = { id: hitId, offsetX: point ? point.x - prop.x : 0, offsetY: point ? point.y - prop.y : 0 };
+                        this.pointer.propDrag = { id: hitId, planeY, offsetX: point ? point.x - prop.x : 0, offsetY: point ? point.y - prop.y : 0 };
                         if (this.canvas) this.canvas.style.cursor = 'grabbing';
                     } else {
                         const point = this.groundPointAt(event.clientX, event.clientY);
-                        if (point && manager.placing() && manager.scatter && manager.scatter.on) {
+                        const mapData = this.currentMap();
+                        let surfaceLift = 0;
+                        if (point && mapData && Number.isFinite(point.hitY)) {
+                            const baseGround = Reactor3D.groundHeightAt
+                                ? Reactor3D.groundHeightAt(mapData, point.x + 0.5, point.y + 0.5)
+                                : Reactor3D.elevationAt(mapData, Math.round(point.x), Math.round(point.y));
+                            if (point.hitY > baseGround + 0.05) surfaceLift = Math.round((point.hitY - baseGround) * 100) / 100;
+                        }
+                        const mount = isPlacing ? this.wallMountAt(event.clientX, event.clientY) : null;
+                        if (mount) {
+                            // On the wall; a drag from here lines up more along it.
+                            if (manager.place(mount.x, mount.y, { z: mount.z, yaw: mount.yaw, direction: 2 })) { this.pointer.propPlaced = true; this.pointer.propWall = mount; }
+                        } else if (point && isPlacing && manager.scatter && manager.scatter.on) {
                             // Scatter: this one, then more as the drag goes (one undo step).
                             if (manager.scatterAt(point, true)) { this.pointer.propPlaced = true; this.pointer.propScatter = true; }
-                        } else if (point && manager.placing()) {
+                        } else if (point && isPlacing && this.ceilingMountAt(point)) {
+                            const hung = this.ceilingMountAt(point);
+                            if (manager.place(hung.x, hung.y, { z: hung.z })) this.pointer.propPlaced = true;
+                        } else if (point && isPlacing) {
+                            const prevZ = manager.fields.z;
+                            if (surfaceLift > 0) manager.fields.z = Math.round(((prevZ || 0) + surfaceLift) * 100) / 100;
                             const id = manager.place(point.x, point.y);
+                            if (surfaceLift > 0) manager.fields.z = prevZ;
                             if (id) this.pointer.propPlaced = true;
                         } else {
                             manager.select(null, { fromThree: true });
                             this.selectProp(null);
                             // Select off every model: a drag from here turns the view; a click on a water
-                            // sheet or a building turns the bar to its group on release (settleSelectClick).
+                            // sheet, building, or light turns the bar to its group on release (settleSelectClick).
                             if (manager.tool === 'select') this.pointer.across = { from: 'models' };
                         }
                     }
@@ -5861,44 +6299,86 @@ class MapEditor3D {
                     RRAxisArrows3D.emphasize(this.eventArrows, grab.axis, true);
                     this.beginEventDrag();
                 } else {
-                    const mesh = this.eventAt(event.clientX, event.clientY);
+                    const mesh = this.eventAt(event.clientX, event.clientY, undefined, { precise: true });
                     if (mesh) {
                         this.pointer.drag = mesh;
                         // Where the event was taken hold of, in tiles from its own: a sized event's
                         // marker stands in the middle of its footprint, and stays under the pointer.
                         const held = this.tileAt(event.clientX, event.clientY), grabbed = mesh.userData.event;
-                        this.pointer.dragOffset = held && grabbed ? MapEditor3D.eventGrabOffset(grabbed, held,
-                            typeof RRMapElevation !== 'undefined' && RRMapElevation.eventSize ? RRMapElevation.eventSize(this.currentMap(), grabbed.id) : [1, 1],
-                            typeof RRMapElevation !== 'undefined' && RRMapElevation.eventFootprintOrigin ? RRMapElevation.eventFootprintOrigin(this.currentMap(), grabbed.id) : [0, 0]) : [0, 0];
+                        const footprint = grabbed && typeof RRMapElevation !== 'undefined' && RRMapElevation.eventSize
+                            ? RRMapElevation.eventSize(this.currentMap(), grabbed.id) : [1, 1];
+                        const origin = grabbed && typeof RRMapElevation !== 'undefined' && RRMapElevation.eventFootprintOrigin
+                            ? RRMapElevation.eventFootprintOrigin(this.currentMap(), grabbed.id) : [0, 0];
+                        this.pointer.dragOffset = held && grabbed ? MapEditor3D.eventGrabOffset(grabbed, held, footprint, origin) : [0, 0];
+                        // If the grab hit a tall/elevated event whose background ground tile lies outside its footprint,
+                        // anchor drags on the event's own horizontal plane so dragging slides smoothly without jumping.
+                        const dx = held && grabbed ? held.x - grabbed.x : NaN;
+                        const dy = held && grabbed ? held.y - grabbed.y : NaN;
+                        const onFootprint = Number.isFinite(dx) && dx >= origin[0] && dy >= origin[1]
+                            && dx < origin[0] + footprint[0] && dy < origin[1] + footprint[1];
+                        if (grabbed && !onFootprint) {
+                            const planeY = Number.isFinite(mesh.position?.y) ? mesh.position.y : 0;
+                            const grabPt = this.planePointAt(event.clientX, event.clientY, planeY);
+                            if (grabPt) {
+                                this.pointer.dragPlane = { planeY, offsetX: grabPt.x - (grabbed.x + 0.5), offsetY: grabPt.y - (grabbed.y + 0.5) };
+                            }
+                        }
                         this.beginEventDrag();
                     }
                 }
             }
             if (this.pointer.eventArrow) this.pointer.pan = false;
         };
+        this._flushHover = () => {
+            this._hoverRaf = 0;
+            const pending = this._pendingHover;
+            this._pendingHover = null;
+            if (!pending || this.pointer) return;
+            // One raycast answers both questions.
+            const tile = this.tileAt(pending.x, pending.y);
+            this.updateHover(pending.x, pending.y, tile);
+            // Passage: what a character can do at each side of the place under the pointer (the ray is tileAt's).
+            if (globalThis.RRMapEdgeLabels?.on) globalThis.RRMapEdgeLabels.hover(this, pending.x, pending.y, tile);
+            if (tile) window.reactor?.updateMapCoordinates?.(tile.x, tile.y);
+        };
+        this._cancelPendingHover = () => {
+            this._pendingHover = null;
+            if (this._hoverRaf) { cancelAnimationFrame(this._hoverRaf); this._hoverRaf = 0; }
+        };
         this._onPointerMove = event => {
             this._lastActiveAt = performance.now();
             // Where Ctrl+V pastes.
             this._lastPointerClient = { x: event.clientX, y: event.clientY };
             if (!this.pointer) {
-                // One raycast answers both questions.
-                const tile = this.tileAt(event.clientX, event.clientY);
-                this.updateHover(event.clientX, event.clientY, tile);
-                // Passage: what a character can do at each side of the place under the pointer (the ray is tileAt's).
-                if (globalThis.RRMapEdgeLabels?.on) globalThis.RRMapEdgeLabels.hover(this, event.clientX, event.clientY, tile);
-                if (tile) window.reactor?.updateMapCoordinates?.(tile.x, tile.y);
+                // Coalesce high-rate mouse hover moves to at most one 3D raycast per animation frame.
+                this._pendingHover = { x: event.clientX, y: event.clientY };
+                if (typeof requestAnimationFrame === 'function') {
+                    if (!this._hoverRaf) this._hoverRaf = requestAnimationFrame(this._flushHover);
+                } else {
+                    this._flushHover();
+                }
                 return;
             }
+            this._cancelPendingHover();
             const dx = event.clientX - this.pointer.x;
             const dy = event.clientY - this.pointer.y;
             this.pointer.x = event.clientX;
             this.pointer.y = event.clientY;
+            const travelNow = Math.hypot(event.clientX - this.pointer.startX, event.clientY - this.pointer.startY);
+            if (travelNow > (this.pointer.maxTravel || 0)) this.pointer.maxTravel = travelNow;
             if (this.pointer.pieces) {
                 const target = this.pieceStrokeTargetAt(event.clientX, event.clientY);
-                if (target) { this.pieceManager()?.paintAt(target, { rectangle: event.ctrlKey }); this.updatePieceGhost(target); }
+                const pm = this.pieceManager();
+                if (target) {
+                    pm?.paintAt(target, { rectangle: event.ctrlKey });
+                    if (pm?._stroke?.line || pm?._stroke?.rectangle) this.hidePieceGhost();
+                    else this.updatePieceGhost(target);
+                }
                 return;
             }
             if (this.pointer.gizmo) {
+                if (!this.pointer.dragStarted && travelNow <= 4) return;
+                this.pointer.dragStarted = true;
                 if (this.dragShapeGizmo(this.pointer.gizmo, event.clientX, event.clientY)) this.pointer.gizmo.changed = true;
                 return;
             }
@@ -5911,6 +6391,8 @@ class MapEditor3D {
                 return;
             }
             if (this.pointer.pieceMove && this.pointer.pieceMove.many) {
+                if (!this.pointer.dragStarted && travelNow <= 4) return;
+                this.pointer.dragStarted = true;
                 // Many pieces: the whole selection slides by whole cells with the pointer.
                 const move = this.pointer.pieceMove, manager = this.pieceManager();
                 const rect = this.canvas.getBoundingClientRect();
@@ -5926,6 +6408,8 @@ class MapEditor3D {
                 return;
             }
             if (this.pointer.pieceMove) {
+                if (!this.pointer.dragStarted && travelNow <= 4) return;
+                this.pointer.dragStarted = true;
                 // The piece follows the pointer on the plane of its own base, so it slides rather than climbs.
                 const move = this.pointer.pieceMove, manager = this.pieceManager(), piece = manager && manager.selectedPiece();
                 if (!piece || !this.camera || !this.canvas) return;
@@ -5955,32 +6439,58 @@ class MapEditor3D {
                 const point = this.groundPointAt(event.clientX, event.clientY);
                 if (point) { this.terrainManager()?.paintAt(point); this.updateTerrainRing(point); }
             } else if (this.pointer.propSize) {
+                if (!this.pointer.dragStarted && travelNow <= 4) return;
+                this.pointer.dragStarted = true;
                 this.dragPropSize(this.pointer.propSize, event.clientX, event.clientY);
             } else if (this.pointer.propArrow) {
+                if (!this.pointer.dragStarted && travelNow <= 4) return;
+                this.pointer.dragStarted = true;
                 this.dragPropAlongAxis(this.pointer.propArrow, event.clientX, event.clientY);
             } else if (this.pointer.propRing) {
+                if (!this.pointer.dragStarted && travelNow <= 4) return;
+                this.pointer.dragStarted = true;
                 this.dragPropRing(this.pointer.propRing, event.clientX, event.clientY);
             } else if (this.pointer.propDrag) {
-                const point = this.groundPointAt(event.clientX, event.clientY);
+                if (!this.pointer.dragStarted && travelNow <= 4) return;
+                this.pointer.dragStarted = true;
+                const pd = this.pointer.propDrag;
+                const planePt = pd.planeY !== null && pd.planeY !== undefined ? this.planePointAt(event.clientX, event.clientY, pd.planeY) : null;
+                const point = planePt ? { x: planePt.x - 0.5, y: planePt.y - 0.5 } : this.groundPointAt(event.clientX, event.clientY);
                 if (point) {
-                    this.dragPropTo(this.pointer.propDrag.id, {
-                        x: Math.round((point.x - this.pointer.propDrag.offsetX) * 100) / 100,
-                        y: Math.round((point.y - this.pointer.propDrag.offsetY) * 100) / 100
+                    this.dragPropTo(pd.id, {
+                        x: Math.round((point.x - pd.offsetX) * 100) / 100,
+                        y: Math.round((point.y - pd.offsetY) * 100) / 100
                     });
                 }
+            } else if (this.pointer.propWall) {
+                this.extendWallRow(event.clientX, event.clientY);
             } else if (this.pointer.propScatter) {
                 const point = this.groundPointAt(event.clientX, event.clientY);
                 if (point) this.propsManager()?.scatterAt(point, false);
             } else if (this.pointer.propHold) {
                 // A placement is a click; the drag that follows moves nothing.
             } else if (this.pointer.eventArrow) {
+                if (!this.pointer.dragStarted && Math.hypot(event.clientX - this.pointer.startX, event.clientY - this.pointer.startY) <= 4) return;
+                this.pointer.dragStarted = true;
                 this.dragEventAlongAxis(this.pointer.eventArrow, event.clientX, event.clientY);
             } else if (this.pointer.drag) {
-                const tile = this.tileAt(event.clientX, event.clientY);
-                if (tile) {
-                    const [heldX, heldY] = this.pointer.dragOffset || [0, 0];
-                    this.dragEventTo(this.pointer.drag, { x: tile.x - heldX, y: tile.y - heldY });
-                    this.updateHoverCell(tile);
+                if (!this.pointer.dragStarted && Math.hypot(event.clientX - this.pointer.startX, event.clientY - this.pointer.startY) <= 4) return;
+                this.pointer.dragStarted = true;
+                if (this.pointer.dragPlane) {
+                    const dp = this.pointer.dragPlane;
+                    const pt = this.planePointAt(event.clientX, event.clientY, dp.planeY);
+                    if (pt) {
+                        const tile = { x: Math.floor(pt.x - dp.offsetX), y: Math.floor(pt.y - dp.offsetY) };
+                        this.dragEventTo(this.pointer.drag, tile);
+                        this.updateHoverCell(tile);
+                    }
+                } else {
+                    const tile = this.tileAt(event.clientX, event.clientY);
+                    if (tile) {
+                        const [heldX, heldY] = this.pointer.dragOffset || [0, 0];
+                        this.dragEventTo(this.pointer.drag, { x: tile.x - heldX, y: tile.y - heldY });
+                        this.updateHoverCell(tile);
+                    }
                 }
             } else if (this.pointer.look) {
                 this.look(dx, dy);
@@ -6028,15 +6538,20 @@ class MapEditor3D {
                 if (this.canvas) this.canvas.style.cursor = '';
                 return;
             }
-            // A right-click while building: its menu or its removal waited for the release, so a right-drag only turns.
+            // A right-click while building (or right-drag orbit/pan): check maxTravel so orbiting out-and-back
+            // or Shift+Right-Drag panning NEVER deletes a piece or pops a context menu on Windows.
+            const maxTravel = drag ? Math.max(drag.maxTravel || 0, Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY)) : 0;
             if (drag && drag.turn) {
-                const still = Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY) <= 4;
-                if (drag.rightClick && still) this.pieceRightClick(drag.rightClick.x, drag.rightClick.y);
-                // (Where the menu comes after the release, it is told the press was a turn.)
+                const still = maxTravel <= 4;
+                if (drag.rightClick && still && this.canEditPieces()) this.pieceRightClick(drag.rightClick.x, drag.rightClick.y);
                 this._turnedAt = still ? 0 : performance.now();
                 return;
             }
-            if (!drag || drag.pan || drag.look) return;
+            if (drag && (drag.pan || drag.look)) {
+                if (drag.button === 2 && maxTravel > 4) this._turnedAt = performance.now();
+                return;
+            }
+            if (!drag) return;
             if (drag.propHold) {
                 this.finishPropDrag(drag);
                 return;
@@ -6072,9 +6587,10 @@ class MapEditor3D {
             // right-click otherwise gets the same menu the 2D map gives it,
             // judged by the same four-pixel test as a left-click.
             event.preventDefault();
-            if (event.ctrlKey || event.altKey) return;
+            if (event.ctrlKey || event.altKey || event.shiftKey) return;
             const drag = this.pointer;
-            if (drag && Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY) > 4) return;
+            if (drag && Math.max(drag.maxTravel || 0, Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY)) > 4) return;
+            if (!drag && this._turnedAt && performance.now() - this._turnedAt < 400) return;
 
             // With the pieces tool up: in Select, a menu for the piece under the pointer (and the
             // rest of the selection); placing, a right-click pulls the piece off, the way a brick
@@ -6132,9 +6648,12 @@ class MapEditor3D {
                 this.onMapContextMenu(tile, event.clientX, event.clientY);
             }
         };
-        // The outline is a cursor, so it leaves with the cursor rather than
-        // staying behind on the last cell the pointer happened to cross.
-        this._onPointerLeave = () => this.updateHoverCell(null);
+        // The outline and brush ghosts leave with the cursor rather than freezing on the last tile crossed.
+        this._onPointerLeave = () => {
+            this.updateHoverCell(null);
+            if (this.terrainRing) this.terrainRing.visible = false;
+            if (this.waterGhost) this.waterGhost.visible = false;
+        };
         this._onResize = () => this.resize();
         // The window is not the only thing that changes the canvas size — the
         // sidebar divider does too, and that fires no resize event. Without
@@ -6150,7 +6669,7 @@ class MapEditor3D {
         input.addEventListener('pointerup', this._onPointerUp);
         input.addEventListener('pointercancel', this._onPointerUp);
         input.addEventListener('pointerleave', this._onPointerLeave);
-        input.addEventListener('pointerleave', () => this.hidePlacementGhost());
+        input.addEventListener('pointerleave', () => { this._cancelPendingHover?.(); this.hidePlacementGhost(); });
         input.addEventListener('dblclick', this._onDoubleClick);
         input.addEventListener('wheel', this._onWheel, { passive: false });
         input.addEventListener('contextmenu', this._onContextMenu);
@@ -6170,6 +6689,7 @@ class MapEditor3D {
     }
 
     detachInput() {
+        this._cancelPendingHover?.();
         const input = this.inputSurface || this.canvas;
         if (input) {
             input.removeEventListener('pointerdown', this._onPointerDown);
@@ -6215,7 +6735,7 @@ class MapEditor3D {
         // chosen in the palette does not paint under it, as it does not in 2D.
         if (editor.enabled === false) return false;
         const palette = editor.tilesetPaletteViewer;
-        return !!(editor.mapStamp || editor.shadowPenMode
+        return !!(editor.mapStamp || editor.shadowPenMode || editor.eraserMode
             || (palette && palette.selectedTiles && palette.selectedTiles.length));
     }
 
@@ -6346,8 +6866,6 @@ class MapEditor3D {
             manager.selectTile?.(tile.x, tile.y);
             return;
         }
-        // Two events cannot share a cell (a sized event's footprint counts), and the 2D drag refuses the same way.
-        if (manager?.canPlaceEvent && !manager.canPlaceEvent(event, tile.x, tile.y)) return;
 
         if (!this._eventDragSaved) {
             this._eventDragSaved = true;
@@ -6385,7 +6903,7 @@ class MapEditor3D {
     /** Select the event under the pointer, or an empty tile for event creation. */
     handleClick(clientX, clientY) {
         if (!this.canSelectEvents()) return;
-        const picked = this.select(this.eventAt(clientX, clientY));
+        const picked = this.select(this.eventAt(clientX, clientY, undefined, { precise: true }));
         if (typeof this.onEventSelected === 'function') this.onEventSelected(picked?._rrDatabaseVehicle ? null : picked);
         if (picked?._rrDatabaseVehicle) this.eventManager()?.selectVehicle?.(picked);
         if (!picked) {
@@ -6409,7 +6927,7 @@ class MapEditor3D {
         if (this.canEditPieces() || this.canEditTerrain() || this.canEditProps()) return;
         if (!this.canSelectEvents()) {
             const map = this.currentMap();
-            if (map) this.frameMap(map);
+            if (map && !this.isWalkView()) this.frameMap(map);
             return;
         }
         event.preventDefault();
@@ -6437,36 +6955,69 @@ class MapEditor3D {
         this.updateHoverCell(this.canEditTerrain() ? null : tile);
         if (this.canEditTerrain()) {
             const manager = this.terrainManager(), point = this.groundPointAt(clientX, clientY);
-            // The water tools click, and the biome and the border have no brush: no ring.
-            const ringless = ['fill', 'drain', 'look', 'river', 'biome', 'sky', 'surround'].includes(manager.mode);
-            this.updateTerrainRing(ringless ? null : point);
+            // Show width ring before first river click; hide ring in click-only/non-brush modes and Flatten Pick.
+            const riverActive = manager.mode === 'river' && manager.riverPending?.();
+            const ringless = ['fill', 'drain', 'look', 'biome', 'sky', 'surround'].includes(manager.mode)
+                || riverActive || !!manager._pickHeight;
+            this.updateTerrainRing(ringless || (manager.mode === 'tunnel' && manager.tunnelRingless()) ? null : point);
             manager.hoverAt?.(point);
+            if (this.canvas) {
+                if (manager._pickHeight) {
+                    this.canvas.style.cursor = 'crosshair';
+                } else if (manager.mode === 'drain' || manager.mode === 'look') {
+                    const sheet = this.waterMeshAt(clientX, clientY);
+                    this.canvas.style.cursor = sheet ? (manager.mode === 'drain' ? 'not-allowed' : 'pointer') : 'default';
+                }
+            }
         } else if (this.terrainRing) this.terrainRing.visible = false;
         if (this.canEditPieces()) this.updatePieceGhost(this.pieceTargetAt(clientX, clientY));
         else this.hidePieceGhost();
         if (!this.canvas) return;
         if (this.canEditProps()) {
+            const props = this.propsManager();
+            const placing = !!props?.placing?.();
+            // Highlight prop gizmo arrows/rings/size handle on hover so users see exactly what they'll grab.
+            const arrowHover = !placing && this.selectedPropId && this.propArrows && typeof RRAxisArrows3D !== 'undefined'
+                ? RRAxisArrows3D.pick(THREE, this.propArrows, this.camera, this.canvas.getBoundingClientRect(), clientX, clientY) : null;
+            if (this.propArrows && typeof RRAxisArrows3D !== 'undefined') RRAxisArrows3D.emphasize(this.propArrows, arrowHover ? arrowHover.axis : null, false);
+            const sizeHover = !placing && !arrowHover && this.pickPropSize(clientX, clientY);
+            if (this.propSizeHandle?.material) this.propSizeHandle.material.opacity = sizeHover ? 1 : 0.7;
+            const ringHover = !placing && !arrowHover && !sizeHover && this.selectedPropId && this.propRings && typeof RRPoseRings3D !== 'undefined'
+                ? RRPoseRings3D.pick(THREE, this.propRings, this.camera, this._propRect(), clientX, clientY, { yaw: 0, pitch: 0, roll: 0 }) : null;
+            if (this.propRings && typeof RRPoseRings3D !== 'undefined') RRPoseRings3D.emphasize(this.propRings, ringHover ? ringHover.axis : null, false);
+            if (arrowHover || ringHover || sizeHover) {
+                this.canvas.style.cursor = sizeHover ? 'nwse-resize' : 'grab';
+                this.hidePlacementGhost();
+                return;
+            }
             // The prop pick (a box per prop) is throttled to 30 Hz; the
             // ghost is not - it moved at that rate and looked choppy against
             // a view drawing at 60. Its one ground raycast per move is cheap.
             const at = performance.now();
             if (!this._propHoverAt || at - this._propHoverAt >= 33) {
                 this._propHoverAt = at;
-                this._hoverOverProp = this.propAt(clientX, clientY) !== null;
-                const props = this.propsManager();
-                this.canvas.style.cursor = this._hoverOverProp ? (props?.tool === 'erase' ? 'not-allowed' : 'grab') : (props?.placing?.() ? 'copy' : 'default');
+                this._hoverOverProp = !placing && this.propAt(clientX, clientY) !== null;
+                this.canvas.style.cursor = this._hoverOverProp ? (props?.tool === 'erase' ? 'not-allowed' : 'grab') : (placing ? 'copy' : 'default');
             }
-            if (this._hoverOverProp || !tile || !this.propsManager()?.placing?.()) this.hidePlacementGhost();
+            if (!placing || !tile) this.hidePlacementGhost();
             else this.updatePlacementGhost(clientX, clientY);
             return;
         }
         this.hidePlacementGhost();
+        // Highlight 3D Event arrows on hover too.
+        if (this.canDragEvents() && this.selected && this.eventArrows && typeof RRAxisArrows3D !== 'undefined') {
+            const evArrow = RRAxisArrows3D.pick(THREE, this.eventArrows, this.camera, this.canvas.getBoundingClientRect(), clientX, clientY);
+            RRAxisArrows3D.emphasize(this.eventArrows, evArrow ? evArrow.axis : null, false);
+            if (evArrow) { this.canvas.style.cursor = 'grab'; return; }
+        }
         const over = this.canSelectEvents() && this.eventAt(clientX, clientY, tile);
         // Battle Setup: the unit in hand as it will stand, where a click would stand it; over a unit, its name.
         if (typeof window !== 'undefined' && window.RRBattleSetup) window.RRBattleSetup.hover3D(this, this.canSelectEvents() ? tile : null, over ? over.userData?.event : null, { x: clientX, y: clientY });
-        this.canvas.style.cursor = over
-            ? (this.canDragEvents() ? 'grab' : 'pointer')
-            : 'default';
+        if (!this.canEditTerrain()) {
+            this.canvas.style.cursor = over
+                ? (this.canDragEvents() ? 'grab' : 'pointer')
+                : 'default';
+        }
     }
 
     /**
@@ -6488,6 +7039,7 @@ class MapEditor3D {
      * and only the distance along that ray is corrected.
      */
     seatPivot() {
+        if (this.isWalkView()) return false;
         if (!this.camera || !this.mapScene || !this.canvas) return false;
         this._raycaster = this._raycaster || new THREE.Raycaster();
         this._raycaster.setFromCamera(new THREE.Vector2(0, 0), this.camera);
@@ -6520,7 +7072,8 @@ class MapEditor3D {
     orbit(dx, dy) {
         this.view.yaw -= dx * 0.4;
         // Inspect ceilings and undersides; stay short of the pole singularities.
-        this.view.pitch = Math.min(89, Math.max(-89, this.view.pitch - dy * 0.3));
+        const maxPitch = this.isWalkView() ? 82 : 89;
+        this.view.pitch = Math.min(maxPitch, Math.max(-maxPitch, this.view.pitch - dy * 0.3));
         this.applyCamera();
     }
 
@@ -6569,6 +7122,10 @@ class MapEditor3D {
     }
 
     zoom(deltaY, clientX, clientY) {
+        if (this.isWalkView()) {
+            this.walkStep(deltaY < 0 ? 1.25 : -1.25, 0, 0);
+            return;
+        }
         const anchor = this.zoomAnchor(clientX, clientY);
         const factor = deltaY > 0 ? 1.1 : 1 / 1.1;
         const previousDistance = this.view.distance;
@@ -6623,8 +7180,13 @@ class MapEditor3D {
     acceptsFlyKey(event) {
         if (!this.isEnabled() || event.ctrlKey || event.altKey || event.metaKey) return false;
         const target = event.target;
-        if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT'
-            || target.isContentEditable)) return false;
+        // Only block fly/walk keys while typing in text/number inputs or selects — NEVER after dragging a slider or clicking a checkbox!
+        const isTyping = typeof UIManager !== 'undefined' && UIManager.isTextEntry
+            ? UIManager.isTextEntry(target) || target?.tagName === 'SELECT'
+            : !!(target && (target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable
+                || (target.tagName === 'INPUT' && !/^(range|checkbox|radio|button|color)$/i.test(target.type || ''))));
+        if (isTyping) return false;
+        if (target?.tagName === 'INPUT' && target.type === 'range' && String(event.key).startsWith('Arrow')) return false;
         return ![...document.querySelectorAll('.modal-overlay, .rr-modal-overlay, #database-modal, .plugin-manager-child-modal')]
             .some(modal => modal.getClientRects().length > 0
                 && !(modal.id === 'forge-workspace' && typeof RRForgeWindow !== 'undefined' && !RRForgeWindow.ownsKeys())
@@ -6696,6 +7258,22 @@ class MapEditor3D {
             ? 0 : Math.min(0.1, (now - last) / 1000);
         if (seconds <= 0) return;
 
+        if (this.isWalkView()) {
+            const keys = this.flyKeys;
+            let f = 0, r = 0, u = 0;
+            if (keys.has('forward')) f += 1;
+            if (keys.has('back')) f -= 1;
+            if (keys.has('right')) r += 1;
+            if (keys.has('left')) r -= 1;
+            const len = Math.hypot(f, r);
+            const speed = MapEditor3D.WALK_SPEED * (this.flyFast ? 2.3 : 1) * seconds;
+            if (len > 0) { f = (f / len) * speed; r = (r / len) * speed; }
+            if (keys.has('up')) u += speed;
+            if (keys.has('down')) u -= speed;
+            this.walkStep(f, r, u);
+            return;
+        }
+
         const speed = Math.max(4, this.view.distance * 0.55) * (this.flyFast ? 3 : 1) * seconds;
         // Taken from the camera rather than from the yaw, so it stays true
         // whatever `aimCamera` decides its angles mean. Flattened onto the
@@ -6735,6 +7313,11 @@ class MapEditor3D {
     updateZoomReadout() {
         const element = document.getElementById('map-zoom');
         if (!element) return;
+        if (this.isWalkView()) {
+            const tt = text => (typeof window !== 'undefined' && window.I18n?.tText ? window.I18n.tText(text) : text);
+            element.textContent = tt('Walk');
+            return;
+        }
         element.textContent = `${Math.round((this.LABEL_REFERENCE / this.view.distance) * 100)}%`;
     }
 
@@ -6819,7 +7402,9 @@ class MapEditor3D {
         const paused = (typeof window !== 'undefined' && window.RRDetachedWindow?.previewActive?.() === false)
             || MapEditor3D.playtestRunning();
         if (paused && MapEditor3D.PARK_AFTER_MS > 0 && MapEditor3D.playtestRunning() && !this._parked && !this._previewParkTimer) {
-            const parkDelay = this._isWeakGpu?.() ? Math.min(1500, MapEditor3D.PARK_AFTER_MS) : MapEditor3D.PARK_AFTER_MS;
+            // On WebGPU, park immediately (0 ms) when Playtest takes the GPU so the Editor's Vulkan textures/RTs
+            // are freed right before Playtest allocates its own initial WebGPU swapchain and 2048x2048 buffers.
+            const parkDelay = this._isWebGPU ? 0 : (this._isWeakGpu?.() ? Math.min(1500, MapEditor3D.PARK_AFTER_MS) : MapEditor3D.PARK_AFTER_MS);
             this._previewParkTimer = setTimeout(() => {
                 this._previewParkTimer = null;
                 if (this.enabled && (this._previewPaused || MapEditor3D.playtestRunning()) && MapEditor3D.playtestRunning()) this.park();
@@ -6885,6 +7470,9 @@ class MapEditor3D {
         try { this.clearScene(); } catch (error) { console.error('Could not completely clear the 3D scene:', error); }
         try { globalThis.RRMapNeighborView?.dispose(this); globalThis.RRMapLevelView?.dispose(this); globalThis.RRMapOpeningView?.dispose(this); } catch (error) { console.error('Could not clear the neighboring maps:', error); }
         try { this.lastPark = this.releaseGraphics(this.renderer); } catch (error) { console.error('Could not release the 3D view\'s models:', error); }
+        if (this._isWebGPU && typeof Reactor3D !== 'undefined' && Reactor3D.WebGPU?.flushTransientVram) {
+            try { Reactor3D.WebGPU.flushTransientVram(); } catch (error) { console.error('Could not flush WebGPU transient VRAM:', error); }
+        }
         try { this.unbindGraphics(); } catch (error) { console.error('Could not unbind the 3D view\'s graphics:', error); }
         // A frame from each renderer: the GPU process gives deleted things back when a frame is
         // drawn, and the 2D view collects what it has not drawn for a minute only on its own draws
@@ -6892,9 +7480,11 @@ class MapEditor3D {
         // The view shows its clear color until the editor is back.
         try {
             if (!this._released2D) this.projectController?.app?.render?.();
-            this.renderer.resetState?.();
-            this.renderer.setRenderTarget(null);
-            this.renderer.clear(true, true, true);
+            if (!(this._isWebGPU && (this.renderer.__rrOom || (typeof Reactor3D !== 'undefined' && Reactor3D.WebGPU?._deviceLost)))) {
+                this.renderer.resetState?.();
+                this.renderer.setRenderTarget(null);
+                this.renderer.clear(true, true, true);
+            }
             this._sharedPixiRenderer?.resetState?.();
             this._sharedPixiRenderer?.textureGC?.run?.();
         } catch (error) { console.error('Could not clear the parked 3D view:', error); }
@@ -7026,6 +7616,7 @@ class MapEditor3D {
         if (this.projectController?.mediaSurfacePreviewManager?.previewActive?.()) return true;
         if (this.effectsAnimate()) return true;
         if (this.modelsAnimate()) return true;
+        if (typeof Reactor3D !== 'undefined' && Reactor3D.Particles?.moving?.(this.mapScene)) return true;
         // The sun's cascades laid again round a moved view, drawn over the next frames.
         if (typeof Reactor3D !== 'undefined' && Reactor3D.Shadows?.sunPending?.()) return true;
         return typeof Reactor3D !== 'undefined' && !!Reactor3D.LightVolume?.baking?.();
@@ -7146,6 +7737,9 @@ class MapEditor3D {
         this.mapScene.updateWater?.(now / (1000 / 60), this.view && this.view.target ? this.view.target : null);
         this.pickPropLods();
         this.projectController?.mediaSurfacePreviewManager?.updateThree?.();
+        // The map's fireflies and smoke, on the game's clock.
+        this.mapScene.updateParticles?.(this.currentMap(), this.camera, now / (1000 / 60), Infinity);
+        window.reactor?.particlesManager?.sync3D?.(this.mapScene);
         // Lights are map content: feed the compositor on every drawn frame,
         // whether or not the Lighting panel is open.
         window.reactor?.lightingManager?.feed3D?.(now);
@@ -7157,6 +7751,9 @@ class MapEditor3D {
         scene.updateMatrixWorld();
         const matrixAuto = scene.matrixWorldAutoUpdate;
         scene.matrixWorldAutoUpdate = false;
+        // Adapt gameplay fog to the editor's overview orbit distance so zoomed-out views of large dark/foggy maps
+        // (such as caves) remain readable while close-up inspection (<= 24 tiles) matches in-game fog 1:1.
+        const fogSaved = this.adaptFogForView(scene);
         // The storey cut for this view's frame only: the cut is shared by every view's pieces (the game's
         // cutaway), and a Database preview drawn after this one is whole.
         const cut = this.applyStoreyCut();
@@ -7165,7 +7762,34 @@ class MapEditor3D {
         } finally {
             scene.matrixWorldAutoUpdate = matrixAuto;
             if (cut) { cut.uniforms.rrCutTop.value = cut.top; cut.uniforms.rrCutBox.value = cut.box; }
+            if (cut && cut.uniforms.rrCutGround) cut.uniforms.rrCutGround.value = cut.ground;
+            if (cut && cut.uniforms.rrCutGroundTex) cut.uniforms.rrCutGroundTex.value = cut.groundTex;
+            if (fogSaved) {
+                if (fogSaved.density !== undefined) fogSaved.fog.density = fogSaved.density;
+                if (fogSaved.near !== undefined) fogSaved.fog.near = fogSaved.near;
+                if (fogSaved.far !== undefined) fogSaved.fog.far = fogSaved.far;
+            }
         }
+    }
+
+    /** Temporarily relax scene fog when zoomed far out in the editor; returns saved values to restore after the frame. */
+    adaptFogForView(scene) {
+        const fog = scene && scene.fog;
+        const dist = Number(this.view?.distance) || 0;
+        const REF = 24;
+        if (!fog || !(dist > REF)) return null;
+        if (fog.isFogExp2 && fog.density > 0) {
+            const density = fog.density;
+            fog.density = density * (REF / dist);
+            return { fog, density };
+        }
+        if (fog.isFog && fog.far > fog.near) {
+            const near = fog.near, far = fog.far, extra = dist - REF;
+            fog.near = near + extra;
+            fog.far = far + extra;
+            return { fog, near, far };
+        }
+        return null;
     }
 
     //-------------------------------------------------------------------------
@@ -7186,19 +7810,65 @@ class MapEditor3D {
         return Math.max(1, Math.ceil(top / S - 1e-6));
     }
 
+    /** Clearance above local terrain/elevation when "Open Roof" (-1) slices ceilings along sloped caves or hills. */
+    static get ROOF_CUT_HEIGHT() { return 5.8; }
+
     /** The cut's plane, in world tiles: under the top of storey `n` over the ground it was set on (as the game's, under a doorway's header). */
     storeyCutTop() {
+        if (this.storeyCut === -1) return MapEditor3D.ROOF_CUT_HEIGHT;
         if (!(this.storeyCut > 0) || typeof Reactor3D === 'undefined') return 1e9;
         return (this._storeyCutBase || 0) + this.storeyCut * Reactor3D.PIECE_STOREY - (Reactor3D.CUTAWAY_DROP || 0.65);
     }
 
+    /** Cached normalized ground heightmap texture for terrain-following roof cuts ("Open Roof"). */
+    groundCutData(mapData) {
+        if (!mapData || typeof THREE === 'undefined' || typeof Reactor3D === 'undefined') return null;
+        const W = Math.max(1, mapData.width | 0), H = Math.max(1, mapData.height | 0);
+        const r3 = mapData.reactor3d;
+        const cached = this._groundCutCache;
+        if (cached && cached.mapId === mapData.id && cached.w === W && cached.h === H
+            && cached.terrain === r3?.terrain && cached.elevation === r3?.elevation && cached.stamp === this._groundCutStamp) {
+            return cached;
+        }
+        if (cached?.texture) cached.texture.dispose();
+        const heights = new Float32Array(W * H);
+        let minY = Infinity, maxY = -Infinity;
+        for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+            const g = MapEditor3D.groundAt(mapData, x + 0.5, y + 0.5);
+            heights[y * W + x] = g;
+            if (g < minY) minY = g;
+            if (g > maxY) maxY = g;
+        }
+        const spanY = Math.max(0.01, maxY - minY);
+        const data = new Uint8Array(W * H * 4);
+        for (let i = 0; i < W * H; i++) {
+            const norm = Math.max(0, Math.min(1, (heights[i] - minY) / spanY));
+            const scaled = Math.round(norm * 65535);
+            data[i * 4] = (scaled >> 8) & 255;
+            data[i * 4 + 1] = scaled & 255;
+            data[i * 4 + 2] = 0;
+            data[i * 4 + 3] = 255;
+        }
+        const texture = new THREE.DataTexture(data, W, H, THREE.RGBAFormat, THREE.UnsignedByteType);
+        texture.minFilter = THREE.LinearFilter;
+        texture.magFilter = THREE.LinearFilter;
+        texture.generateMipmaps = false;
+        texture.needsUpdate = true;
+        return (this._groundCutCache = {
+            mapId: mapData.id, w: W, h: H,
+            terrain: r3?.terrain, elevation: r3?.elevation, stamp: this._groundCutStamp,
+            uniform: [1 / W, 1 / H, minY, spanY], texture
+        });
+    }
+
     /**
-     * Show the map up to storey `n` (0: all of it). The storeys are counted from the ground at the
-     * place looked at (a building on a hill is counted from its own pad), or at `cell` when given.
+     * Show the map up to storey `n` (0: all of it, -1: Open Roof following local terrain/elevation).
+     * Flat storeys are counted from the ground at the place looked at, or at `cell` when given.
      */
     setStoreyCut(n, cell = null) {
         const mapData = this.currentMap();
-        n = Math.max(0, Math.floor(Number(n)) || 0);
+        const raw = Number(n);
+        n = raw < 0 ? -1 : Math.max(0, Math.floor(raw) || 0);
         // (`'keep'`: counted from the same ground as before, as when Build's level moves the cut.)
         if (mapData && typeof Reactor3D !== 'undefined' && n > 0 && !(cell === 'keep' && this.storeyCut > 0)) {
             const at = (cell && cell !== 'keep' && cell) || (this.view && this.view.target ? { x: Math.floor(this.view.target.x + 0.5), y: Math.floor(this.view.target.z + 0.5) } : { x: 0, y: 0 });
@@ -7222,31 +7892,51 @@ class MapEditor3D {
     applyStoreyCut() {
         const mapData = this.currentMap();
         if (typeof Reactor3D === 'undefined' || !Reactor3D.cutawayUniforms || !mapData || !this.mapScene) return null;
+        const followGround = this.storeyCut === -1;
         const top = this.storeyCutTop();
-        const key = top >= 1e8 ? 'none' : top + ':' + mapData.width + 'x' + mapData.height;
-        // (The caps follow the pieces: a fresh list each change.)
+        const key = !followGround && top >= 1e8 ? 'none' : (followGround ? 'roof:' : '') + top + ':' + mapData.width + 'x' + mapData.height;
+        // (The caps follow the pieces: a fresh list each change. Follow-ground cuts skip flat caps.)
         const pieces = mapData.reactor3d && mapData.reactor3d.pieces;
         if (key !== this._storeyCutKey || pieces !== this._storeyCutPieces || this.mapScene !== this._storeyCutScene) {
-            const box = top >= 1e8 ? null : [-1, -1, mapData.width + 1, mapData.height + 1];
-            if (this.mapScene.updateCutCaps && (top < 1e8 || this._storeyCutKey !== 'none')) this.mapScene.updateCutCaps(mapData, top, box);
+            const box = followGround || top >= 1e8 ? null : [-1, -1, mapData.width + 1, mapData.height + 1];
+            if (this.mapScene.updateCutCaps && (box !== null || this._storeyCutKey !== 'none')) this.mapScene.updateCutCaps(mapData, box ? top : 1e9, box);
             this._storeyCutKey = key; this._storeyCutPieces = pieces; this._storeyCutScene = this.mapScene;
         }
-        if (top >= 1e8) return null;
+        if (!followGround && top >= 1e8) return null;
         const uniforms = Reactor3D.cutawayUniforms();
-        const saved = { uniforms, top: uniforms.rrCutTop.value, box: uniforms.rrCutBox.value };
+        const saved = {
+            uniforms, top: uniforms.rrCutTop.value, box: uniforms.rrCutBox.value,
+            ground: uniforms.rrCutGround ? uniforms.rrCutGround.value : null,
+            groundTex: uniforms.rrCutGroundTex ? uniforms.rrCutGroundTex.value : null
+        };
         uniforms.rrCutTop.value = top;
         uniforms.rrCutBox.value = [-1, -1, mapData.width + 1, mapData.height + 1];
+        if (followGround && uniforms.rrCutGround && uniforms.rrCutGroundTex) {
+            const gData = this.groundCutData(mapData);
+            if (gData) {
+                uniforms.rrCutGround.value = gData.uniform;
+                uniforms.rrCutGroundTex.value = gData.texture;
+            }
+        } else if (uniforms.rrCutGround) {
+            uniforms.rrCutGround.value = [0, 0, 0, 0];
+        }
         return saved;
     }
 
     /** Whether a hit stands above the storey cut, where nothing is drawn: a pick passes through it. */
     cutAway(hit) {
-        if (!hit || !hit.point || !(this.storeyCut > 0)) return false;
+        if (!hit || !hit.point || this.storeyCut === 0) return false;
         const data = hit.object && hit.object.userData;
-        return !!(data && (data.pieces || data.rrDoor)) && hit.point.y > this.storeyCutTop();
+        if (!(data && (data.pieces || data.rrDoor))) return false;
+        if (this.storeyCut === -1) {
+            const mapData = this.currentMap();
+            const g = mapData ? MapEditor3D.groundAt(mapData, hit.point.x, hit.point.z) : 0;
+            return hit.point.y > g + MapEditor3D.ROOF_CUT_HEIGHT;
+        }
+        return this.storeyCut > 0 && hit.point.y > this.storeyCutTop();
     }
 
-    /** The map bar's Floors list: All, then one per storey (5 tiles) the map's tallest piece reaches, however many. */
+    /** The map bar's Floors list: All, Open Roof (terrain-following), then one per storey (5 tiles) the map's tallest piece reaches. */
     syncStoreyCutControl() {
         if (typeof document === 'undefined') return;
         const select = document.getElementById('map-storey-cut');
@@ -7260,35 +7950,219 @@ class MapEditor3D {
             if (typeof window !== 'undefined') window.addEventListener('rr-language-changed', () => this.syncStoreyCutControl());
         }
         const tt = text => (typeof window !== 'undefined' && window.I18n?.tText ? window.I18n.tText(text) : text);
-        const all = tt('All'), label = select.closest('.map-storey-cut');
-        if (label) label.title = tt('Show the 3D view up to this floor, as the game cuts away a roof over the player');
+        const all = tt('All'), roof = tt('Open Roof'), label = select.closest('.map-storey-cut');
+        if (label) label.title = tt('Show the 3D view up to this floor, or Open Roof to slice cave and building ceilings following sloped ground');
         select.setAttribute('aria-label', tt('Floors'));
-        const count = Math.max(MapEditor3D.storeyCount(this.currentMap()), this.storeyCut || 0);
-        const want = ['0'].concat(Array.from({ length: count }, (_, i) => String(i + 1)));
-        if ([...select.options].map(o => o.value + o.textContent).join() !== want.map(v => v + (v === '0' ? all : v)).join()) {
-            select.innerHTML = want.map(v => `<option value="${v}">${v === '0' ? all : v}</option>`).join('');
+        const mapData = this.currentMap();
+        const hasPieces = !!(mapData?.reactor3d?.pieces?.length);
+        const count = Math.max(MapEditor3D.storeyCount(mapData), this.storeyCut > 0 ? this.storeyCut : 0);
+        const opts = [['0', all]].concat(hasPieces || this.storeyCut === -1 ? [['-1', roof]] : [])
+            .concat(Array.from({ length: count }, (_, i) => [String(i + 1), String(i + 1)]));
+        const sig = opts.map(([v, t]) => v + ':' + t).join('|');
+        if ([...select.options].map(o => o.value + ':' + o.textContent).join('|') !== sig) {
+            select.innerHTML = opts.map(([v, t]) => `<option value="${v}">${t}</option>`).join('');
         }
         select.value = String(this.storeyCut || 0);
-        select.closest('.map-storey-cut')?.classList.toggle('is-on', this.storeyCut > 0);
+        select.closest('.map-storey-cut')?.classList.toggle('is-on', this.storeyCut !== 0);
+    }
+
+    /** Whether the 3D editor camera is in first-person Walk mode. */
+    isWalkView() {
+        return this.viewMode === 'walk';
+    }
+
+    /** Walkable floor elevation at world (wx, wz) near the walker's current feet, without jumping onto walls or roofs. */
+    static walkFloorAt(mapData, wx, wz, nearY) {
+        if (!mapData) return Number.isFinite(nearY) ? nearY : 0;
+        if (typeof Reactor3D !== 'undefined' && typeof Reactor3D.viewGroundAt === 'function' && Number.isFinite(nearY)) {
+            return Reactor3D.viewGroundAt(mapData, wx, wz, nearY);
+        }
+        if (typeof Reactor3D !== 'undefined' && typeof Reactor3D.groundHeightAt === 'function') {
+            const g = Reactor3D.groundHeightAt(mapData, wx, wz, nearY);
+            if (Number.isFinite(nearY) && g > nearY + 1.5) return nearY;
+            return g;
+        }
+        return MapEditor3D.groundAt(mapData, wx, wz);
+    }
+
+    /** Move the invisible first-person walker along the ground (or vertically with Q/E) while staying on the floor. */
+    walkStep(forwardTiles, rightTiles, upTiles = 0) {
+        const mapData = this.currentMap();
+        if (!mapData || !this.camera) return;
+        const forward = typeof this.camera.getWorldDirection === 'function'
+            ? this.camera.getWorldDirection(new THREE.Vector3())
+            : new THREE.Vector3(Math.sin((this.view.yaw || 0) * Math.PI / 180), 0, -Math.cos((this.view.yaw || 0) * Math.PI / 180));
+        forward.y = 0;
+        if (forward.lengthSq() < 1e-6) forward.set(0, 0, -1);
+        forward.normalize();
+        const right = new THREE.Vector3(-forward.z, 0, forward.x);
+
+        const dx = forward.x * forwardTiles + right.x * rightTiles;
+        const dz = forward.z * forwardTiles + right.z * rightTiles;
+        const maxTargetX = Math.max(0, mapData.width - 1);
+        const maxTargetZ = Math.max(0, mapData.height - 1);
+        let nx = this.view.target?.x || 0;
+        let nz = this.view.target?.z || 0;
+
+        let footY = Number.isFinite(this._walkFootY)
+            ? this._walkFootY
+            : (this.view.target?.y || 0) - MapEditor3D.WALK_EYE_HEIGHT;
+        if (upTiles) {
+            nx = Math.max(0, Math.min(maxTargetX, nx + dx));
+            nz = Math.max(0, Math.min(maxTargetZ, nz + dz));
+            footY += upTiles;
+        } else if (dx || dz) {
+            // Sub-step moves > 0.5 tiles so steep cave slopes and staircases climb smoothly without triggering wall-jump rejection.
+            const dist = Math.hypot(dx, dz);
+            const steps = Math.max(1, Math.ceil(dist / 0.5));
+            for (let i = 1; i <= steps; i++) {
+                nx = Math.max(0, Math.min(maxTargetX, nx + dx / steps));
+                nz = Math.max(0, Math.min(maxTargetZ, nz + dz / steps));
+                const floor = MapEditor3D.walkFloorAt(mapData, nx + 0.5, nz + 0.5, footY);
+                if (Number.isFinite(floor)) footY = floor;
+            }
+        }
+        this._walkFootY = footY;
+        this.view.target = { x: nx, y: footY + MapEditor3D.WALK_EYE_HEIGHT, z: nz };
+        this.view.distance = MapEditor3D.WALK_DISTANCE;
+        this.applyCamera();
+    }
+
+    /** Switch the 3D editor camera between 'overview', 'inside' (close interior orbit), and 'walk' (first-person on the ground). */
+    setViewMode(mode) {
+        const next = mode === 'inside' || mode === 'walk' ? mode : 'overview';
+        const mapData = this.currentMap();
+        if (!mapData || !this.camera) {
+            this.viewMode = next;
+            this.syncViewModeControl();
+            return;
+        }
+        const prev = this.viewMode || 'overview';
+        if (next === prev) {
+            this.syncViewModeControl();
+            return;
+        }
+        if (next === 'overview') {
+            this.viewMode = 'overview';
+            if (this._overviewView) {
+                this.view = {
+                    yaw: this._overviewView.yaw,
+                    pitch: this._overviewView.pitch,
+                    distance: this._overviewView.distance,
+                    target: Object.assign({}, this._overviewView.target)
+                };
+                this._overviewView = null;
+                this.applyCamera();
+            } else {
+                this.frameMap(mapData);
+            }
+            this.syncViewModeControl();
+            return;
+        }
+        if (prev === 'overview') {
+            this._overviewView = {
+                yaw: this.view.yaw,
+                pitch: this.view.pitch,
+                distance: this.view.distance,
+                target: Object.assign({}, this.view.target)
+            };
+        }
+        let tx = this.view.target?.x ?? mapData.width / 2;
+        let tz = this.view.target?.z ?? mapData.height / 2;
+        let hintY = null;
+        // On a solid-rock tunnel cave, if the current target sits in un-dug rock, start inside the first dug tunnel/room.
+        const runs = mapData.reactor3d?.solidRock?.runs;
+        if (Array.isArray(runs) && runs.length && typeof RRMapTunnels !== 'undefined') {
+            const insideIdx = RRMapTunnels.at(mapData, tx + 0.5, tz + 0.5);
+            if (insideIdx < 0) {
+                const pts = runs[0]?.points;
+                if (Array.isArray(pts) && pts.length) {
+                    const mid = pts[Math.floor(pts.length / 2)];
+                    tx = mid[0] - 0.5;
+                    tz = mid[1] - 0.5;
+                    if (Number.isFinite(mid[2])) hintY = mid[2];
+                }
+            } else {
+                const near = RRMapTunnels.nearest?.(runs[insideIdx], tx + 0.5, tz + 0.5);
+                if (near && Number.isFinite(near.floor)) hintY = near.floor;
+            }
+        }
+        tx = Math.max(0, Math.min(Math.max(0, mapData.width - 1), tx));
+        tz = Math.max(0, Math.min(Math.max(0, mapData.height - 1), tz));
+        const wx = tx + 0.5, wz = tz + 0.5;
+        const baseY = Number.isFinite(hintY) ? hintY : MapEditor3D.groundAt(mapData, wx, wz);
+        const floorY = typeof Reactor3D !== 'undefined' && typeof Reactor3D.groundHeightAt === 'function'
+            ? Reactor3D.groundHeightAt(mapData, wx, wz, baseY)
+            : baseY;
+        const footY = Number.isFinite(floorY) ? floorY : baseY;
+
+        this.viewMode = next;
+        this._walkFootY = footY;
+        if (next === 'walk') {
+            this.view.target = { x: tx, y: footY + MapEditor3D.WALK_EYE_HEIGHT, z: tz };
+            this.view.pitch = 0;
+            this.view.distance = MapEditor3D.WALK_DISTANCE;
+        } else {
+            this.view.target = { x: tx, y: footY + 1.5, z: tz };
+            this.view.pitch = 8;
+            this.view.distance = 7;
+        }
+        this.applyCamera();
+        this.syncViewModeControl();
+    }
+
+    /** Bind and sync the compact View dropdown (Overview / Inside / Walk) in the 3D map bar. */
+    syncViewModeControl() {
+        if (typeof document === 'undefined') return;
+        const select = document.getElementById('map-view-mode');
+        if (!select) return;
+        if (!select._rrBound) {
+            select._rrBound = true;
+            select.addEventListener('change', () => this.setViewMode(select.value));
+            if (typeof window !== 'undefined') window.addEventListener('rr-language-changed', () => this.syncViewModeControl());
+        }
+        const tt = text => (typeof window !== 'undefined' && window.I18n?.tText ? window.I18n.tText(text) : text);
+        const label = select.closest('.map-view-mode');
+        if (label) label.title = tt('Choose the 3D camera view: Overview, Inside, or Walk (first-person on the ground)');
+        select.setAttribute('aria-label', tt('View'));
+        const opts = [
+            ['overview', tt('Overview')],
+            ['inside', tt('Inside')],
+            ['walk', tt('Walk')]
+        ];
+        const sig = opts.map(([v, t]) => v + ':' + t).join('|');
+        if ([...select.options].map(o => o.value + ':' + o.textContent).join('|') !== sig) {
+            select.innerHTML = opts.map(([v, t]) => `<option value="${v}">${t}</option>`).join('');
+        }
+        const mode = this.viewMode || 'overview';
+        select.value = mode;
+        label?.classList.toggle('is-on', mode !== 'overview');
     }
 
     /** One frame's passes, with the world matrices already current (see render). */
     renderFrame(scene) {
+        if (this._isWebGPU && (this.renderer?.__rrOom || this.renderer?.__rrRetired || (typeof Reactor3D !== 'undefined' && Reactor3D.WebGPU?._deviceLost))) {
+            return;
+        }
         const wasWarming = !!this._warmupPending;
         this._warmupPending = false;
         const warmup = typeof Reactor3D !== 'undefined' ? Reactor3D.ShaderWarmup : null;
         // Chunks laid or taken away since the last frame, into their regions' draws (Reactor3D.DrawBatches).
-        if (typeof Reactor3D !== 'undefined' && Reactor3D.DrawBatches) Reactor3D.DrawBatches.flush(this.renderer);
-        // The shadow maps, before any pass hides a group: the same step the
-        // game's viewport takes, from the same lights the feed just synced.
+        if (typeof Reactor3D !== 'undefined' && Reactor3D.DrawBatches) {
+            Reactor3D.DrawBatches.flush(this.renderer);
+            if (Reactor3D.DrawBatches.hasMore?.()) this.requestRender();
+        }
+        // The shadow maps, light volume, reflections, and planar mirrors:
+        // On WebGPU, `WGPU.prepareFrame` handles sun shadows, clustered LightGrid, EnvProbe, and PlanarMirror
+        // natively in one unified pass — skip the WebGL-only shadow/LightVolume/Reflections/Mirrors work here!
         const previewLighting = window.reactor?.lightingManager?.previewLighting !== false;
-        if (previewLighting) this.mapScene.renderShadows?.(this.renderer, this.currentMap());
-        // The still, flickering and pulsing lights from the baked volume, the
-        // moving ones gathered once a frame (Reactor3D.LightVolume), as in the game.
-        if (previewLighting && typeof Reactor3D !== 'undefined' && Reactor3D.LightVolume) Reactor3D.LightVolume.frame(this.renderer, this.mapScene, this.currentMap());
+        if (!this._isWebGPU) {
+            if (previewLighting) this.mapScene.renderShadows?.(this.renderer, this.currentMap());
+            if (previewLighting && typeof Reactor3D !== 'undefined' && Reactor3D.LightVolume) Reactor3D.LightVolume.frame(this.renderer, this.mapScene, this.currentMap());
+        }
         // A face of the reflection capture, as the game takes it.
         // A frame after one that showed nothing shiny takes none, once the cube is whole (`Reflections.idle`).
-        const reflections = typeof Reactor3D !== 'undefined' ? Reactor3D.Reflections : null;
+        const reflections = !this._isWebGPU && typeof Reactor3D !== 'undefined' ? Reactor3D.Reflections : null;
         const weakGpu = this._isWeakGpu();
         const streamingProps = this._isPropStreaming();
         const warmupBusy = !!(warmup && (
@@ -7302,7 +8176,9 @@ class MapEditor3D {
         // Defer reflection probes and planar mirrors while the main pass is streaming props or warming shaders:
         // running passHide before the main pass settles floods Chromium's GPU compile queue and stalls draw frames.
         const deferExtras = streamingProps || warmupBusy;
-        if (deferExtras) {
+        if (this._isWebGPU) {
+            this._deferredExtras = false;
+        } else if (deferExtras) {
             this._deferredExtras = true;
         } else {
             this._deferredExtras = false;
@@ -7487,6 +8363,17 @@ class MapEditor3D {
      */
     renderMainPass(scene) {
         const R3 = Reactor3D, renderer = this.renderer;
+        if (this._isWebGPU && R3.WebGPU) {
+            if (!R3.WebGPU.prepareFrame(renderer, scene, this.camera)) return;
+            const useBundles = !!(R3.WebGPU.Bundles && R3.WebGPU.Bundles.enabled);
+            if (useBundles) R3.WebGPU.Bundles.beginMainPass(scene, renderer);
+            try {
+                R3.renderScene(renderer, scene, this.camera);
+            } finally {
+                if (useBundles) R3.WebGPU.Bundles.endMainPass();
+            }
+            return;
+        }
         const target = this.mainTarget();
         const walk = R3.SceneWalk && R3.SceneWalk.hold ? R3.SceneWalk.hold(scene, R3.SceneWalk.LAZY_HOLD) : null;
         try {
@@ -7612,6 +8499,10 @@ MapEditor3D.ACTIVE_TAIL_MS = 500;
 MapEditor3D.ANIMATION_INTERVAL_MS = 12;
 /** How often a still view with a flickering or pulsing light draws: every third refresh at 60 Hz. */
 MapEditor3D.LIGHT_INTERVAL_MS = 45;
+/** First-person Walk mode defaults: invisible character eye height, tiny eye-pivot distance, and ground walk speed (tiles/s). */
+MapEditor3D.WALK_EYE_HEIGHT = 1.65;
+MapEditor3D.WALK_DISTANCE = 0.05;
+MapEditor3D.WALK_SPEED = 6;
 
 if (typeof module !== 'undefined' && module.exports) {
     module.exports = MapEditor3D;

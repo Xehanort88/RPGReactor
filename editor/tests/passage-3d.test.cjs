@@ -396,7 +396,7 @@ test('one switch: nothing is built, loaded or listened to while Passage is off, 
     assert.match(view, /setPassageVisible\(on\) \{\s*this\.passageVisible = !!on;\s*this\.drawPassage\(\);\s*\}/);
     assert.match(view, /refreshPassage\(\) \{\s*this\.requestRender\(\);\s*if \(this\.passageVisible\) this\.drawPassage\(\);\s*\}/);
     assert.match(view, /drawPassage\(\) \{\s*globalThis\.RRMapEdgeLabels\?\.passage\.sync\(this\);\s*\}/, 'the view hands over to the passage picture and holds none of its own');
-    assert.match(view, /if \(globalThis\.RRMapEdgeLabels\?\.on\) globalThis\.RRMapEdgeLabels\.hover\(this, event\.clientX, event\.clientY, tile\);/, 'one test of a flag on a pointer move while off');
+    assert.match(view, /if \(globalThis\.RRMapEdgeLabels\?\.on\) globalThis\.RRMapEdgeLabels\.hover\(this, (?:event\.clientX, event\.clientY|pending\.x, pending\.y), tile\);/, 'one test of a flag on a pointer move while off');
     // Off: no state on the editor, no flag, nothing asked of the map.
     let asked = 0;
     const editor = { passageVisible: false, enabled: true, mapScene: {}, currentMap() { asked++; return null; }, requestRender() {} };
@@ -449,7 +449,7 @@ test('the Edges tick is gone, the legend and the words are in every language, an
     for (const locale of locales) {
         for (const word of words) assert.ok((context.RR_DEEP_TEXT_TRANSLATIONS[locale] || {})[word] || ((context.__T || {})[locale] || {})[word], `${locale}: ${word}`);
         for (const key of ['workspace.passage', 'toolbar.title.showPassage']) assert.ok(context.__S[locale][key], `${locale}: ${key}`);
-        assert.match(context.__S[locale]['toolbar.title.showPassage'], /3D.*3D|ثلاثي الأبعاد.*ثلاثي الأبعاد/, `${locale}: the tooltip speaks of the 3D view`);
+        assert.match(context.__S[locale]['toolbar.title.showPassage'], /3D.*3D|3B.*3B|ثلاثي الأبعاد.*ثلاثي الأبعاد/, `${locale}: the tooltip speaks of the 3D view`);
         assert.notEqual(context.__S[locale]['toolbar.title.showPassage'], context.__S.en['toolbar.title.showPassage'], `${locale}: in its own language`);
     }
     assert.match(context.__S.en['toolbar.title.showPassage'], /^Show where a character can go\. Flat map: .* 3D view: /);

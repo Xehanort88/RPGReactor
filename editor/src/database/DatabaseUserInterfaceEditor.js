@@ -109,7 +109,9 @@ class DatabaseUserInterfaceEditor {
     static angleOf(node) {
         return node && DatabaseUserInterfaceEditor.TURNABLE_TYPES.includes(node.type) ? Number(node.angle) || 0 : 0;
     }
-    static get GAUGE_KINDS() { return ['hp', 'mp', 'tp', 'exp', 'mhp', 'mmp', 'atk', 'def', 'mat', 'mdf', 'agi', 'luk', 'variable']; }
+    static get VEHICLE_GAUGES() { return ['vehicleHp', 'vehicleMp', 'vehicleTp', 'vehicleSpeed', 'vehicleThrottle', 'vehicleAltitude']; }
+    static get GAUGE_KINDS() { return ['hp', 'mp', 'tp', 'exp', 'mhp', 'mmp', 'atk', 'def', 'mat', 'mdf', 'agi', 'luk', 'variable', ...DatabaseUserInterfaceEditor.VEHICLE_GAUGES]; }
+    static get VEHICLE_CONDITION_FILTERS() { return ['any', 'ground', 'water', 'air', 'flying', 'armed', 'motorcycle', 'car', 'tank', 'boat', 'airship', 'shuttle', 'plane', 'hover']; }
     static get LIST_SOURCES() { return ['party', 'vehicles', 'inventory', 'skills', 'actorParameters', 'actorEquipment', 'actorStates', 'options', 'saveSlots', 'variableRange', 'literal',
         'itemCategories', 'skillTypes', 'equipCandidates', 'shopGoods', 'shopSell']; }
     /** Sources whose rows follow another list's selection (filterContext). */
@@ -195,7 +197,10 @@ class DatabaseUserInterfaceEditor {
     }
 
     project() {
-        return this.projectManager && this.projectManager.getCurrentProject ? this.projectManager.getCurrentProject() : null;
+        const direct = this.projectManager && this.projectManager.getCurrentProject ? this.projectManager.getCurrentProject() : null;
+        if (direct && direct.path) return direct;
+        const pc = typeof window !== 'undefined' ? window.reactor?.projectController : null;
+        return (pc && (pc.getCurrentProject ? pc.getCurrentProject() : pc.currentProject)) || direct || null;
     }
 
     // ==========================================
@@ -745,7 +750,7 @@ class DatabaseUserInterfaceEditor {
             else delete merged.angle;
             if (!DatabaseUserInterfaceEditor.ACTOR_SOURCES.includes(node.actorSource)) merged.actorSource = node.actorMode === 'actor' ? 'actorId' : 'partySlot';
             if (!merged.actorContextName) merged.actorContextName = 'selection';
-            merged.visible = Object.assign({ type: 'always', id: 1, on: true, op: '==', value: 0, script: '' }, merged.visible || {});
+            merged.visible = Object.assign({ type: 'always', id: 1, on: true, op: '==', value: 0, vehicleFilter: 'any', script: '' }, merged.visible || {});
             if (type === 'input') {
                 if (!['variable', 'actorName', 'actorNickname'].includes(merged.inputTarget)) merged.inputTarget = 'variable';
                 merged.maxLength = Math.min(99, Math.max(1, Math.round(Number(merged.maxLength)) || 16));
@@ -757,7 +762,7 @@ class DatabaseUserInterfaceEditor {
             if (DatabaseUserInterfaceEditor.isControl(type)) {
                 merged.action = Object.assign(DatabaseUserInterfaceEditor.defaultAction(type === 'button' ? 'close' : 'none'), merged.action || {});
                 if (!merged.action.contextName) merged.action.contextName = 'selection';
-                merged.enabled = Object.assign({ type: 'always', id: 1, on: true, op: '==', value: 0, script: '' }, merged.enabled || {});
+                merged.enabled = Object.assign({ type: 'always', id: 1, on: true, op: '==', value: 0, vehicleFilter: 'any', script: '' }, merged.enabled || {});
                 for (const key of ['focusedFillColor', 'focusedTextColor', 'focusedBorderColor', 'disabledFillColor', 'disabledTextColor']) {
                     if (!/^#[0-9a-f]{6}$/i.test(merged[key] || '')) merged[key] = '';
                 }
@@ -1485,7 +1490,10 @@ class DatabaseUserInterfaceEditor {
         const stock = typeof RRStockInterfaces !== 'undefined' ? RRStockInterfaces : null;
         if (!stock) return [];
         const labels = Object.fromEntries(DatabaseUserInterfaceEditor.REPLACEMENT_ROLES.map(([role, label]) => [role, label]));
-        return stock.KINDS.map(kind => [kind, this._t(labels[kind] || kind)]);
+        const vehicleLabels = { vehicleMotorcycle: 'Motorcycle HUD', vehicleTank: 'Tank Combat HUD', vehicleCar: 'Car Dashboard HUD' };
+        const base = stock.KINDS.map(kind => [kind, this._t(labels[kind] || kind)]);
+        const presets = (stock.VEHICLE_PRESET_KINDS || []).map(kind => [kind, this._t(vehicleLabels[kind] || kind)]);
+        return [...base, ...presets];
     }
 
     /**
@@ -2293,8 +2301,14 @@ class DatabaseUserInterfaceEditor {
 
     conditionMarkup(prefix, condition) {
         const tt = text => this._t(text);
-        const types = [['always', tt('Always')], ['never', tt('Never')], ['saveExists', tt('Continue')], ['switch', tt('Switch')], ['variable', tt('Variable')], ['script', tt('Script')]];
+        const types = [['always', tt('Always')], ['never', tt('Never')], ['saveExists', tt('Continue')], ['switch', tt('Switch')], ['variable', tt('Variable')], ['inVehicle', tt('In Vehicle')], ['script', tt('Script')]];
         const ops = ['==', '!=', '>', '>=', '<', '<='].map(op => [op, op]);
+        const vFilters = [
+            ['any', tt('Any vehicle')], ['ground', tt('Ground')], ['water', tt('Water')], ['air', tt('Air')],
+            ['flying', tt('Flying')], ['armed', tt('Armed')],
+            ['motorcycle', tt('Motorcycle')], ['car', tt('Car')], ['tank', tt('Tank')], ['boat', tt('Boat')],
+            ['airship', tt('Airship')], ['shuttle', tt('Shuttle')], ['plane', tt('Plane')], ['hover', tt('Hover')]
+        ];
         return `<div class="rr-ui-condition" data-prefix="${prefix}">
             ${this.selectControl(prefix + '-type', condition.type, types)}
             <div class="rr-ui-condition-switch"${condition.type === 'switch' ? '' : ' hidden'}>
@@ -2305,6 +2319,9 @@ class DatabaseUserInterfaceEditor {
                 ${this.numberControl(prefix + '-vid', condition.id, 1, 9999)}
                 ${this.selectControl(prefix + '-op', condition.op, ops)}
                 ${this.numberControl(prefix + '-value', condition.value, -999999999, 999999999)}
+            </div>
+            <div class="rr-ui-condition-vehicle"${condition.type === 'inVehicle' ? '' : ' hidden'}>
+                ${this.selectControl(prefix + '-vfilter', condition.vehicleFilter || 'any', vFilters)}
             </div>
             <div class="rr-ui-condition-script"${condition.type === 'script' ? '' : ' hidden'}>
                 <textarea class="database-field-value ${prefix}-script" rows="2" placeholder="return $gameParty.gold() > 0;">${this.escapeHTML(condition.script)}</textarea>
@@ -2323,6 +2340,9 @@ class DatabaseUserInterfaceEditor {
             target.id = Math.max(1, Math.floor(Number(q('vid').value) || 1));
             target.op = q('op').value;
             target.value = Number(q('value').value) || 0;
+        } else if (target.type === 'inVehicle') {
+            target.id = 0;
+            target.vehicleFilter = q('vfilter') ? q('vfilter').value : 'any';
         } else if (target.type === 'script') {
             target.script = q('script').value;
         }
@@ -2330,6 +2350,8 @@ class DatabaseUserInterfaceEditor {
         if (block) {
             block.querySelector('.rr-ui-condition-switch').hidden = target.type !== 'switch';
             block.querySelector('.rr-ui-condition-variable').hidden = target.type !== 'variable';
+            const vBlock = block.querySelector('.rr-ui-condition-vehicle');
+            if (vBlock) vBlock.hidden = target.type !== 'inVehicle';
             block.querySelector('.rr-ui-condition-script').hidden = target.type !== 'script';
         }
     }
@@ -2633,6 +2655,7 @@ class DatabaseUserInterfaceEditor {
                 html += this.row(`${tt('List context')} ${tt('Name')}`, this.textControl('p-contextName', node.contextName || 'selection', 'selection'));
                 references.push(
                     [tt('Actor'), '{actor.name}, {actor.nickname}, {actor.class}, {actor.level}, {actor.profile}, {actor.hp}, {actor.mp}, {actor.tp}, {actor.maxHp}, {actor.currentExp}, {actor.totalExp}, {actor.nextExp}, {actor.nextRequiredExp}, {actor.atk}'],
+                    [tt('Vehicle'), '{vehicle.name}, {vehicle.kind}, {vehicle.medium}, {vehicle.speed}, {vehicle.topSpeed}, {vehicle.speedPct}, {vehicle.throttle}, {vehicle.altitude}, {vehicle.heading}, {vehicle.compass}, {vehicle.hp}, {vehicle.maxHp}, {vehicle.mp}, {vehicle.tp}, {vehicle.riders}, {vehicle.seats}, {vehicle.armed}, {vehicle.warning}, {vehicle.status}'],
                     [tt('List context'), '{context.name}, {context.value}, {context.valueText}, {context.title}, {context.playtime}, {context.date}, {context.existing}']
                 );
             }
@@ -2828,14 +2851,17 @@ class DatabaseUserInterfaceEditor {
         }
         if (node.type === 'gauge') {
             const variable = node.gauge === 'variable';
+            const vehicleGauge = DatabaseUserInterfaceEditor.VEHICLE_GAUGES.includes(node.gauge);
             const scaled = variable || ['mhp', 'mmp', 'atk', 'def', 'mat', 'mdf', 'agi', 'luk'].includes(node.gauge);
             html += this.group(tt('Gauge'));
             html += this.row(tt('Gauge'), this.selectControl('p-gauge', node.gauge, [
                 ['hp', tt('HP')], ['mp', tt('MP')], ['tp', tt('TP')], ['exp', `${tt('EXP')} / ${tt('Level')}`],
                 ['mhp', tt('Max HP')], ['mmp', tt('Max MP')], ['atk', tt('ATK')], ['def', tt('DEF')], ['mat', tt('MAT')],
-                ['mdf', tt('MDF')], ['agi', tt('AGI')], ['luk', tt('LUK')], ['variable', tt('Variable')]
+                ['mdf', tt('MDF')], ['agi', tt('AGI')], ['luk', tt('LUK')], ['variable', tt('Variable')],
+                ['vehicleHp', tt('Vehicle HP')], ['vehicleMp', tt('Vehicle MP')], ['vehicleTp', tt('Vehicle TP')],
+                ['vehicleSpeed', tt('Vehicle Speed')], ['vehicleThrottle', tt('Vehicle Throttle')], ['vehicleAltitude', tt('Vehicle Altitude')]
             ]));
-            html += `<div class="rr-ui-sub rr-ui-gauge-party"${variable ? ' hidden' : ''}>`;
+            html += `<div class="rr-ui-sub rr-ui-gauge-party"${variable || vehicleGauge ? ' hidden' : ''}>`;
             html += this.group(tt('Actor source')) + this.actorBindingMarkup(node);
             html += `</div><div class="rr-ui-sub rr-ui-gauge-variable"${variable ? '' : ' hidden'}>`;
             html += this.row(tt('Variable ID'), this.numberControl('p-variableId', node.variableId, 1, 9999));
@@ -3205,7 +3231,7 @@ class DatabaseUserInterfaceEditor {
             node.gaugeColor2 = customColors ? q('p-gaugeColor2').value : '';
             node.gaugeBackColor = customColors ? q('p-gaugeBackColor').value : '';
             node.gaugeHeight = num('p-gaugeHeight', 0, 240, node.gaugeHeight);
-            panel.querySelector('.rr-ui-gauge-party').hidden = node.gauge === 'variable';
+            panel.querySelector('.rr-ui-gauge-party').hidden = node.gauge === 'variable' || DatabaseUserInterfaceEditor.VEHICLE_GAUGES.includes(node.gauge);
             panel.querySelector('.rr-ui-gauge-variable').hidden = node.gauge !== 'variable';
             panel.querySelector('.rr-ui-gauge-scaled').hidden = !(['variable', 'mhp', 'mmp', 'atk', 'def', 'mat', 'mdf', 'agi', 'luk'].includes(node.gauge));
         }
@@ -4649,8 +4675,9 @@ class DatabaseUserInterfaceEditor {
         if (!project || !project.path || !name) return null;
         try {
             const path = require('path');
-            if (folder === 'pictures' && typeof RRAssetFiles !== 'undefined') {
-                return RRAssetFiles.imageUrlFor(path.join(project.path, 'img', folder), name) || null;
+            if (typeof RRAssetFiles !== 'undefined' && typeof RRAssetFiles.imageUrlFor === 'function') {
+                const resolved = RRAssetFiles.imageUrlFor(path.join(project.path, 'img', folder), name);
+                if (resolved) return resolved;
             }
             const filePath = path.join(project.path, 'img', folder, name + '.png');
             return window.RPGReactorAssetUrl ? window.RPGReactorAssetUrl(filePath) : 'file://' + filePath.replace(/\\/g, '/');
@@ -4661,13 +4688,23 @@ class DatabaseUserInterfaceEditor {
 
     image(folder, name) {
         const key = folder + '/' + name;
-        if (this.images.has(key)) return this.images.get(key);
+        const project = this.project();
+        if (this.images.has(key)) {
+            const existing = this.images.get(key);
+            if (!existing._noProject || !project || !project.path) return existing;
+        }
         const url = this.assetUrl(folder, name);
-        const entry = { image: null, failed: !url };
+        const entry = { image: null, failed: !url, _noProject: !project || !project.path };
         this.images.set(key, entry);
         if (url) {
             const image = new Image();
-            image.onload = () => { entry.image = image; this.scheduleRender(); };
+            image.onload = () => {
+                entry.image = image;
+                this.scheduleRender();
+                if (typeof window !== 'undefined' && typeof CustomEvent !== 'undefined') {
+                    try { window.dispatchEvent(new CustomEvent('rr-ui-preview-asset')); } catch (_) {}
+                }
+            };
             image.onerror = () => { entry.failed = true; };
             image.src = url;
         }
@@ -4719,7 +4756,7 @@ class DatabaseUserInterfaceEditor {
     projectFontFamily(file) {
         const project = this.project();
         if (!project || !project.path || !file || typeof FontFace !== 'function') return null;
-        const doc = (this.canvas && this.canvas.ownerDocument) || document;
+        const doc = (this.ctx && this.ctx.canvas && this.ctx.canvas.ownerDocument) || (this.canvas && this.canvas.ownerDocument) || document;
         const loads = DatabaseUserInterfaceEditor._fontLoads || (DatabaseUserInterfaceEditor._fontLoads = new WeakMap());
         let here = loads.get(doc);
         if (!here) { here = new Map(); loads.set(doc, here); }
@@ -4743,6 +4780,9 @@ class DatabaseUserInterfaceEditor {
             doc.fonts.add(loaded);
             entry.family = name;
             this.scheduleRender();
+            if (typeof window !== 'undefined' && typeof CustomEvent !== 'undefined') {
+                try { window.dispatchEvent(new CustomEvent('rr-ui-preview-asset')); } catch (_) {}
+            }
         }).catch(() => {
             // The fallback font stays; measurements will be approximate.
         });
@@ -4857,6 +4897,21 @@ class DatabaseUserInterfaceEditor {
         return String(values[key] ?? '');
     }
 
+    /** Stand-in values for `{vehicle.*}` tokens on the editor canvas. */
+    previewVehicleValue(token) {
+        const vehicles = (this.databaseManager && this.databaseManager.data && this.databaseManager.data.vehicles) || [];
+        const sample = vehicles.find(entry => entry && entry.name) || { name: 'Motorcycle', kind: 'motorcycle', medium: 'ground', seats: 2 };
+        const values = {
+            name: sample.name || 'Vehicle', kind: sample.kind || 'motorcycle', medium: sample.medium || 'ground',
+            speed: '34', topspeed: '60', speedpct: '57', throttle: '60', altitude: '42',
+            heading: '045', compass: 'NE', hp: '720', mhp: '1000', maxhp: '1000',
+            mp: '40', mmp: '60', maxmp: '60', tp: '25',
+            seats: String(Math.max(1, Number(sample.seats) || 2)), riders: '1',
+            armed: 'Armed', warning: '', status: sample.medium === 'air' ? 'Airborne' : 'Grounded'
+        };
+        return String(values[String(token).toLowerCase()] ?? '');
+    }
+
     /** Preview value of a party code for a starting-party slot: level and class from the actor, HP/MP from the class at that level. */
     startingStat(code, slot) {
         const member = this.startingMember(slot);
@@ -4895,6 +4950,8 @@ class DatabaseUserInterfaceEditor {
             });
         text = text.replace(/\{actor\.(name|nickname|class|level|profile|hp|mp|tp|mhp|maxHp|mmp|maxMp|maxTp|currentExp|totalExp|nextExp|nextRequiredExp|atk|def|mat|mdf|agi|luk)\}/gi,
             (m, token) => this.startingActorValue(this.startingActor(node), token));
+        text = text.replace(/\{vehicle\.(name|kind|medium|speed|topSpeed|speedPct|throttle|altitude|heading|compass|hp|mhp|maxHp|mp|mmp|maxMp|tp|seats|riders|armed|warning|status)\}/gi,
+            (m, token) => this.previewVehicleValue(token));
         text = text.replace(/\\V\[(\d+)\]/gi, (m, n) => (system.variables && system.variables[Number(n)]) ? '{' + system.variables[Number(n)] + '}' : '0');
         text = text.replace(/\\N\[(\d+)\]/gi, (m, n) => (actors[Number(n)] && actors[Number(n)].name) || '');
         text = text.replace(/\\P\[(\d+)\]/gi, (m, n) => { const member = this.startingMember(Number(n) - 1); return member ? member.name : ''; });
@@ -5476,13 +5533,24 @@ class DatabaseUserInterfaceEditor {
      * The User Interfaces canvas itself is untouched.
      */
     drawRecordInto(ctx, record, options = {}) {
-        const saved = { ctx: this.ctx, current: this.current, scale: this.scale, party: this._previewParty, gameView: this._gameView, actorTop: this._previewActorTop, vehicles: this._previewVehicles, renderFit: this._renderFit };
+        const saved = {
+            ctx: this.ctx, current: this.current, scale: this.scale,
+            party: this._previewParty, gameView: this._gameView,
+            actorTop: this._previewActorTop, vehicles: this._previewVehicles,
+            renderFit: this._renderFit, lastRects: this._lastRects,
+            victoryPreview: this._victoryPreview
+        };
         this.ctx = ctx;
         this.current = record;
         this.scale = options.scale || 1;
         this._previewParty = options.party || null;
         this._previewVehicles = Array.isArray(options.vehicles) ? options.vehicles : null;
         this._gameView = true;
+        this._renderFit = null;
+        this._victoryPreview = null;
+        if (this._victoryPage === undefined) this._victoryPage = 0;
+        if (!this.skin || this.skin._noProject) this.loadSkin();
+        this.loadGameFont();
         // Fit the record to the target canvas when its design resolution differs from the project screen, matching ReactorUI.fitRecord.
         const design = this.designSize();
         const targetW = ctx.canvas ? ctx.canvas.width : design.width;
@@ -5496,31 +5564,79 @@ class DatabaseUserInterfaceEditor {
             ctx.save();
             if (needsFit) ctx.scale(scaleX, scaleY);
             const rects = this.rects();
+            this._lastRects = rects;
+            const opacities = new Map();
+            const opacityOf = (node, trail) => {
+                if (opacities.has(node.id)) return opacities.get(node.id);
+                const parent = this.node(node.parent);
+                let factor = (node.opacity ?? 255) / 255;
+                if (parent && parent !== node && !trail.has(node.id)) {
+                    trail.add(node.id);
+                    factor *= opacityOf(parent, trail);
+                }
+                opacities.set(node.id, factor);
+                return factor;
+            };
             for (const node of DatabaseUserInterfaceEditor.orderNodes(record.nodes)) {
                 const rect = rects.get(node.id);
                 if (!rect || rect.width <= 0 || rect.height <= 0 || node.type === 'battleCursor') continue;
                 if (node.visible && node.visible.type === 'never') continue;
                 if (!this.onVictoryPage(node)) continue;
+                let drawn = node;
+                let stateOpacity = 255;
+                let drawnRect = rect;
+                if (DatabaseUserInterfaceEditor.isControl(node.type)) {
+                    const preview = this.previewControl(node);
+                    drawn = preview.node;
+                    stateOpacity = preview.opacity;
+                    drawnRect = Object.assign({}, rect, { x: rect.x + preview.offsetX, y: rect.y + preview.offsetY });
+                }
                 ctx.save();
-                ctx.globalAlpha *= (node.opacity ?? 255) / 255;
-                this.turnContext(node, rect);
-                const drawn = DatabaseUserInterfaceEditor.isControl(node.type) ? this.previewControl(node).node : node;
+                ctx.globalAlpha *= opacityOf(node, new Set()) * (stateOpacity / 255);
+                this.carryContext(node, true);
+                this.poseContext(drawn, drawnRect);
+                this.turnContext(node, drawnRect);
                 switch (drawn.type) {
-                    case 'box': this.drawSurface(drawn, rect); break;
-                    case 'image': this.drawImageNode(drawn, rect); break;
-                    case 'text': this.drawText(drawn, rect); break;
-                    case 'gauge': this.drawGaugeNode(drawn, rect); break;
-                    case 'list': this.drawListNode(drawn, rect); break;
-                    case 'battleWindow': this.drawBattleWindowNode(drawn, rect); break;
-                    case 'fightUnit': case 'fightTurnOrder': case 'fightInfo': case 'fightWindow': this.drawFightNode(drawn, rect); break;
-                    case 'victoryParty': case 'victoryLevels': case 'victoryRewards': case 'victoryText': this.drawVictoryNode(drawn, rect); break;
-                    default: if (DatabaseUserInterfaceEditor.isActionNode(drawn.type)) this.drawActionNode(drawn, rect); break;
+                    case 'box': this.drawSurface(drawn, drawnRect); break;
+                    case 'image': this.drawImageNode(drawn, drawnRect); break;
+                    case 'text': this.drawText(drawn, drawnRect); break;
+                    case 'button':
+                        this.drawSurface(drawn, drawnRect);
+                        this.drawSelection(drawn, drawnRect);
+                        this.drawText(drawn, this.contentRect(drawn, drawnRect));
+                        break;
+                    case 'input': {
+                        this.drawSurface(drawn, drawnRect);
+                        this.drawSelection(drawn, drawnRect);
+                        const inner = this.contentRect(drawn, drawnRect);
+                        const field = this.inputPreviewNode(drawn);
+                        ctx.save();
+                        if (field._placeholder) ctx.globalAlpha *= 160 / 255;
+                        this.drawText(field, { x: inner.x + 4, y: inner.y, width: Math.max(0, inner.width - 8), height: inner.height });
+                        ctx.restore();
+                        break;
+                    }
+                    case 'gauge': this.drawGaugeNode(drawn, drawnRect); break;
+                    case 'list': this.drawListNode(drawn, drawnRect); break;
+                    case 'battleWindow': this.drawBattleWindowNode(drawn, drawnRect); break;
+                    case 'fightUnit': case 'fightTurnOrder': case 'fightInfo': case 'fightWindow': this.drawFightNode(drawn, drawnRect); break;
+                    case 'victoryParty': case 'victoryLevels': case 'victoryRewards': case 'victoryText': this.drawVictoryNode(drawn, drawnRect); break;
+                    case 'actionCrosshair': case 'actionVitals': case 'actionWeapon': case 'actionHotbar': case 'actionTarget': case 'actionBars': case 'actionDamage': case 'actionInfo':
+                    case 'flightReticle': case 'flightHull': case 'flightTargets': case 'flightRadar': case 'flightWeapons':
+                        this.drawActionNode(drawn, drawnRect); break;
+                    default: if (DatabaseUserInterfaceEditor.isActionNode(drawn.type)) this.drawActionNode(drawn, drawnRect); break;
                 }
                 ctx.restore();
             }
             ctx.restore();
         } finally {
-            Object.assign(this, { ctx: saved.ctx, current: saved.current, scale: saved.scale, _previewParty: saved.party, _gameView: saved.gameView, _previewActorTop: saved.actorTop, _previewVehicles: saved.vehicles, _renderFit: saved.renderFit });
+            Object.assign(this, {
+                ctx: saved.ctx, current: saved.current, scale: saved.scale,
+                _previewParty: saved.party, _gameView: saved.gameView,
+                _previewActorTop: saved.actorTop, _previewVehicles: saved.vehicles,
+                _renderFit: saved.renderFit, _lastRects: saved.lastRects,
+                _victoryPreview: saved.victoryPreview
+            });
         }
     }
 
@@ -5536,7 +5652,8 @@ class DatabaseUserInterfaceEditor {
         let html = this.group(this.typeLabel(node.type));
         for (const [key, kind, name, , a, b] of hud.SETTINGS[node.type]) {
             // MP and TP are the game's own abbreviations, shown as they are.
-            const label = name;
+            // "Turns" is a word of its own for the radar: which way it turns, not turns of a battle.
+            const label = key === 'radarTurn' ? 'Turns¦radar' : name;
             if (kind === 'check') html += this.row('', this.checkControl('p-action-' + key, !!node[key], /^[A-Z]{2,3}$/.test(name) ? name : tt(name)));
             else if (kind === 'number') html += this.row(tt(label), this.numberControl('p-action-' + key, node[key], a, b));
             else if (kind === 'color') html += this.row(tt(label), this.colorControl('p-action-' + key, node[key]));
@@ -5555,7 +5672,7 @@ class DatabaseUserInterfaceEditor {
             html += this.row(tt('Color'), this.textColorControl('p-textColor', node.textColor));
             html += this.row('', this.checkControl('p-fontBold', !!node.fontBold, tt('Bold')));
         }
-        const words = { actionWeapon: ['reloading'], actionInfo: ['defeated'], flightHull: ['speed', 'throttle', 'altitude'], flightWeapons: ['reloading'] }[node.type];
+        const words = { actionWeapon: ['reloading'], actionInfo: ['defeated'], flightHull: ['speed', 'throttle', 'altitude', 'stall'], flightWeapons: ['reloading'] }[node.type];
         if (words) {
             html += this.group(tt('Words'));
             html += this.hintRow(tt('Blank uses the default word.'));
@@ -6413,7 +6530,13 @@ class DatabaseUserInterfaceEditor {
             entry.pending = false;
             if (!result || !result.url) { setTimeout(() => this.scheduleRender(), 800); return; }
             const image = new Image();
-            image.onload = () => { entry.image = image; this.scheduleRender(); };
+            image.onload = () => {
+                entry.image = image;
+                this.scheduleRender();
+                if (typeof window !== 'undefined' && typeof CustomEvent !== 'undefined') {
+                    try { window.dispatchEvent(new CustomEvent('rr-ui-preview-asset')); } catch (_) {}
+                }
+            };
             image.src = result.url;
         }).catch(() => { entry.pending = false; });
         return null;
@@ -7069,20 +7192,27 @@ class DatabaseUserInterfaceEditor {
         const labelSize = node.rowLayout === 'actorPanel' ? Math.min(node.fontSize || main, h - 4) : Math.max(DatabaseUserInterfaceEditor.MIN_FONT_SIZE, Math.round((main - 2) * h / 24));
         const valueSize = node.rowLayout === 'actorPanel' ? labelSize : Math.max(DatabaseUserInterfaceEditor.MIN_FONT_SIZE, Math.round((main - 6) * h / 24));
         const variable = node.gauge === 'variable';
+        const vehicleGauge = DatabaseUserInterfaceEditor.VEHICLE_GAUGES.includes(node.gauge);
         const actor = this.startingActor(node);
         const paramNames = (data.system && data.system.terms && data.system.terms.params) || ['Max HP', 'Max MP', 'ATK', 'DEF', 'MAT', 'MDF', 'AGI', 'LUK'];
-        const labels = { hp: basic[3] || 'HP', mp: basic[5] || 'MP', tp: basic[7] || 'TP', exp: basic[9] || 'EXP' };
+        const labels = {
+            hp: basic[3] || 'HP', mp: basic[5] || 'MP', tp: basic[7] || 'TP', exp: basic[9] || 'EXP',
+            vehicleHp: 'HP', vehicleMp: 'MP', vehicleTp: 'TP', vehicleSpeed: 'SPD', vehicleThrottle: 'THR', vehicleAltitude: 'ALT'
+        };
         DatabaseUserInterfaceEditor.GAUGE_KINDS.slice(4, 12).forEach((kind, id) => { labels[kind] = paramNames[id] || kind.toUpperCase(); });
         const label = node.label || (variable ? '' : labels[node.gauge]);
         ctx.save();
         ctx.font = `${labelSize}px ${this.fontFamily()}`;
         const labelWidth = Math.ceil(ctx.measureText(label || '').width);
         const gaugeX = node.showLabel ? labelWidth + 6 : 0;
-        const colors = { hp: [20, 21], mp: [22, 23], tp: [28, 29] }[node.gauge] || [0, 0];
+        const colors = { hp: [20, 21], mp: [22, 23], tp: [28, 29], vehicleHp: [20, 21], vehicleMp: [22, 23], vehicleTp: [28, 29], vehicleSpeed: [22, 23], vehicleThrottle: [20, 21], vehicleAltitude: [22, 23] }[node.gauge] || [0, 0];
         let current = 0, maximum = 1;
         if (variable) {
             maximum = node.max;
             current = Math.round(maximum / 2);
+        } else if (vehicleGauge) {
+            const sample = { vehicleHp: [720, 1000], vehicleMp: [40, 60], vehicleTp: [25, 100], vehicleSpeed: [34, 60], vehicleThrottle: [60, 100], vehicleAltitude: [42, 200] }[node.gauge] || [50, 100];
+            [current, maximum] = sample;
         } else if (node.gauge === 'hp' || node.gauge === 'mhp') {
             current = this.startingParam(actor, 0); maximum = node.gauge === 'hp' ? current : node.max;
         } else if (node.gauge === 'mp' || node.gauge === 'mmp') {

@@ -1,17 +1,17 @@
 # Current status
 
-**0.99.8.7** is in development since 2026-12-21. **0.99.8.6** is released (2026-12-21 UTC): see the [release notes](posts/release-notes-0.99.8.6.md) and [changelog](../CHANGELOG.md). Signed binaries and itch publication are separate; the last binary release is 0.99.2.
+**0.99.9** is in development since 2026-12-28. **0.99.8.7** is released (2026-12-28 UTC): see the [release notes](posts/release-notes-0.99.8.7.md) and [changelog](../CHANGELOG.md). Signed binaries and itch publication are separate; the last binary release is 0.99.2.
 
 ## Version and validation
 
 Each area keeps its latest check.
 
-- **Release:** [0.99.8.6](https://github.com/Psychronic-Games/RPGReactor/releases/tag/v0.99.8.6) is Latest source (2026-12-21 UTC). Native binaries: [release checklist](RELEASE-CHECKLIST.md).
+- **Release:** [0.99.8.7](https://github.com/Psychronic-Games/RPGReactor/releases/tag/v0.99.8.7) is Latest source (2026-12-28 UTC). Native binaries: [release checklist](RELEASE-CHECKLIST.md).
 - **Steam:** the 0.99.8.4 build passed build review (owner, 2026-12-16); release 21 January 2027 ([STORE-PAGE.md](steam/STORE-PAGE.md)).
-- **Runtime:** **0.99.8.7**, revision **20261219.4**, NW.js **0.120.0** (`nwjs-win`, `nwjs-linux` and, since 2026-11-29, `nwjs-mac`), PixiJS **8.22.0**, Three.js **0.187.0** (a plugin's own three.js is kept apart: `PluginManager.ownThree`); synced on the desktop into all 21 bundled projects (2026-12-20; sync the MSI's when pulled there).
+- **Runtime:** **0.99.9**, revision **20270101.8** (`runtime/` and the Demo; run `sync-runtime.cjs` for the other bundled projects), NW.js **0.122.0** (`nwjs-win`, `nwjs-linux`, `nwjs-mac`, pinned 2026-12-27), PixiJS **8.24.0**, Three.js **0.188.0** (WebGPU + TSL default in System 2 with automatic WebGL2 fallback; a plugin's own three.js is kept apart: `PluginManager.ownThree`).
 - **Legacy imports** (2026-10-29): timer/event logic, BMP/XYZ art, RTP discovery, nested assets and repeat imports refined; source gaps are reported. [Audit and limits](IMPORTING-LEGACY-PROJECTS.md#reliability-audit).
 - **Node suites, local** (2026-12-20, 0.99.8.6 cut): the whole suite, 11,558 passed, 12 skipped, none failed.
-- **Node suites, CI** (2026-12-21): main green on [run 50706172543](https://github.com/Psychronic-Games/RPGReactor/actions/runs/50706172543) (0.99.8.6 release).
+- **Node suites, CI** (2026-12-28): main green on [run 52348119605](https://github.com/Psychronic-Games/RPGReactor/actions/runs/52348119605) (`72942c70`).
 - **Editor performance** (2026-10-19): inactive previews pause; thumbnails/skin builds are faster; steady lights/cameras skip repeat work. Streaming grass merges 388→55 times, with identical final geometry. Shaders/large jobs/traversal remain; weak-PC/two-monitor checks await owner. [Measurements](PERFORMANCE.md).
 - **CI** (`.github/workflows/ci.yml`, on every push): clean checkout, audit and the eight Node shards. The GUI smokes are a separate workflow started by hand before a release (`gui-smokes.yml`, since 2026-11-21): on GitHub's runners they hung at random. Main's own run is the proof.
 - **Web build:** with Don't bundle unused files ticked, a game deploy of the Demo is 887 files and 271 MB (1,160 and 450 MB shipped whole); played on its first map under NW.js with the playtest record on, 148 assets loaded and none missing (2026-10-26). `release-editor.cjs --target web --pack-web true` packs the project into archives. Forge web authoring now passes packed/trimmed export checks; [details](CHARACTER-BUILDER.md#web-editor).
@@ -25,7 +25,7 @@ Each area keeps its latest check.
 - **User Interfaces in the game** (runtime 20261015.3): a copy of the tester's AbyssGazes with all 17 roles bound, on Linux and under Wine as Windows, 33 of 33 by real keys: every scene replacement used for its job (save, load, buy, rename, equip), the Classic HUD and Victory, the Tactical, Action and First Person HUDs, and custom interfaces in play (a map event's terminal with Text Input, a called interface, an overlay HUD on a switch). Editor: Angle drawn, picked and resized as in the game; the Use as notice binds by a real click. Not checked: touch on a phone, real Windows hardware.
 - **Editor map loading** (2026-10-23): North Haven rebuilds in 0.64 s, down from 1.42, on the i5 and RTX 3060; maps 1 and 5 not yet rechecked on the RTX after the driver fix. [Limits](PERFORMANCE.md).
 
-- **Forge:** humans have a new head (`CharacterHeadSwap.js`), visual acceptance open ([CHARACTER-ASSEMBLY.md](CHARACTER-ASSEMBLY.md)). Prop Builder adds Buildings & Structures and 18 Wasteland & Salvage props; Assembly Builder adds 177 parts, 16 templates, 10 RPG poses, 2D sprite sheets, and Steam Workshop **Assemblies**.
+- **Forge:** humans have a new head (`CharacterHeadSwap.js`), visual acceptance open ([CHARACTER-ASSEMBLY.md](CHARACTER-ASSEMBLY.md)). Character Builder horns/wings/tails grow organically with veined leather wings and thicker animal fur; Assembly Builder has 214 finely redrawn parts; MV/MZ Generator links RPG Maker packs in Forge.
 
 ## What is built
 
@@ -86,7 +86,7 @@ The standing threads; the release in progress has its own list in [OPEN-ITEMS.md
 - **Performance, measured and not done:** event collision scans every event per step (0.02 ms a frame on North Haven, not worth an index yet); North Haven's arrival is 8 s on the RTX 3060 laptop, its main thread busy 8.07 s of 8.33 (the warm-up 1.7 s, models 1.5, foliage 0.7, laying 0.5); the finger skin's worker is done by half-way (2026-11-17, [changelog](../editor/changelog/0.99.7.md)); the reflection capture draws a cube face every frame on the full tier. Round 2 items not yet measured in the game (UltraMode7 chunk pass-through on the Demo, the 2D release and its return hitch, round-2b battle start, live save and load) are in [PERFORMANCE.md](PERFORMANCE.md) under Still to measure. Quality knobs are in [PERFORMANCE.md](PERFORMANCE.md) › Quality settings.
 - **Custom interfaces:** MOG's meter flow animation is not carried over.
 - **Worn equipment:** not drawn yet in a Classic battle's Battle Room or the Database previews; a wearable is sized by its part's length, not the wearer's girth ([PROP-BUILDER.md](PROP-BUILDER.md#worn-by-a-hero)).
-- **WebGPU, held by the owner until the CPU basics are done (2026-10-14):** only as an opt-in second renderer with WebGL the default. Found: NW.js 0.107 on Linux gives no WebGPU adapter by default (software SwiftShader with `--enable-unsafe-webgpu`; the RTX only with Vulkan flags that also move WebGL onto ANGLE-Vulkan); 53 bundled plugin files carry GLSL filters WebGPU cannot run; the 3D renderer's custom GLSL (about 700 lines, `onBeforeCompile` in 6 files) would be rewritten in TSL; Effekseer is WebGL-only. Proposed first step: PIXI's own WebGPU renderer for 2D projects, falling back to WebGL for 3D maps, GLSL plugins and software adapters, measured before anything more.
+- **WebGPU 3D renderer (live, default in System 2 as of 2026-12-26):** Three.js r188 `WebGPURenderer` + TSL ubershaders drive 3D maps, Battle Rooms, and the 3D Map Editor with automatic WebGL2 fallback, while PixiJS 8 stays on WebGL2 for MV/MZ plugin and Effekseer compatibility. Remaining polish: further reduce cold-start arrival and Battle Room first-frame stalls, and verify weak-GPU/Linux WebGPU & fallback paths.
 - **Demo content:** actors 6 (Snu Snu) and 7 (Elija) are in the starting party and 8 (Rosanna) has a model and face; enemies 3 to 5 and troops 2 to 5 are unused leftovers (troop 3 names a missing `battlebacks1/Grassland.png`). Every sound the Demo names exists on disk (`demo-template-completeness.test.cjs`).
 
 ## Decisions that stand

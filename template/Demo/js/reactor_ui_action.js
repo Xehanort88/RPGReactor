@@ -50,7 +50,7 @@
     A.fitsMode = (type, mode) => (mode === 'flight' ? A.isFlightNode(type) || A.FLIGHT_SHARED.includes(type) : (mode === 'action' || mode === 'firstPerson') && A.isActionNode(type));
     A.CROSS_STYLES = ['cross', 'dot', 'circle', 'chevrons'];
     A.INFOS = ['objective', 'feed'];
-    A.LABELS = { reloading: 'Reloading', defeated: '%1 defeated', locked: 'Locked', speed: 'Speed', throttle: 'Throttle', altitude: 'Altitude' };
+    A.LABELS = { reloading: 'Reloading', defeated: '%1 defeated', locked: 'Locked', speed: 'Speed', throttle: 'Throttle', altitude: 'Altitude', stall: 'Stall' };
     // A magazine of this many rounds or fewer is drawn round by round.
     A.MAGAZINE_PIPS = 12;
     A.PLAYER_COLOR = '#4aa8ff';
@@ -756,7 +756,7 @@
     /** The most blips a radar draws, whatever its setting. */
     A.RADAR_MOST = 96;
     /** The most craft the Targets node marks at once. */
-    A.MARKS_MOST = 8;
+    A.MARKS_MOST = 24;
     /** The radar's blip sheet: one cell a side (rows) and height (columns: level, above, below), and the target's ring. */
     A.BLIP_CELL = 18;
     // The tilted disc and the globe: how flat the plane looks (the sine of the view's height) and how far up a height reaches.
@@ -1089,16 +1089,18 @@
         if (readouts) {
             const h = Math.round(unit * 1.25), column = Math.floor(width / readouts), label = Math.round(h * 0.38);
             let x = 0;
-            const readout = (key, value, rate) => {
-                F.text(ctx, theme, A.label(node, key), x, y, column - 6, label, 'left', theme.systemColor, clamp(Math.round(label * 0.9), 8, 18), false);
-                F.text(ctx, theme, value, x, y + label, column - 6, h - label - (rate >= 0 ? 5 : 0), 'left', theme.textColor, clamp(Math.round((h - label) * 0.72), 10, 30), true);
+            const readout = (key, value, rate, color) => {
+                F.text(ctx, theme, A.label(node, key), x, y, column - 6, label, 'left', color || theme.systemColor, clamp(Math.round(label * 0.9), 8, 18), !!color);
+                F.text(ctx, theme, value, x, y + label, column - 6, h - label - (rate >= 0 ? 5 : 0), 'left', color || theme.textColor, clamp(Math.round((h - label) * 0.72), 10, 30), true);
                 if (rate >= 0) {
                     ctx.fillStyle = theme.gauge.back; ctx.fillRect(x, y + h - 4, column - 12, 4);
-                    ctx.fillStyle = node.accentColor; ctx.fillRect(x, y + h - 4, Math.round((column - 12) * clamp(rate, 0, 1)), 4);
+                    ctx.fillStyle = color || node.accentColor; ctx.fillRect(x, y + h - 4, Math.round((column - 12) * clamp(rate, 0, 1)), 4);
                 }
                 x += column;
             };
-            if (node.showSpeed) readout('speed', String(Math.round(flight.speed)), flight.top > 0 ? flight.speed / flight.top : -1);
+            // (Fixed wings near their stall speed, and under it: the speed says so.)
+            if (node.showSpeed) readout(flight.warn === 2 ? 'stall' : 'speed', String(Math.round(flight.speed)), flight.top > 0 ? flight.speed / flight.top : -1,
+                flight.warn === 2 ? theme.deathColor : flight.warn === 1 ? theme.crisisColor : null);
             if (node.showThrottle) readout('throttle', Math.round(flight.throttle * 100) + '%', flight.throttle);
             if (node.showAltitude) readout('altitude', String(Math.round(flight.alt)), -1);
         }
@@ -1305,7 +1307,7 @@
     /** A new flight object, every pool made (the game fills it in place each frame). */
     A.newFlight = function() {
         const flight = { name: '', hp: 0, mhp: 0, mp: 0, mmp: 0, tp: 0, hull: 0, speed: 0, top: 0, throttle: 0, alt: 0, aimX: 0, aimY: 0, heading: { hx: 0, hz: -1 },
-            objective: '', damage: { pulse: 0, angle: null }, blips: [], blipCount: 0, marks: [], markCount: 0, target: -1, lead: { on: false, x: 0, y: 0 },
+            objective: '', warn: 0, damage: { pulse: 0, angle: null }, blips: [], blipCount: 0, marks: [], markCount: 0, target: -1, lead: { on: false, x: 0, y: 0 },
             edges: [NaN, NaN, NaN, NaN], open: [0, 0, 0, 0], up: NaN, down: NaN, groundless: false,
             cross: { gap: 2, onTarget: 0, hit: 0, kill: 0, aiming: 0, reload: 0, sprinting: 0, ranged: 1 }, spreadPx: 0, arms: [], armCount: 0 };
         for (let i = 0; i < A.ARMS_MOST; i++) flight.arms.push({ weapon: 0, name: '', iconIndex: 0, count: 0, left: 0, capacity: 0, reload: 0, spare: 0 });
@@ -1345,6 +1347,123 @@
         flight.spreadPx = 10;
         Object.assign(flight.cross, { gap: 10, onTarget: 0, hit: 1, kill: 0, reload: 0 });
         return flight;
+    };
+
+    /**
+     * Modular Vehicle HUD presets (Motorcycle, Tank Combat, Car Dashboard) built on the same
+     * Flight/Vehicle HUD system + `{vehicle.*}` tokens, `vehicle*` gauges, and `inVehicle` conditions.
+     */
+    A.VEHICLE_PRESETS = {
+        vehicleMotorcycle: { name: 'Motorcycle HUD', note: 'Sleek ground-bike HUD: hull and speedometer lower left, compass top center, and armed cannon reticle + weapons when equipped.' },
+        vehicleTank: { name: 'Tank Combat HUD', note: 'Heavy armored combat HUD: cannon crosshair, target lock, armor & drive telemetry lower left, tactical ground radar and cannons lower right.' },
+        vehicleCar: { name: 'Car Dashboard HUD', note: 'Clean civilian driving HUD: vehicle integrity and speedometer lower left, compass, passenger count, and speed gauge lower right (no weapons/reticle).' }
+    };
+
+    A.vehiclePresetRecord = function(preset, metrics) {
+        const meta = A.VEHICLE_PRESETS[preset];
+        if (!meta) return null;
+        metrics = metrics || {};
+        const width = Math.max(320, Math.round(Number(metrics.width) || 1280));
+        const height = Math.max(240, Math.round(Number(metrics.height) || 720));
+        const scale = Math.min(width / 1280, height / 720), px = n => Math.max(1, Math.round(n * scale));
+        const margin = Math.max(10, Math.round(Math.min(width, height) * 0.017));
+        const band = A.mapNameBand(metrics, width, margin);
+        const hull = [Math.min(px(330), Math.round(width * 0.32)), px(108)];
+        const radar = clamp(px(210), 140, Math.round(Math.min(width * 0.24, height * 0.34)));
+        const target = Math.min(px(340), Math.round(width * 0.38));
+        let id = 1;
+        const hudNode = (type, name, props) => Object.assign({ id: id++, type, name, parent: 0, opacity: 255 }, A.defaultProps(type), props);
+        const uiNode = (type, name, props) => Object.assign({ id: id++, type, name, parent: 0, opacity: 255, fill: 'none', borderWidth: 0, radius: 0 }, props);
+        const armedCond = { type: 'inVehicle', id: 0, on: true, op: '==', value: 0, vehicleFilter: 'armed', script: '' };
+
+        let nodes;
+        if (preset === 'vehicleMotorcycle') {
+            nodes = [
+                hudNode('actionDamage', 'Damage', { anchor: 'topLeft', x: 0, y: 0, width, height, showDirection: false }),
+                uiNode('text', 'Compass', {
+                    anchor: 'top', x: 0, y: A.topClear(band, width, px(170), margin, px(4)),
+                    width: px(170), height: px(32), align: 'center', fontSize: px(18), fontBold: true,
+                    fill: 'solid', color: '#0c121a', fillOpacity: 155, borderWidth: 1, borderColor: '#ff6b35', radius: 6,
+                    text: '{vehicle.compass}  {vehicle.heading}°'
+                }),
+                hudNode('flightReticle', 'Reticle', {
+                    anchor: 'center', x: 0, y: 0, width: 96, height: 96,
+                    noseStyle: 'dot', noseColor: '#ff6b35', noseSize: px(22),
+                    cursorStyle: 'circle', cursorColor: '#ffd34a', cursorSize: px(14),
+                    visible: armedCond
+                }),
+                hudNode('flightHull', 'Bike Telemetry', {
+                    anchor: 'bottomLeft', x: margin, y: -margin, width: hull[0], height: hull[1],
+                    showCraftName: true, showMp: false, showTp: false, showSpeed: true, showThrottle: true, showAltitude: false,
+                    accentColor: '#ff6b35'
+                }),
+                hudNode('flightWeapons', 'Weapons', {
+                    anchor: 'bottomRight', x: -margin, y: -margin, width: px(240), height: px(82),
+                    accentColor: '#ff6b35', visible: armedCond
+                })
+            ];
+        } else if (preset === 'vehicleTank') {
+            nodes = [
+                hudNode('actionDamage', 'Damage', { anchor: 'topLeft', x: 0, y: 0, width, height, showDirection: false }),
+                hudNode('flightReticle', 'Cannon Reticle', {
+                    anchor: 'center', x: 0, y: 0, width: 96, height: 96,
+                    noseStyle: 'cross', noseColor: '#ffb833', noseSize: px(34),
+                    cursorStyle: 'bracket', cursorColor: '#ffb833', cursorSize: px(18),
+                    targetColor: '#ff4a3a', aimLine: false
+                }),
+                hudNode('flightTargets', 'Targets', {
+                    anchor: 'top', x: 0, y: A.topClear(band, width, target, margin, px(4)),
+                    width: target, height: px(48), showLead: false, enemyColor: '#ff4a3a'
+                }),
+                uiNode('text', 'Heading and Crew', {
+                    anchor: 'topLeft', x: margin, y: band.bottom + px(4),
+                    width: px(220), height: px(30), align: 'left', fontSize: px(16), fontBold: true,
+                    fill: 'solid', color: '#14120c', fillOpacity: 165, borderWidth: 1, borderColor: '#ffb833', radius: 4,
+                    text: ' {vehicle.compass} {vehicle.heading}°  ·  {vehicle.riders}/{vehicle.seats}'
+                }),
+                hudNode('flightHull', 'Armor and Drive', {
+                    anchor: 'bottomLeft', x: margin, y: -margin, width: hull[0], height: px(116),
+                    showCraftName: true, showMp: true, showTp: false, showSpeed: true, showThrottle: true, showAltitude: false,
+                    accentColor: '#ffb833'
+                }),
+                hudNode('flightRadar', 'Tactical Radar', {
+                    anchor: 'bottomRight', x: -margin, y: -margin, width: radar, height: radar,
+                    radarRange: 120, radarProps: 'none', radarColor: '#ffb833', enemyColor: '#ff4a3a'
+                }),
+                hudNode('flightWeapons', 'Cannons', {
+                    anchor: 'bottomRight', x: -margin, y: -margin - radar - px(8), width: radar, height: px(78),
+                    accentColor: '#ffb833'
+                })
+            ];
+        } else {
+            // vehicleCar — clean civilian driving dashboard (no reticle, no weapons, no combat radar)
+            nodes = [
+                hudNode('actionDamage', 'Damage', { anchor: 'topLeft', x: 0, y: 0, width, height, showDirection: false }),
+                hudNode('flightHull', 'Dashboard', {
+                    anchor: 'bottomLeft', x: margin, y: -margin, width: hull[0], height: hull[1],
+                    showCraftName: true, showMp: false, showTp: false, showSpeed: true, showThrottle: true, showAltitude: false,
+                    accentColor: '#38d9a9'
+                }),
+                uiNode('text', 'Compass and Seats', {
+                    anchor: 'bottomRight', x: -margin, y: -margin - px(44),
+                    width: px(230), height: px(32), align: 'center', fontSize: px(16), fontBold: true,
+                    fill: 'solid', color: '#0c1618', fillOpacity: 160, borderWidth: 1, borderColor: '#38d9a9', radius: 6,
+                    text: '{vehicle.compass} {vehicle.heading}°  ·  {vehicle.riders}/{vehicle.seats}'
+                }),
+                uiNode('gauge', 'Speed Gauge', {
+                    anchor: 'bottomRight', x: -margin, y: -margin,
+                    width: px(230), height: px(36),
+                    gauge: 'vehicleSpeed', label: 'SPD', showLabel: true, valueFormat: 'currentMax',
+                    gaugeColor1: '#20c997', gaugeColor2: '#63e6be', gaugeBackColor: '#102026', gaugeHeight: px(14)
+                })
+            ];
+        }
+
+        return {
+            name: meta.name, mode: 'flight', background: 'none', cancel: { type: 'none' }, firstFocus: 0,
+            openTransition: 'fade', closeTransition: 'fade', transitionDuration: 12,
+            coordinateSpace: 'screen', nodes, stock: preset, roles: [], note: meta.note
+        };
     };
 
     root.ReactorActionHud = A;
